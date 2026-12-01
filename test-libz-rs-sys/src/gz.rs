@@ -427,26 +427,46 @@ fn gzread_special_cases() -> Result<(), ()> {
 }
 
 #[test]
-fn gzbuffer_rejects_geometry_beyond_abi_counter_width() -> Result<(), ()> {
+fn gzbuffer_rejects_unrepresentable_doubled_geometry() -> Result<(), ()> {
     let path = CString::new("src/test-data/issue-109.gz").map_err(|_| ())?;
+    let max_c = c_uint::MAX / 2;
+    let max_rust = c_uint::try_from(isize::MAX.unsigned_abs() / 2)
+        .unwrap_or(max_c)
+        .min(max_c);
 
-    // No buffers are allocated until the first read, so exercise the
-    // extreme uInt sizes without requesting gigabytes of memory.
-    // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
-    let outcomes = crate::assert_eq_rs_ng!(unsafe {
+    // Buffer allocation is lazy. Reconfigure to a small size before closing.
+    // SAFETY: path and mode are live C strings; the handle is checked and closed
+    // exactly once. No oversized allocation is requested.
+    let (ours, reference) = crate::evaluate_rs_ng!(unsafe {
         let handle = gzopen(path.as_ptr(), c"r".as_ptr());
         assert!(!handle.is_null());
 
-        let too_large = gzbuffer(handle, 0x8000_0000);
+        let beyond_c = gzbuffer(handle, max_c + 1);
         let max_uint = gzbuffer(handle, c_uint::MAX);
-        let max_doublable = gzbuffer(handle, 0x7fff_ffff);
-        // Reconfigure to a small buffer before closing; the large size is
-        // never allocated and is useful only to test boundary validation.
+        let at_c = gzbuffer(handle, max_c);
+        let at_rust = gzbuffer(handle, max_rust);
+        let beyond_rust = gzbuffer(handle, max_rust + 1);
         let small = gzbuffer(handle, 8);
         let closed = gzclose(handle);
-        (too_large, max_uint, max_doublable, small, closed)
+        (
+            beyond_c,
+            max_uint,
+            at_c,
+            at_rust,
+            beyond_rust,
+            small,
+            closed,
+        )
     });
-    assert_eq!(outcomes, (-1, -1, 0, 0, Z_OK));
+
+    // Rust allocations and slices must also fit in isize::MAX. On 32-bit
+    // targets this is stricter than the C unsigned availability counter.
+    let rust_at_c = if max_rust == max_c { 0 } else { -1 };
+    assert_eq!(ours, (-1, -1, rust_at_c, 0, -1, 0, Z_OK));
+    if let Some(reference) = reference {
+        let c_beyond_rust = if max_rust < max_c { 0 } else { -1 };
+        assert_eq!(reference, (-1, -1, 0, 0, c_beyond_rust, 0, Z_OK));
+    }
     Ok(())
 }
 
