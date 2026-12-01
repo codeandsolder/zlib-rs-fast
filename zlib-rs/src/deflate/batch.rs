@@ -1,16 +1,16 @@
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 use core::marker::PhantomData;
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 use core::{num::NonZeroUsize, ops::Range};
 use std::vec::Vec;
 
 #[cfg(test)]
 use super::compress_slice;
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 use super::gpu_match::{
     GpuMatchError, GpuMatchSearcher, GpuMatchTable, validate_search_parameters,
 };
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 use super::{
     CallCursors, Status,
     algorithm::{
@@ -26,16 +26,16 @@ use super::{
     hash_calc::{self, HashCalcVariant},
     reset_impl,
 };
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 use super::{STD_MAX_MATCH, STD_MIN_MATCH};
 #[cfg(feature = "parallel")]
 use crate::BatchCodec;
 use crate::BatchJob;
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 use crate::abi_cursor::SliceBudget;
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 use crate::output_buffer::WritableBytes;
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 use crate::{MAX_WBITS, MIN_WBITS};
 
 /// Result for one job passed to [`compress_slices_batch`].
@@ -95,7 +95,7 @@ impl BatchCodec {
     /// # Errors
     ///
     /// Returns the same GPU search errors as [`compress_slices_batch_gpu`].
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
     pub fn compress_gpu(
         &self,
         jobs: &mut [BatchJob<'_>],
@@ -145,7 +145,7 @@ impl BatchCodec {
     ///
     /// # Errors
     /// Returns a GPU search error if initialization, preparation or execution fails.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
     pub fn compress_gpu_windowed(
         &self,
         jobs: &mut [BatchJob<'_>],
@@ -226,7 +226,7 @@ impl BatchCodec {
 ///
 /// Returns an error if the GPU match search cannot accept the workload,
 /// allocate, dispatch, or retrieve its results.
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub fn compress_slices_batch_gpu(
     jobs: &mut [BatchJob<'_>],
     config: DeflateConfig,
@@ -263,7 +263,7 @@ pub fn compress_slices_batch_gpu(
 ///
 /// # Errors
 /// Returns a GPU search error when preparation, execution or readback fails.
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub fn compress_slices_batch_gpu_windowed(
     jobs: &mut [BatchJob<'_>],
     config: DeflateConfig,
@@ -351,21 +351,21 @@ fn compress_resident_job(
     }
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn gpu_configuration(config: DeflateConfig) -> Option<(Algorithm, u32)> {
     let algorithm =
         configured_algorithm(config).filter(|&algorithm| uses_match_search(algorithm))?;
     Some((algorithm, configured_max_dist(config)?))
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 struct MatchWindow {
     core: Range<usize>,
     origin: usize,
     table: GpuMatchTable,
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn compress_windowed_job(
     job_index: usize,
     job: &mut BatchJob<'_>,
@@ -422,7 +422,7 @@ fn compress_windowed_job(
     search_error.map_or(Ok(result), Err)
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn prepare_gpu_matches(
     jobs: &[BatchJob<'_>],
     config: DeflateConfig,
@@ -436,7 +436,7 @@ fn prepare_gpu_matches(
     Ok(Some((algorithm, tables)))
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn resolve_table_match(
     job_index: usize,
     state: &State<'_>,
@@ -454,7 +454,7 @@ fn resolve_table_match(
     ))
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 const fn uses_match_search(algorithm: Algorithm) -> bool {
     matches!(
         algorithm,
@@ -462,7 +462,7 @@ const fn uses_match_search(algorithm: Algorithm) -> bool {
     )
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub(super) fn configured_max_dist(config: DeflateConfig) -> Option<u32> {
     let mut window_bits = config.window_bits;
     let zlib_wrapper = if window_bits < 0 {
@@ -493,7 +493,7 @@ pub(super) fn configured_max_dist(config: DeflateConfig) -> Option<u32> {
 
 /// Match tables are complete before this stage. There is no further parallel search to
 /// rendezvous: run each independent producer to completion, resolving matches locally.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 fn compress_external(
     jobs: &mut [BatchJob<'_>],
     config: DeflateConfig,
@@ -513,7 +513,7 @@ fn compress_external(
         .collect()
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 fn compress_external_job(
     job_index: usize,
     job: &mut BatchJob<'_>,
@@ -642,7 +642,7 @@ fn compress_synchronously(
     jobs.iter_mut().map(|job| encoder.compress(job)).collect()
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 fn configured_algorithm(config: DeflateConfig) -> Option<Algorithm> {
     let level = match config.level {
         crate::c_api::Z_DEFAULT_COMPRESSION => 6,
@@ -652,7 +652,7 @@ fn configured_algorithm(config: DeflateConfig) -> Option<Algorithm> {
     Algorithm::for_stream(level, config.strategy)
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 struct BatchRuntime<'a> {
     job_index: usize,
     stream: DeflateStream<'static>,
@@ -662,7 +662,7 @@ struct BatchRuntime<'a> {
     _buffers: PhantomData<(&'a [u8], &'a mut [core::mem::MaybeUninit<u8>])>,
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 impl<'a> BatchRuntime<'a> {
     fn new(
         job_index: usize,
@@ -873,7 +873,7 @@ impl<'a> BatchRuntime<'a> {
 }
 
 /// Full-width absolute match position, independent of wrapping C totals.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "vulkan", feature = "cuda", test))]
 const fn absolute_match_position(
     budget: &SliceBudget,
     available: crate::c_api::uInt,
@@ -882,7 +882,7 @@ const fn absolute_match_position(
     budget.processed(available).checked_sub(lookahead)
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn match_from_table(
     state: &State<'_>,
     absolute_position: Option<usize>,
@@ -895,7 +895,7 @@ fn match_from_table(
     )
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn match_from_entry(
     state: &State<'_>,
     absolute_position: Option<usize>,
@@ -1005,7 +1005,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
     #[test]
     fn gpu_resolver_rejects_hash_chain_work_without_a_gpu_device() -> Result<(), &'static str> {
         let mut output = [0u8; 128];
@@ -1026,7 +1026,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
     #[test]
     fn gpu_window_distance_matches_deflate_initialization() -> Result<(), &'static str> {
         let lookahead = u32::try_from(super::super::MIN_LOOKAHEAD)
@@ -1056,7 +1056,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
     #[test]
     fn gpu_match_position_ignores_wrapping_c_total() -> Result<(), &'static str> {
         let input = [0x43u8; 128];
@@ -1256,7 +1256,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn gpu_batch_matches_independent_gpu_jobs() -> Result<(), Box<dyn std::error::Error>> {
@@ -1357,7 +1357,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "gpu", feature = "parallel"))]
+    #[cfg(all(feature = "vulkan", feature = "parallel"))]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn mixed_gpu_batch_matches_sequential_partitions() -> Result<(), Box<dyn std::error::Error>> {
@@ -1420,7 +1420,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn windowed_gpu_matches_whole_input_and_stops_on_exhausted_output()
@@ -1522,7 +1522,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
     fn check_gpu_vector_outputs(
         inputs: &[Vec<u8>],
         capacities: &[usize],

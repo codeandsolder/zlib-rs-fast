@@ -236,7 +236,7 @@ impl BatchCodec {
     ///
     /// # Errors
     /// Returns the same device search errors as the GPU-only batch methods.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
     pub fn compress_mixed_gpu(
         &self,
         cpu_jobs: &mut [BatchJob<'_>],
@@ -357,7 +357,7 @@ impl BatchCodec {
         results
     }
 
-    #[cfg(any(feature = "gpu", test))]
+    #[cfg(any(feature = "vulkan", feature = "cuda", test))]
     pub(crate) fn run_items<T: Send, R: Send>(
         &self,
         jobs: &mut [T],

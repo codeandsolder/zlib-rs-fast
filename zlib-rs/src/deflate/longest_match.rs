@@ -95,10 +95,10 @@ pub enum MatchSearchError {
     /// An external/device match request cannot be run by the hash-chain backend.
     ExternalWork,
     /// Hash-chain work was routed to an external/device-only match backend.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
     WrongBackend,
     /// External GPU search failed before returning a match.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
     ExternalSearchFailed,
     /// The initialized window end cannot be represented in host index space.
     WindowPositionOverflow,
@@ -123,7 +123,7 @@ impl MatchSearchWork {
         Self::External
     }
 
-    #[cfg(any(feature = "gpu", test))]
+    #[cfg(any(feature = "vulkan", feature = "cuda", test))]
     pub(crate) const fn is_external(self) -> bool {
         matches!(self, Self::External)
     }

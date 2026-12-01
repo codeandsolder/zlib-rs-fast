@@ -18,10 +18,66 @@ use wgpu::{
 
 use super::{
     COOPERATIVE_SPAN, GpuBatch, GpuMatchError, GpuMatchTable, InputLayout, MAX_MATCH,
-    PreparedGpuInput, WORKGROUP_SIZE, allocate_aligned,
+    PreparedGpuInput, SearchGeometry, WORKGROUP_SIZE, allocate_aligned,
 };
 
 const SHADER: &str = include_str!("vulkan.wgsl");
+
+/// Construct a two-dimensional grid within the device's per-axis limit.
+/// Every nonempty input byte maps to exactly one invocation; the shader
+/// discards the padded final row and the padded final workgroup.
+fn dispatch_grid(input_len: u32, max_dimension: u32) -> Result<(u32, u32), GpuMatchError> {
+    let groups = input_len.div_ceil(WORKGROUP_SIZE);
+    let columns = groups.min(max_dimension);
+    if columns == 0 {
+        return Err(GpuMatchError::Message(
+            "GPU dispatch requires a nonempty input and grid".into(),
+        ));
+    }
+    let rows = groups.div_ceil(columns);
+    if rows > max_dimension {
+        return Err(GpuMatchError::Message(format!(
+            "GPU match dispatch requires {groups} workgroups, device grid is limited to {max_dimension} per axis"
+        )));
+    }
+    Ok((columns, rows))
+}
+
+fn geometry(limits: &Limits) -> Result<SearchGeometry, GpuMatchError> {
+    let params_bytes = size_of::<[u32; 4]>() as u64;
+    let axis = u64::from(limits.max_compute_workgroups_per_dimension);
+    let grid_positions = axis
+        .saturating_mul(axis)
+        .saturating_mul(u64::from(WORKGROUP_SIZE));
+    let binding_positions = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size)
+        / size_of::<u32>() as u64;
+    let max_part_len = usize::try_from(
+        grid_positions
+            .min(binding_positions)
+            .min(u64::from(u32::MAX)),
+    )
+    .unwrap_or(usize::MAX);
+    if max_part_len == 0
+        || limits.max_buffer_size < params_bytes
+        || limits.max_uniform_buffer_binding_size < params_bytes
+    {
+        return Err(GpuMatchError::Message(
+            "GPU limits cannot represent a match-search dispatch".into(),
+        ));
+    }
+    Ok(SearchGeometry {
+        max_part_len,
+        max_group_bytes: limits.max_buffer_size,
+        alignment: u64::from(
+            limits
+                .min_storage_buffer_offset_alignment
+                .max(limits.min_uniform_buffer_offset_alignment)
+                .max(1),
+        ),
+    })
+}
 
 /// A native device loss is reported separately from wgpu's error scopes.
 #[derive(Clone, Debug)]
@@ -222,6 +278,7 @@ struct BatchLayout {
 
 struct GpuDispatch<'a> {
     input: &'a PreparedGpuInput,
+    grid: (u32, u32),
     input_offset: u64,
     predecessors_offset: u64,
     result_offset: u64,
@@ -279,6 +336,7 @@ impl BatchLayout {
         let download = host_index(start)?..host_index(self.download)?;
         Ok(GpuDispatch {
             input,
+            grid: dispatch_grid(input.input_len, limits.max_compute_workgroups_per_dimension)?,
             input_offset,
             predecessors_offset,
             result_offset,
@@ -486,6 +544,10 @@ pub(super) struct VulkanBackend {
 }
 
 impl VulkanBackend {
+    pub(super) fn geometry(&self) -> Result<SearchGeometry, GpuMatchError> {
+        geometry(&self.device.raw.limits())
+    }
+
     pub(super) fn limits(&self) -> Limits {
         self.device.raw.limits()
     }
@@ -546,12 +608,9 @@ impl VulkanBackend {
         ))
     }
 
-    pub(super) fn execute(
-        &self,
-        batch: &mut GpuBatch,
-        limits: &Limits,
-    ) -> Result<(), GpuMatchError> {
-        let plan = VulkanBatch::plan(&batch.inputs, limits)?;
+    pub(super) fn execute(&self, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
+        let limits = self.limits();
+        let plan = VulkanBatch::plan(&batch.inputs, &limits)?;
         let mut reusable = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
         let mut workspace = reusable.take(&self.device)?;
         self.device.check_alive()?;
@@ -658,7 +717,7 @@ impl VulkanBackend {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(item.dispatch.0, item.dispatch.1, 1);
+            pass.dispatch_workgroups(dispatch.grid.0, dispatch.grid.1, 1);
         }
         drop(pass);
         for dispatch in dispatches {
@@ -724,36 +783,20 @@ mod tests {
         };
         let make = || -> Result<Vec<PreparedSearch>, GpuMatchError> {
             Ok(vec![
-                prepare_input(
-                    0,
-                    b"",
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Vulkan,
-                )?,
+                prepare_input(0, b"", 32, DEFAULT_MAX_DIST, InputPreparation::Vulkan)?,
                 prepare_input(
                     1,
                     &[b'a'; 127],
                     32,
                     DEFAULT_MAX_DIST,
-                    65535,
                     InputPreparation::Forced(InputLayout::Packed),
                 )?,
-                prepare_input(
-                    2,
-                    b"abc",
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Vulkan,
-                )?,
+                prepare_input(2, b"abc", 32, DEFAULT_MAX_DIST, InputPreparation::Vulkan)?,
                 prepare_input(
                     3,
                     &[b'b'; 131],
                     32,
                     DEFAULT_MAX_DIST,
-                    65535,
                     InputPreparation::Forced(InputLayout::Aligned),
                 )?,
             ])
@@ -811,6 +854,29 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_grid_covers_workgroup_boundaries() -> Result<(), GpuMatchError> {
+        let group = WORKGROUP_SIZE;
+        for (length, x, y) in [
+            (1, 1, 1),
+            (group, 1, 1),
+            (group + 1, 2, 1),
+            (group * 7, 7, 1),
+            (group * 7 + 1, 7, 2),
+            (group * 49, 7, 7),
+        ] {
+            assert_eq!(dispatch_grid(length, 7)?, (x, y));
+        }
+        assert!(dispatch_grid(0, 7).is_err());
+        assert!(dispatch_grid(1, 0).is_err());
+        assert!(dispatch_grid(group * 49 + 1, 7).is_err());
+        let (x, y) = dispatch_grid(u32::MAX, u16::MAX.into())?;
+        assert!(u16::try_from(x).is_ok() && u16::try_from(y).is_ok());
+        assert!(x * y >= u32::MAX.div_ceil(group));
+        assert!((x - 1) + (y - 1) * x < u32::MAX / group + x);
         Ok(())
     }
 
@@ -896,19 +962,17 @@ mod tests {
             Map,
         }
         let (backend, _) = VulkanBackend::new(None)?;
-        let limits = backend.device.raw.limits();
         let input = b"Vulkan workspace failure recovery".repeat(128);
         let make_batch = || {
             GpuBatch::new(prepare_serial(
                 &[&input],
                 7,
                 DEFAULT_MAX_DIST,
-                limits.max_compute_workgroups_per_dimension,
                 InputPreparation::Forced(InputLayout::Packed),
             )?)
         };
         let mut valid = make_batch()?;
-        backend.execute(&mut valid, &limits)?;
+        backend.execute(&mut valid)?;
         let expected = valid.tables[0].entries.clone();
         for (phase, context) in [
             (Failure::Encoding, "Vulkan command encoding failed"),
@@ -952,13 +1016,13 @@ mod tests {
                 }
                 drop(slot);
             }
-            assert_vulkan_validation_error(backend.execute(&mut invalid, &limits), context)?;
+            assert_vulkan_validation_error(backend.execute(&mut invalid), context)?;
             assert!(matches!(
                 *backend.workspace.lock().map_err(GpuMatchError::poisoned)?,
                 VulkanWorkspaceSlot::Vacant
             ));
             let mut valid = make_batch()?;
-            backend.execute(&mut valid, &limits)?;
+            backend.execute(&mut valid)?;
             assert_eq!(valid.tables[0].entries, expected);
         }
         Ok(())

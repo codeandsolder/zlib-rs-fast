@@ -73,9 +73,13 @@ For multiple independent streams, pass the same jobs to
 `compress_slices_batch` or `decompress_slices_batch`; the optional
 `BatchCodec` executes jobs concurrently on a caller-owned pool.
 
+### GPU backend features
+
+Select `vulkan` for Vulkan-only builds or `cuda` for CUDA-only builds. These features are independent: CUDA-only builds do not compile wgpu, Vulkan shaders, or pollster; Vulkan-only builds do not compile cudarc. The `gpu` aggregate enables both backends and the GPU benchmark/example targets. Select CUDA explicitly with `cuda:N` or `cuda-match:N`; unqualified adapter selection requires `vulkan`.
+
 ### Native CUDA match search
 
-The optional `cuda` feature enables the same GPU match-search API on NVIDIA CUDA devices, including WSL2. Select a device explicitly with `GpuMatchSearcher::new(Some("cuda:0"))`. A CUDA driver and NVRTC runtime compatible with the selected toolkit ABI are required at runtime; Vulkan remains the default backend. The CUDA batch backend builds predecessor chains on-device, reconciles independent lazy-parse segments, groups them into entropy blocks by token count, and performs Huffman construction, bit emission, checksums and output compaction entirely on-device. Only decoded window bytes, compact compressed bytes and four metadata words cross the bus. The default resident window is 16 MiB (explicit windows are bounded to 64 MiB); history is retained across windows. Capped outputs return the initialized prefix and stop at the first exhausted window. Default, filtered and fixed LZ strategies are supported with raw, zlib and gzip framing. For benchmarking the older dense match-table path, select `cuda-match:0`. Vulkan retains the match-table backend.
+The optional `cuda` feature enables the same GPU match-search API on NVIDIA CUDA devices, including WSL2. Select a device explicitly with `GpuMatchSearcher::new(Some("cuda:0"))`. A CUDA driver and NVRTC runtime compatible with the selected toolkit ABI are required at runtime; Vulkan is the default backend when the `vulkan` feature is enabled. The CUDA batch backend builds predecessor chains on-device, reconciles independent lazy-parse segments, groups them into entropy blocks by token count, and performs Huffman construction, bit emission, checksums and output compaction entirely on-device. Only decoded window bytes, compact compressed bytes and four metadata words cross the bus. The default resident window is 16 MiB (explicit windows are bounded to 64 MiB); history is retained across windows. Capped outputs return the initialized prefix and stop at the first exhausted window. Default, filtered and fixed LZ strategies are supported with raw, zlib and gzip framing. For benchmarking the older dense match-table path, select `cuda-match:0`. Vulkan retains the match-table backend.
 
 ### Compressed-input CUDA transcoding
 

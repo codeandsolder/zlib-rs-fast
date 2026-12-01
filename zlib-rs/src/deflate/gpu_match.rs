@@ -5,11 +5,11 @@ mod cuda;
 #[cfg(feature = "cuda")]
 pub(super) use cuda::DEFAULT_WINDOW as CUDA_DEFAULT_WINDOW;
 
+#[cfg(feature = "vulkan")]
 mod vulkan;
 
 use std::{fmt, ops::Range};
-use wgpu::Limits;
-
+#[cfg(feature = "vulkan")]
 use vulkan::VulkanBackend;
 
 #[cfg(feature = "cuda")]
@@ -186,6 +186,7 @@ impl GpuMatchTable {
 
     /// Vulkan returns borrowed little-endian bytes. Fuse geometry validation
     /// with the necessary copy instead of scanning the table a second time.
+    #[cfg(any(feature = "vulkan", test))]
     fn from_device_words(
         words: &[[u8; 4]],
         input_len: u32,
@@ -293,7 +294,7 @@ const fn decode_match(position: u32, entry: u32) -> GpuMatch {
 }
 
 type PrepareInputs<'a> =
-    dyn Fn(&[&[u8]], u32, u32, u32) -> Result<Vec<PreparedSearch>, GpuMatchError> + 'a;
+    dyn Fn(&[&[u8]], u32, u32) -> Result<Vec<PreparedSearch>, GpuMatchError> + 'a;
 
 const MAX_LOCAL_INPUT_BYTES: usize = 8192;
 
@@ -304,6 +305,7 @@ enum PreparedSearch {
 
 #[derive(Clone, Copy)]
 enum InputPreparation {
+    #[cfg(any(feature = "vulkan", test))]
     Vulkan,
     #[cfg(feature = "cuda")]
     Cuda,
@@ -350,7 +352,6 @@ fn prepare_input(
     input: &[u8],
     search_budget: u32,
     max_dist: u32,
-    max_workgroups: u32,
     preparation: InputPreparation,
 ) -> Result<PreparedSearch, GpuMatchError> {
     prepare_indexed_input(
@@ -358,7 +359,6 @@ fn prepare_input(
         input,
         search_budget,
         max_dist,
-        max_workgroups,
         preparation,
         build_predecessors,
     )
@@ -369,7 +369,6 @@ fn prepare_indexed_input(
     input: &[u8],
     search_budget: u32,
     max_dist: u32,
-    max_workgroups: u32,
     preparation: InputPreparation,
     build_index: impl FnOnce(&[u8], u32) -> Result<Vec<u32>, GpuMatchError>,
 ) -> Result<PreparedSearch, GpuMatchError> {
@@ -400,13 +399,11 @@ fn prepare_indexed_input(
     {
         return Ok(PreparedSearch::Local(matches));
     }
-    let dispatch = dispatch_grid(input_len, max_workgroups)?;
     let repeat_groups = u32::from(cooperative_groups_likely(input, &predecessors));
     let input_words = preparation.packs_input(input_layout).pack(input);
     Ok(PreparedSearch::Gpu(PreparedGpuInput {
         input_index,
         input_len,
-        dispatch,
         input_layout,
         input_words,
         predecessors,
@@ -418,22 +415,12 @@ fn prepare_serial(
     inputs: &[&[u8]],
     search_budget: u32,
     max_dist: u32,
-    max_workgroups: u32,
     preparation: InputPreparation,
 ) -> Result<Vec<PreparedSearch>, GpuMatchError> {
     inputs
         .iter()
         .enumerate()
-        .map(|(index, input)| {
-            prepare_input(
-                index,
-                input,
-                search_budget,
-                max_dist,
-                max_workgroups,
-                preparation,
-            )
-        })
+        .map(|(index, input)| prepare_input(index, input, search_budget, max_dist, preparation))
         .collect()
 }
 
@@ -442,7 +429,6 @@ fn prepare_parallel(
     inputs: &[&[u8]],
     search_budget: u32,
     max_dist: u32,
-    max_workgroups: u32,
     preparation: InputPreparation,
     pool: &crate::BatchCodec,
 ) -> Result<Vec<PreparedSearch>, GpuMatchError> {
@@ -456,7 +442,6 @@ fn prepare_parallel(
                 input,
                 search_budget,
                 max_dist,
-                max_workgroups,
                 preparation,
                 |bytes, distance| build_predecessors_parallel(bytes, distance, pool),
             )
@@ -469,7 +454,6 @@ fn prepare_parallel(
 struct PreparedGpuInput {
     input_index: usize,
     input_len: u32,
-    dispatch: (u32, u32),
     input_layout: InputLayout,
     input_words: Vec<u32>,
     predecessors: Vec<u32>,
@@ -522,30 +506,9 @@ fn allocate_aligned(cursor: &mut u64, size: u64, alignment: u64) -> Result<u64, 
     Ok(offset)
 }
 
-/// Construct a two-dimensional grid within the device's per-axis limit.
-/// Every nonempty input byte maps to exactly one invocation; the shader
-/// discards the padded final row and the padded final workgroup.
-fn dispatch_grid(input_len: u32, max_dimension: u32) -> Result<(u32, u32), GpuMatchError> {
-    let groups = input_len.div_ceil(WORKGROUP_SIZE);
-    let columns = groups.min(max_dimension);
-    if columns == 0 {
-        return Err(GpuMatchError::Message(
-            "GPU dispatch requires a nonempty input and grid".into(),
-        ));
-    }
-    let rows = groups.div_ceil(columns);
-    if rows > max_dimension {
-        return Err(GpuMatchError::Message(format!(
-            "GPU match dispatch requires {groups} workgroups, device grid is limited to {max_dimension} per axis"
-        )));
-    }
-    Ok((columns, rows))
-}
-
-/// A conservative bound for each individual storage buffer and for the
-/// aligned contents of any buffer in one submission. Match records (four
-/// bytes per position) dominate input words, packed predecessors and readback;
-/// uniforms can be larger only for very short inputs.
+/// Backend-derived partition and preparation-group bounds. Vulkan uses
+/// aligned buffer extents; CUDA bounds its reusable dense scratch workspace
+/// and limits host preparation groups by the same input-position ceiling.
 #[derive(Clone, Copy)]
 struct SearchGeometry {
     max_part_len: usize,
@@ -554,42 +517,6 @@ struct SearchGeometry {
 }
 
 impl SearchGeometry {
-    fn from_limits(limits: &Limits) -> Result<Self, GpuMatchError> {
-        let params_bytes = size_of::<[u32; 4]>() as u64;
-        let axis = u64::from(limits.max_compute_workgroups_per_dimension);
-        let grid_positions = axis
-            .saturating_mul(axis)
-            .saturating_mul(u64::from(WORKGROUP_SIZE));
-        let binding_positions = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size)
-            / size_of::<u32>() as u64;
-        let max_part_len = usize::try_from(
-            grid_positions
-                .min(binding_positions)
-                .min(u64::from(u32::MAX)),
-        )
-        .unwrap_or(usize::MAX);
-        if max_part_len == 0
-            || limits.max_buffer_size < params_bytes
-            || limits.max_uniform_buffer_binding_size < params_bytes
-        {
-            return Err(GpuMatchError::Message(
-                "GPU limits cannot represent a match-search dispatch".into(),
-            ));
-        }
-        Ok(Self {
-            max_part_len,
-            max_group_bytes: limits.max_buffer_size,
-            alignment: u64::from(
-                limits
-                    .min_storage_buffer_offset_alignment
-                    .max(limits.min_uniform_buffer_offset_alignment)
-                    .max(1),
-            ),
-        })
-    }
-
     fn append(self, used: u64, input_len: usize) -> Option<u64> {
         if input_len == 0 {
             return Some(used);
@@ -630,11 +557,11 @@ struct SearchPart<'a> {
 /// table representation and partition geometry are shared across backends.
 pub struct GpuMatchSearcher {
     backend: GpuBackend,
-    limits: Limits,
     adapter_name: String,
 }
 
 enum GpuBackend {
+    #[cfg(feature = "vulkan")]
     Vulkan(VulkanBackend),
     #[cfg(feature = "cuda")]
     Cuda(Box<cuda::CudaBackend>),
@@ -643,7 +570,8 @@ enum GpuBackend {
 impl GpuMatchSearcher {
     /// Create a Vulkan search engine, or select CUDA device ordinal N using
     /// `cuda:N` (resident compression) or `cuda-match:N` (dense reference).
-    /// Both CUDA modes require the cuda feature.
+    /// Both CUDA modes require the `cuda` feature; Vulkan selection requires
+    /// the `vulkan` feature. The `gpu` feature enables both.
     ///
     /// # Errors
     /// Returns an error for invalid device selection or initialization failure.
@@ -666,7 +594,6 @@ impl GpuMatchSearcher {
                 let (backend, adapter_name) = cuda::CudaBackend::new(ordinal, use_resident)?;
                 return Ok(Self {
                     backend: GpuBackend::Cuda(Box::new(backend)),
-                    limits: Limits::default(),
                     adapter_name,
                 });
             }
@@ -678,19 +605,27 @@ impl GpuMatchSearcher {
                 ));
             }
         }
-        let (backend, adapter_name) = VulkanBackend::new(adapter_filter)?;
-        let limits = backend.limits();
-        Ok(Self {
-            backend: GpuBackend::Vulkan(backend),
-            limits,
-            adapter_name,
-        })
+        #[cfg(feature = "vulkan")]
+        {
+            let (backend, adapter_name) = VulkanBackend::new(adapter_filter)?;
+            Ok(Self {
+                backend: GpuBackend::Vulkan(backend),
+                adapter_name,
+            })
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Err(GpuMatchError::Message(
+                "Vulkan requires the vulkan feature; select cuda:N or cuda-match:N".into(),
+            ))
+        }
     }
 
     #[cfg(feature = "cuda")]
     pub(super) fn supports_resident(&self, config: crate::DeflateConfig) -> bool {
         match &self.backend {
             GpuBackend::Cuda(backend) => backend.supports_resident(config),
+            #[cfg(feature = "vulkan")]
             GpuBackend::Vulkan(_) => false,
         }
     }
@@ -709,6 +644,7 @@ impl GpuMatchSearcher {
             GpuBackend::Cuda(backend) => {
                 backend.compress_resident(input, limit, config, budget, schedule, distance)
             }
+            #[cfg(feature = "vulkan")]
             GpuBackend::Vulkan(_) => Err(GpuMatchError::Message(
                 "resident CUDA backend not selected".into(),
             )),
@@ -721,6 +657,7 @@ impl GpuMatchSearcher {
     pub fn cuda_resident_stats(&self) -> Option<GpuResidentStats> {
         match &self.backend {
             GpuBackend::Cuda(backend) => backend.resident_stats(),
+            #[cfg(feature = "vulkan")]
             GpuBackend::Vulkan(_) => None,
         }
     }
@@ -754,14 +691,25 @@ impl GpuMatchSearcher {
         validate_search_parameters(options.search_budget, distance)?;
         match &self.backend {
             GpuBackend::Cuda(backend) => backend.recompress_zlib(input, options, distance),
+            #[cfg(feature = "vulkan")]
             GpuBackend::Vulkan(_) => {
                 Err(GpuMatchError::Message("CUDA backend not selected".into()))
             }
         }
     }
 
+    fn geometry(&self) -> Result<SearchGeometry, GpuMatchError> {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            GpuBackend::Vulkan(backend) => backend.geometry(),
+            #[cfg(feature = "cuda")]
+            GpuBackend::Cuda(backend) => Ok(backend.geometry()),
+        }
+    }
+
     const fn input_preparation(&self) -> InputPreparation {
         match self.backend {
+            #[cfg(feature = "vulkan")]
             GpuBackend::Vulkan(_) => InputPreparation::Vulkan,
             #[cfg(feature = "cuda")]
             GpuBackend::Cuda(_) => InputPreparation::Cuda,
@@ -820,8 +768,8 @@ impl GpuMatchSearcher {
             inputs,
             search_budget,
             max_dist,
-            &|inputs, budget, distance, groups| {
-                prepare_serial(inputs, budget, distance, groups, self.input_preparation())
+            &|inputs, budget, distance| {
+                prepare_serial(inputs, budget, distance, self.input_preparation())
             },
         )
     }
@@ -838,15 +786,8 @@ impl GpuMatchSearcher {
             inputs,
             search_budget,
             max_dist,
-            &|inputs, budget, distance, workgroups| {
-                prepare_parallel(
-                    inputs,
-                    budget,
-                    distance,
-                    workgroups,
-                    self.input_preparation(),
-                    pool,
-                )
+            &|inputs, budget, distance| {
+                prepare_parallel(inputs, budget, distance, self.input_preparation(), pool)
             },
         )
     }
@@ -874,13 +815,7 @@ impl GpuMatchSearcher {
     ) -> Result<Vec<GpuMatchTable>, GpuMatchError> {
         validate_search_parameters(search_budget, max_dist)?;
 
-        self.search_with_geometry(
-            inputs,
-            search_budget,
-            max_dist,
-            SearchGeometry::from_limits(&self.limits)?,
-            prepare,
-        )
+        self.search_with_geometry(inputs, search_budget, max_dist, self.geometry()?, prepare)
     }
 
     fn search_with_geometry(
@@ -983,20 +918,15 @@ impl GpuMatchSearcher {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let limits = &self.limits;
-        let prepared = prepare(
-            inputs,
-            search_budget,
-            max_dist,
-            limits.max_compute_workgroups_per_dimension,
-        )?;
+        let prepared = prepare(inputs, search_budget, max_dist)?;
         debug_assert_eq!(prepared.len(), inputs.len());
         let mut batch = GpuBatch::new(prepared)?;
         if batch.inputs.is_empty() {
             return Ok(batch.tables);
         }
         match &self.backend {
-            GpuBackend::Vulkan(backend) => backend.execute(&mut batch, limits)?,
+            #[cfg(feature = "vulkan")]
+            GpuBackend::Vulkan(backend) => backend.execute(&mut batch)?,
             #[cfg(feature = "cuda")]
             GpuBackend::Cuda(backend) => backend.execute(&mut batch)?,
         }
@@ -1519,7 +1449,6 @@ mod tests {
             b"abcabcabc",
             7,
             DEFAULT_MAX_DIST,
-            65535,
             InputPreparation::Forced(InputLayout::Packed),
         )?;
         assert!(GpuBatch::new(vec![input]).is_err());
@@ -1543,7 +1472,7 @@ mod tests {
         let mut repeated = b"PDF-stream-pattern-0123456789".repeat(600);
         repeated[8193] = b'!';
         let inputs = [&random[..], &repeated[..]];
-        let geometry = SearchGeometry::from_limits(&searcher.limits)?;
+        let geometry = searcher.geometry()?;
         for layout in [InputLayout::Packed, InputLayout::Aligned] {
             for budget in [1, 32, 128] {
                 let tables = searcher.search_with_geometry(
@@ -1551,7 +1480,7 @@ mod tests {
                     budget,
                     128,
                     geometry,
-                    &|inputs, budget, distance, groups| {
+                    &|inputs, budget, distance| {
                         inputs
                             .iter()
                             .enumerate()
@@ -1561,7 +1490,6 @@ mod tests {
                                     input,
                                     budget,
                                     distance,
-                                    groups,
                                     InputPreparation::ForcedCuda(layout),
                                 )
                             })
@@ -1582,6 +1510,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn cooperative_groups_preserve_exact_match_tables() -> Result<(), GpuMatchError> {
@@ -1591,7 +1520,7 @@ mod tests {
         periodic[12_060] = b'?';
         let repeated = vec![b'a'; 16_513];
         let inputs = [&periodic[..], &repeated[..]];
-        let geometry = SearchGeometry::from_limits(&searcher.limits)?;
+        let geometry = searcher.geometry()?;
         for layout in [InputLayout::Packed, InputLayout::Aligned] {
             for max_dist in [64, DEFAULT_MAX_DIST] {
                 let run = |enabled| {
@@ -1600,7 +1529,7 @@ mod tests {
                         32,
                         max_dist,
                         geometry,
-                        &|inputs, budget, distance, groups| {
+                        &|inputs, budget, distance| {
                             inputs
                                 .iter()
                                 .enumerate()
@@ -1610,7 +1539,6 @@ mod tests {
                                         input,
                                         budget,
                                         distance,
-                                        groups,
                                         InputPreparation::Forced(layout),
                                     )?;
                                     if let PreparedSearch::Gpu(item) = &mut prepared {
@@ -1789,6 +1717,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn gpu_predecessor_tables_match_budgeted_cpu_oracle() -> Result<(), GpuMatchError> {
@@ -1809,14 +1738,14 @@ mod tests {
         let repetitive = b"abc".repeat(100);
         let inputs = [b"".as_slice(), b"a", b"ab", b"abc", &mixed, &repetitive];
         for (max_dist, budget) in [(1, 1), (8, 7), (64, 1), (64, 31), (DEFAULT_MAX_DIST, 64)] {
-            let geometry = SearchGeometry::from_limits(&searcher.limits)?;
+            let geometry = searcher.geometry()?;
             for layout in [InputLayout::Packed, InputLayout::Aligned] {
                 let tables = searcher.search_with_geometry(
                     &inputs,
                     budget,
                     max_dist,
                     geometry,
-                    &|inputs, budget, distance, groups| {
+                    &|inputs, budget, distance| {
                         inputs
                             .iter()
                             .enumerate()
@@ -1826,7 +1755,6 @@ mod tests {
                                     input,
                                     budget,
                                     distance,
-                                    groups,
                                     InputPreparation::Forced(layout),
                                 )
                             })
@@ -2063,6 +1991,7 @@ mod tests {
         Ok(best)
     }
 
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn shifted_chains_skip_only_impossible_improvements() -> Result<(), GpuMatchError> {
@@ -2091,13 +2020,13 @@ mod tests {
         assert_eq!(resolved.get(query).map(|entry| entry.length), Some(26));
 
         let searcher = GpuMatchSearcher::new(None)?;
-        let geometry = SearchGeometry::from_limits(&searcher.limits)?;
+        let geometry = searcher.geometry()?;
         let tables = searcher.search_with_geometry(
             &[&input],
             DEFAULT_MAX_DIST,
             DEFAULT_MAX_DIST,
             geometry,
-            &|inputs, budget, distance, groups| {
+            &|inputs, budget, distance| {
                 inputs
                     .iter()
                     .enumerate()
@@ -2107,7 +2036,6 @@ mod tests {
                             input,
                             budget,
                             distance,
-                            groups,
                             InputPreparation::Forced(InputLayout::Aligned),
                         )
                     })
@@ -2195,14 +2123,8 @@ mod tests {
     #[test]
     fn preparation_handles_local_results_and_forced_gpu() -> Result<(), GpuMatchError> {
         for input in [b"".as_slice(), b"a", b"ab", b"abc", b"abcdef"] {
-            let PreparedSearch::Local(table) = prepare_input(
-                0,
-                input,
-                1,
-                DEFAULT_MAX_DIST,
-                65535,
-                InputPreparation::Vulkan,
-            )?
+            let PreparedSearch::Local(table) =
+                prepare_input(0, input, 1, DEFAULT_MAX_DIST, InputPreparation::Vulkan)?
             else {
                 return Err(GpuMatchError::Message(
                     "empty candidate chain dispatched".into(),
@@ -2211,7 +2133,7 @@ mod tests {
             assert_eq!(table.entries, vec![0; input.len()]);
         }
         assert!(matches!(
-            prepare_input(0, b"aaaaaaaa", 1, 1, 65535, InputPreparation::Vulkan)?,
+            prepare_input(0, b"aaaaaaaa", 1, 1, InputPreparation::Vulkan)?,
             PreparedSearch::Local(_)
         ));
         assert!(matches!(
@@ -2220,7 +2142,6 @@ mod tests {
                 b"aaaaaaaa",
                 1,
                 2,
-                65535,
                 InputPreparation::Forced(InputLayout::Packed)
             )?,
             PreparedSearch::Gpu(_)
@@ -2231,7 +2152,6 @@ mod tests {
                 b"abcabc",
                 1,
                 DEFAULT_MAX_DIST,
-                65535,
                 InputPreparation::Forced(InputLayout::Packed)
             )?,
             PreparedSearch::Gpu(_)
@@ -2239,6 +2159,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn candidate_free_inputs_preserve_zero_match_table_lengths() -> Result<(), GpuMatchError> {
@@ -2280,8 +2201,8 @@ mod tests {
             b"aaaaaaaa",
             &long,
         ];
-        let expected = prepare_serial(&inputs, 7, 64, 65535, InputPreparation::Vulkan)?;
-        let actual = prepare_parallel(&inputs, 7, 64, 65535, InputPreparation::Vulkan, &pool)?;
+        let expected = prepare_serial(&inputs, 7, 64, InputPreparation::Vulkan)?;
+        let actual = prepare_parallel(&inputs, 7, 64, InputPreparation::Vulkan, &pool)?;
         assert_eq!(actual.len(), expected.len());
         for (index, (a, b)) in actual.iter().zip(expected).enumerate() {
             let (a, b) = match (a, b) {
@@ -2295,22 +2216,22 @@ mod tests {
             assert_eq!(a.input_index, index);
             assert_eq!(a.input_index, b.input_index);
             assert_eq!(a.input_len, b.input_len);
-            assert_eq!(a.dispatch, b.dispatch);
             assert_eq!(a.input_layout, b.input_layout);
             assert_eq!(a.input_words, b.input_words);
             assert_eq!(a.predecessors, b.predecessors);
             assert_eq!(a.params, b.params);
         }
-        assert!(prepare_parallel(&[], 7, 64, 65535, InputPreparation::Vulkan, &pool)?.is_empty());
+        assert!(prepare_parallel(&[], 7, 64, InputPreparation::Vulkan, &pool)?.is_empty());
         Ok(())
     }
 
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn partitioned_search_preserves_full_history_and_lookahead()
     -> Result<(), Box<dyn std::error::Error>> {
         let searcher = GpuMatchSearcher::new(None)?;
-        let actual_geometry = SearchGeometry::from_limits(&searcher.limits)?;
+        let actual_geometry = searcher.geometry()?;
         let mut mixed = b"abc0123456".repeat(210);
         for position in (0..mixed.len()).step_by(119) {
             mixed[position] = b'X';
@@ -2334,8 +2255,8 @@ mod tests {
                 budget,
                 max_dist,
                 geometry,
-                &|inputs, budget, distance, groups| {
-                    prepare_serial(inputs, budget, distance, groups, InputPreparation::Vulkan)
+                &|inputs, budget, distance| {
+                    prepare_serial(inputs, budget, distance, InputPreparation::Vulkan)
                 },
             )?;
             #[cfg(feature = "parallel")]
@@ -2347,15 +2268,8 @@ mod tests {
                     budget,
                     max_dist,
                     geometry,
-                    &|inputs, budget, distance, groups| {
-                        prepare_parallel(
-                            inputs,
-                            budget,
-                            distance,
-                            groups,
-                            InputPreparation::Vulkan,
-                            &pool,
-                        )
+                    &|inputs, budget, distance| {
+                        prepare_parallel(inputs, budget, distance, InputPreparation::Vulkan, &pool)
                     },
                 )?;
                 assert_eq!(pooled.len(), expected.len());
@@ -2375,43 +2289,29 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn dispatch_grid_covers_workgroup_boundaries() -> Result<(), GpuMatchError> {
-        let group = WORKGROUP_SIZE;
-        for (length, x, y) in [
-            (1, 1, 1),
-            (group, 1, 1),
-            (group + 1, 2, 1),
-            (group * 7, 7, 1),
-            (group * 7 + 1, 7, 2),
-            (group * 49, 7, 7),
-        ] {
-            assert_eq!(dispatch_grid(length, 7)?, (x, y));
-        }
-        assert!(dispatch_grid(0, 7).is_err());
-        assert!(dispatch_grid(1, 0).is_err());
-        assert!(dispatch_grid(group * 49 + 1, 7).is_err());
-        let (x, y) = dispatch_grid(u32::MAX, u16::MAX.into())?;
-        assert!(u16::try_from(x).is_ok() && u16::try_from(y).is_ok());
-        assert!(x * y >= u32::MAX.div_ceil(group));
-        assert!((x - 1) + (y - 1) * x < u32::MAX / group + x);
-        Ok(())
-    }
-
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires Vulkan and crosses the actual storage-binding limit"]
     fn search_crosses_actual_binding_limit() -> Result<(), GpuMatchError> {
         let searcher = GpuMatchSearcher::new(None)?;
-        let geometry = SearchGeometry::from_limits(&searcher.limits)?;
+        let geometry = searcher.geometry()?;
         let length = geometry.max_part_len + 17;
         verify_periodic_search(&searcher, length)
     }
 
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires Vulkan and dispatches over eight MiB"]
     fn gpu_search_crosses_single_axis_limit() -> Result<(), GpuMatchError> {
         let searcher = GpuMatchSearcher::new(None)?;
-        let limit = searcher.limits.max_compute_workgroups_per_dimension;
+        let backend = match &searcher.backend {
+            GpuBackend::Vulkan(backend) => backend,
+            #[cfg(feature = "cuda")]
+            GpuBackend::Cuda(_) => {
+                return Err(GpuMatchError::Message("expected Vulkan backend".into()));
+            }
+        };
+        let limit = backend.limits().max_compute_workgroups_per_dimension;
         let length = usize::try_from(limit)
             .map_err(|error| GpuMatchError::caused_by("grid limit too large", error))?
             * WORKGROUP_SIZE as usize
@@ -2419,6 +2319,7 @@ mod tests {
         verify_periodic_search(&searcher, length)
     }
 
+    #[cfg(feature = "vulkan")]
     fn verify_periodic_search(
         searcher: &GpuMatchSearcher,
         length: usize,
