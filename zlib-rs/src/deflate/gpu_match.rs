@@ -1274,16 +1274,15 @@ enum VulkanWorkspaceSlot {
 
 impl VulkanWorkspaceSlot {
     fn take(&mut self, device: &VulkanDevice) -> Result<Box<GpuWorkspace>, GpuMatchError> {
-        if let Self::Retired(error) = self {
-            return Err(GpuMatchError::caused_by(
-                "Vulkan workspace retired",
-                Arc::clone(error),
-            ));
-        }
         match core::mem::replace(self, Self::Vacant) {
             Self::Ready(workspace) => Ok(workspace),
             Self::Vacant => GpuWorkspace::new(device).map(Box::new),
-            Self::Retired(_) => unreachable!("retired workspace rejected before taking ownership"),
+            Self::Retired(error) => {
+                let result =
+                    GpuMatchError::caused_by("Vulkan workspace retired", Arc::clone(&error));
+                *self = Self::Retired(error);
+                Err(result)
+            }
         }
     }
 
