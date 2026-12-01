@@ -1243,27 +1243,29 @@ pub unsafe extern "C" fn gzclose_w(file: gzFile) -> c_int {
     let state = state_owner.as_mut();
 
     // Resolve a pending seek before finalizing the stream.
-    let mut ret = if state.seek && gz_zero_pending(state).is_err() {
+    let seek_status = if state.seek && gz_zero_pending(state).is_err() {
         state.err
     } else {
         Z_OK
     };
 
     // Compress (if not in direct mode) and output any data left in the input buffer.
-    if gz_comp(state, Z_FINISH).is_err() {
-        ret = state.err;
-    }
+    let ret = if gz_comp(state, Z_FINISH).is_err() {
+        state.err
+    } else {
+        seek_status
+    };
     if state.input.is_some() && !state.direct {
         // Safety: state.stream was properly initialized as a z_stream during gzip open.
         unsafe { deflateEnd(&raw mut state.stream) };
     }
     // SAFETY: The state owns this descriptor until close; libc::close returns an error for invalid descriptors rather than dereferencing them.
-    if unsafe { libc::close(state.fd) } == -1 {
-        ret = Z_ERRNO;
-    }
-
     // `state_owner` drops the complete state and returns its custom allocation here.
-    ret
+    if unsafe { libc::close(state.fd) } == -1 {
+        Z_ERRNO
+    } else {
+        ret
+    }
 }
 
 /// Configure the buffer capacity of an open gzip file.
