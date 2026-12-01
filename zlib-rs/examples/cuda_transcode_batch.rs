@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             totals[3] += result.source_bytes_uploaded;
             totals[4] += result.descriptor_bytes_uploaded;
         }
-        let stats = searcher.cuda_resident_stats().ok_or("resident stats")?;
+        let stats = searcher.cuda_stats()?;
         println!(
             "{workers},{round},{elapsed:.3},{},{},{},{},{},{},{},{},{}",
             entries.len(),

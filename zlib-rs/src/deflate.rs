@@ -43,10 +43,10 @@ mod window;
 pub use batch::{BatchCompressResult, compress_slices_batch};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub use batch::{compress_slices_batch_gpu, compress_slices_batch_gpu_windowed};
+#[cfg(feature = "cuda")]
+pub use gpu_match::{GpuCudaStats, GpuTranscodeOptions, GpuTranscodeResult};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub use gpu_match::{GpuMatch, GpuMatchError, GpuMatchSearcher, GpuMatchTable};
-#[cfg(feature = "cuda")]
-pub use gpu_match::{GpuResidentStats, GpuTranscodeOptions, GpuTranscodeResult};
 
 pub type Pos = u16;
 

@@ -11,7 +11,10 @@ use cudarc::{
     nvrtc::{CompileOptions, compile_ptx_with_opts},
 };
 pub(in crate::deflate) use resident::DEFAULT_WINDOW;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+mod admission;
+use admission::{Capacity, CreationFailure, Pool};
 
 pub(super) struct CudaBackend {
     stream: Arc<CudaStream>,
@@ -19,7 +22,7 @@ pub(super) struct CudaBackend {
     packed: CudaFunction,
     aligned: CudaFunction,
     expand: CudaFunction,
-    workspace: Mutex<WorkspaceSlot<Workspace>>,
+    pool: Arc<Pool<Resource>>,
     resident: Option<Box<resident::ResidentPool>>,
 }
 
@@ -29,6 +32,7 @@ pub(super) struct CudaBackend {
 macro_rules! scratch_bounds {
     (; $($field:ident : $ty:ty = $initial:expr),+) => {};
     ($name:ident; $($field:ident : $ty:ty = $initial:expr),+) => {
+        #[derive(Clone, Copy, Debug)]
         struct $name { $($field: usize),+ }
         impl $name {
             const INITIAL: Self = Self { $($field: $initial),+ };
@@ -124,53 +128,6 @@ impl Retirement {
     }
 }
 
-/// A single exclusively leased, lazily allocated workspace. The caller
-/// holds its mutex for the entire operation, including cleanup.
-struct WorkspaceSlot<T> {
-    idle: Option<T>,
-    retirement: Retirement,
-}
-
-impl<T> Default for WorkspaceSlot<T> {
-    fn default() -> Self {
-        Self {
-            idle: None,
-            retirement: Retirement::default(),
-        }
-    }
-}
-
-impl<T> WorkspaceSlot<T> {
-    fn run<R>(
-        &mut self,
-        create: impl FnOnce() -> Result<T, GpuMatchError>,
-        operation: impl FnOnce(&mut T) -> Result<R, GpuMatchError>,
-        retire: impl FnOnce(Option<T>) -> Result<(), GpuMatchError>,
-    ) -> Result<R, GpuMatchError> {
-        self.retirement.check()?;
-        let workspace = match self.idle.take() {
-            Some(workspace) => workspace,
-            None => match create() {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    self.retirement.record(retire(None));
-                    return Err(error);
-                }
-            },
-        };
-        // The guard owns the workspace until the whole operation succeeds.
-        // Its cleanup also runs if the operation unwinds.
-        let mut guard = core::mem::DropGuard::new(workspace, |workspace| {
-            self.retirement.record(retire(Some(workspace)));
-        });
-        let result = operation(&mut guard);
-        if result.is_ok() {
-            self.idle = Some(core::mem::DropGuard::dismiss(guard));
-        }
-        result
-    }
-}
-
 /// Bind the owning context on the retirement thread, drop the allocation(s),
 /// and wait for queued frees. No extra synchronization on the success path.
 fn retire_workspace(
@@ -182,19 +139,6 @@ fn retire_workspace(
     let retired = discard();
     let completion = stream.synchronize().map_err(failure);
     deferred.and(bind).and(retired).and(completion)
-}
-
-impl Drop for CudaBackend {
-    fn drop(&mut self) {
-        let slot = self
-            .workspace
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(workspace) = slot.idle.take() {
-            slot.retirement
-                .record(retire_dense_workspace(&self.stream, Some(workspace)));
-        }
-    }
 }
 
 fn failure(error: impl core::error::Error + Send + Sync + 'static) -> GpuMatchError {
@@ -342,11 +286,82 @@ fn missing_scratch() -> GpuMatchError {
 
 fn retire_dense_workspace(
     stream: &CudaStream,
-    workspace: Option<Workspace>,
+    mut workspace: Workspace,
 ) -> Result<(), GpuMatchError> {
-    retire_workspace(stream, move || {
-        workspace.map_or(Ok(()), |mut workspace| workspace.discard_all())
-    })
+    retire_workspace(stream, move || workspace.discard_all())
+}
+
+impl DenseBounds {
+    const fn fits(self, requested: Self) -> bool {
+        self.input >= requested.input
+            && self.aligned_input >= requested.aligned_input
+            && self.predecessors >= requested.predecessors
+            && self.results >= requested.results
+    }
+
+    fn for_batch(batch: &GpuBatch) -> Result<Self, GpuMatchError> {
+        let bounds = batch
+            .inputs
+            .iter()
+            .fold(Self::INITIAL, |mut bounds, input| {
+                let len = input.input_len as usize;
+                bounds.input = bounds.input.max(input.input_words.len());
+                bounds.predecessors = bounds.predecessors.max(input.predecessors.len());
+                bounds.results = bounds.results.max(len);
+                if input.input_layout == InputLayout::Aligned {
+                    bounds.aligned_input = bounds.aligned_input.max(len);
+                }
+                bounds
+            });
+        // Cache identity is the actual rounded capacity, not the last input
+        // length. Nearby requests reuse buffers within the same size class.
+        Ok(Self {
+            input: allocation_capacity(bounds.input)?,
+            aligned_input: allocation_capacity(bounds.aligned_input)?,
+            predecessors: allocation_capacity(bounds.predecessors)?,
+            results: allocation_capacity(bounds.results)?,
+        })
+    }
+
+    const fn worst_case(len: usize) -> Self {
+        Self {
+            input: len.div_ceil(4),
+            aligned_input: len,
+            predecessors: len.saturating_sub(2).div_ceil(2),
+            results: len,
+        }
+    }
+}
+
+/// The capacity tag and resource variant are established together by the
+/// two acquisition entry points. Both use the same retirement machinery.
+enum Resource {
+    Dense {
+        stream: Arc<CudaStream>,
+        workspace: Box<Workspace>,
+    },
+    Resident(Box<resident::ResidentEncoder>),
+}
+
+impl Resource {
+    fn retire(self) -> Result<(), GpuMatchError> {
+        match self {
+            Self::Dense { stream, workspace } => retire_dense_workspace(&stream, *workspace),
+            Self::Resident(encoder) => encoder.retire(),
+        }
+    }
+
+    fn dense(stream: &Arc<CudaStream>) -> Result<Self, CreationFailure> {
+        let mut workspace = Workspace::empty();
+        if let Err(primary) = workspace.initialize(stream) {
+            let cleanup = retire_dense_workspace(stream, workspace);
+            return Err(CreationFailure { primary, cleanup });
+        }
+        Ok(Self::Dense {
+            stream: Arc::clone(stream),
+            workspace: Box::new(workspace),
+        })
+    }
 }
 
 /// Bound all four retained dense scratch allocations using the same
@@ -361,14 +376,9 @@ fn dense_geometry(total_bytes: usize, max_grid_x: u32) -> Result<SearchGeometry,
     let grid_positions = u64::from(max_grid_x) * u64::from(WORKGROUP_SIZE);
     let limit = usize::try_from(grid_positions.min(u64::from(u32::MAX))).unwrap_or(usize::MAX);
     let fits = |len: usize| {
-        DenseBounds {
-            input: len.div_ceil(4),
-            aligned_input: len,
-            predecessors: len.saturating_sub(2).div_ceil(2),
-            results: len,
-        }
-        .bytes()
-        .is_ok_and(|bytes| bytes <= total_bytes)
+        DenseBounds::worst_case(len)
+            .bytes()
+            .is_ok_and(|bytes| bytes <= total_bytes)
     };
     let mut low = 0;
     let mut high = limit;
@@ -401,8 +411,8 @@ impl CudaBackend {
         self.geometry
     }
 
-    pub(super) fn resident_stats(&self) -> Option<super::GpuResidentStats> {
-        self.resident.as_deref().map(resident::ResidentPool::stats)
+    pub(super) fn stats(&self) -> Result<super::GpuCudaStats, GpuMatchError> {
+        self.pool.stats()
     }
 
     #[expect(
@@ -429,16 +439,6 @@ impl CudaBackend {
         // dependencies exist. Avoid redundant events on every argument.
         unsafe { ctx.disable_event_tracking() };
 
-        let geometry = dense_geometry(
-            ctx.total_mem().map_err(failure)?,
-            u32::try_from(
-                ctx.attribute(
-                    cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
-                )
-                .map_err(failure)?,
-            )
-            .map_err(failure)?,
-        )?;
         let adapter_name = ctx.name().map_err(failure)?;
         let stream = ctx.default_stream();
         let (major, minor) = ctx.compute_capability().map_err(failure)?;
@@ -468,13 +468,30 @@ impl CudaBackend {
         let packed = module.load_function("search_packed").map_err(failure)?;
         let aligned = module.load_function("search_aligned").map_err(failure)?;
         let expand = module.load_function("expand_aligned").map_err(failure)?;
-        let workspace = Mutex::default();
-        let resident = use_resident
-            .then(|| resident::ResidentPool::new(
-                &ctx, &module,
-                u32::try_from(ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).map_err(failure)?).map_err(failure)?,
-            ).map(Box::new))
-            .transpose()?;
+        ctx.bind_to_thread().map_err(failure)?;
+        let (free, _) = cudarc::driver::result::mem_get_info().map_err(failure)?;
+        let geometry = dense_geometry(
+            free,
+            u32::try_from(
+                ctx.attribute(
+                    cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+                )
+                .map_err(failure)?,
+            )
+            .map_err(failure)?,
+        )?;
+        let pool = Arc::new(Pool::new(free, Resource::retire));
+        let resident = if use_resident {
+            let multiprocessors = u32::try_from(ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).map_err(failure)?).map_err(failure)?;
+            Some(Box::new(resident::ResidentPool::new(
+                &ctx,
+                &module,
+                Arc::clone(&pool),
+                multiprocessors,
+            )))
+        } else {
+            None
+        };
         Ok((
             Self {
                 stream,
@@ -482,7 +499,7 @@ impl CudaBackend {
                 packed,
                 aligned,
                 expand,
-                workspace,
+                pool,
                 resident,
             },
             adapter_name,
@@ -521,18 +538,20 @@ impl CudaBackend {
     }
 
     pub(super) fn execute(&self, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
-        let mut slot = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
-        slot.run(
-            || Ok(Workspace::empty()),
-            |workspace| {
-                workspace.initialize(&self.stream)?;
+        let capacity = Capacity::Dense(DenseBounds::for_batch(batch)?);
+        self.pool
+            .acquire(capacity, || Resource::dense(&self.stream))?
+            .run(|resource| {
+                let Resource::Dense { workspace, .. } = resource else {
+                    return Err(GpuMatchError::Message(
+                        "dense lease has incorrect resource kind".into(),
+                    ));
+                };
                 for input in &batch.inputs {
                     batch.tables[input.input_index] = self.search(workspace, input)?;
                 }
                 Ok(())
-            },
-            |workspace| retire_dense_workspace(&self.stream, workspace),
-        )
+            })
     }
 
     #[expect(
@@ -600,7 +619,6 @@ impl CudaBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     #[test]
     fn dense_geometry_derives_grid_and_scratch_limits() -> Result<(), GpuMatchError> {
@@ -608,15 +626,7 @@ mod tests {
         assert_eq!(small_grid.max_part_len, 7 * WORKGROUP_SIZE as usize);
         let bounded = dense_geometry(1024 * 1024, u32::MAX)?;
         let len = bounded.max_part_len;
-        let bytes = |len: usize| {
-            DenseBounds {
-                input: len.div_ceil(4),
-                aligned_input: len,
-                predecessors: len.saturating_sub(2).div_ceil(2),
-                results: len,
-            }
-            .bytes()
-        };
+        let bytes = |len: usize| DenseBounds::worst_case(len).bytes();
         assert!(bytes(len)? <= 1024 * 1024);
         assert!(bytes(len + 1)? > 1024 * 1024);
         assert!(dense_geometry(1, 7).is_err());
@@ -625,54 +635,35 @@ mod tests {
     }
 
     #[test]
-    fn dense_workspace_is_returned_only_after_success() -> Result<(), GpuMatchError> {
-        let mut slot = WorkspaceSlot::default();
-        let created = Cell::new(0);
-        let retired = Cell::new(0);
-        let create = || {
-            created.set(created.get() + 1);
-            Ok(Box::new(0u32))
-        };
-        let retire = |workspace: Option<Box<u32>>| {
-            if workspace.is_some() {
-                retired.set(retired.get() + 1);
-            }
-            drop(workspace);
-            Ok(())
-        };
-        slot.run(
-            create,
-            |workspace| {
-                **workspace += 1;
-                Ok(())
-            },
-            retire,
+    fn dense_batch_bounds_cover_every_layout_and_round_once() -> Result<(), GpuMatchError> {
+        let input = b"abc".repeat(344);
+        let packed = super::super::prepare_input(
+            0,
+            &input,
+            7,
+            super::super::DEFAULT_MAX_DIST,
+            super::super::InputPreparation::ForcedCuda(InputLayout::Packed),
         )?;
-        assert_eq!(slot.run(create, |workspace| Ok(**workspace), retire)?, 1);
-        assert_eq!(created.get(), 1);
-        let result = slot.run(
-            create,
-            |_| {
-                Err::<(), _>(GpuMatchError::Message(
-                    "injected dense operation failure".into(),
-                ))
-            },
-            retire,
+        let aligned = super::super::prepare_input(
+            1,
+            &input[..1025],
+            7,
+            super::super::DEFAULT_MAX_DIST,
+            super::super::InputPreparation::ForcedCuda(InputLayout::Aligned),
+        )?;
+        let batch = GpuBatch::new(vec![packed, aligned])?;
+        let bounds = DenseBounds::for_batch(&batch)?;
+        assert_eq!(bounds.results, allocation_capacity(input.len())?);
+        assert_eq!(bounds.aligned_input, allocation_capacity(1025)?);
+        for input in &batch.inputs {
+            assert!(bounds.input >= input.input_words.len());
+            assert!(bounds.predecessors >= input.predecessors.len());
+        }
+        assert_eq!(
+            bounds.bytes()?,
+            (bounds.input + bounds.aligned_input + bounds.predecessors + bounds.results)
+                * size_of::<u32>()
         );
-        assert!(result.is_err());
-        assert!(slot.idle.is_none());
-        assert_eq!(retired.get(), 1);
-        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            slot.run::<()>(
-                create,
-                |_| std::panic::resume_unwind(Box::new("injected dense unwind")),
-                retire,
-            )
-        }));
-        assert!(unwind.is_err());
-        assert!(slot.idle.is_none());
-        assert_eq!((created.get(), retired.get()), (2, 2));
-        assert_eq!(slot.run(create, |workspace| Ok(**workspace), retire)?, 0);
         Ok(())
     }
 
@@ -741,29 +732,25 @@ mod tests {
     #[ignore = "requires CUDA hardware and NVRTC"]
     fn cuda_dense_workspace_retires_failed_device_operation() -> Result<(), GpuMatchError> {
         let (backend, _) = CudaBackend::new(0, false)?;
-        let mut slot = backend.workspace.lock().map_err(GpuMatchError::poisoned)?;
-        let result = slot.run(
-            || Ok(Workspace::empty()),
-            |workspace| {
-                workspace.initialize(&backend.stream)?;
-                // A real allocation and zeroing are queued before the injected
-                // host error. Retirement must complete the queued frees.
+        let bounds = DenseBounds {
+            results: 1 << 20,
+            ..DenseBounds::INITIAL
+        };
+        let result = backend
+            .pool
+            .acquire(Capacity::Dense(bounds), || Resource::dense(&backend.stream))?
+            .run(|resource| {
+                let Resource::Dense { workspace, .. } = resource else {
+                    return Err(GpuMatchError::Message("expected dense fixture".into()));
+                };
                 workspace.results.reserve(1 << 20)?;
-                assert_eq!(
-                    workspace.allocated_bytes(),
-                    allocation_bytes(1 << 20, core::mem::size_of::<u32>())?
-                        + 3 * core::mem::size_of::<u32>()
-                );
+                assert_eq!(workspace.allocated_bytes(), bounds.bytes()?);
                 Err::<(), _>(GpuMatchError::Message(
                     "injected device operation failure".into(),
                 ))
-            },
-            |workspace| retire_dense_workspace(&backend.stream, workspace),
-        );
+            });
         assert!(result.is_err());
-        assert!(slot.idle.is_none());
-        slot.retirement.check()?;
-        drop(slot);
+        assert_eq!(backend.pool.stats()?.reserved_bytes, 0);
         let input = b"abc".repeat(8192);
         let prepared = super::super::prepare_input(
             0,
@@ -783,28 +770,5 @@ mod tests {
             })
         );
         Ok(())
-    }
-
-    #[test]
-    fn dense_workspace_cleanup_failure_blocks_recreation() {
-        let mut slot = WorkspaceSlot::<Box<u32>>::default();
-        let created = Cell::new(0);
-        let retired = Cell::new(0);
-        let create = || {
-            created.set(created.get() + 1);
-            Err(GpuMatchError::Message(
-                "injected constructor failure".into(),
-            ))
-        };
-        let retire = |workspace: Option<Box<u32>>| {
-            assert!(workspace.is_none());
-            drop(workspace);
-            retired.set(retired.get() + 1);
-            Err(GpuMatchError::Message("injected cleanup failure".into()))
-        };
-        assert!(slot.run(create, |_| Ok(()), retire).is_err());
-        assert!(slot.run(create, |_| Ok(()), retire).is_err());
-        assert_eq!((created.get(), retired.get()), (1, 1));
-        assert!(!slot.retirement.is_healthy());
     }
 }
