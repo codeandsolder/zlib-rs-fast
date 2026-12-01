@@ -4,8 +4,8 @@
 //! An index is not proof of a correct checksum: the device must check Adler
 //! against the decoded bytes before publishing any recompressed result.
 use super::{
-    FastDecodeOutput, Flags, INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT, InflateStateKind,
-    MAX_BITS, Mode, State,
+    CodecKind, FastDecodeOutput, Flags, INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT, MAX_BITS,
+    Mode, State,
     bitreader::{BitBuffer, BitReader},
     decode_distance_code, decode_huffman_code, inflate_fast_help_impl,
 };
@@ -183,7 +183,7 @@ impl<'a> IndexScanner<'a> {
         if input.len() < 6 || input.len() > u32::MAX as usize {
             return Err(ReturnCode::DataError);
         }
-        let mut state = State::new(InflateStateKind::Regular);
+        let mut state = State::new(CodecKind::Inflate);
         state.wrap = 1;
         state.wbits = 15;
         let mut reader = BitReader::from_buffer(BitBuffer::default(), input);

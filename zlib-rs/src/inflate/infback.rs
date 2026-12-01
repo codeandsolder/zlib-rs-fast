@@ -6,9 +6,9 @@ use crate::inflate::bitreader::BitReader;
 #[cfg(test)]
 use crate::inflate::writer::BackWriter;
 use crate::inflate::{
-    BackWindow, CodeLengthRepeat, Codes, Flags, INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT,
-    INFLATE_STRICT, InflateAllocOffsets, InflateConfig, InflateStateKind, InflateStream, MAX_BITS,
-    Mode, State, Table,
+    BackWindow, CodeLengthRepeat, CodecKind, Codes, Flags, INFLATE_FAST_MIN_HAVE,
+    INFLATE_FAST_MIN_LEFT, INFLATE_STRICT, InflateAllocOffsets, InflateConfig, InflateStream,
+    MAX_BITS, Mode, State, Table,
     back_io::{BackInput, BackOutput},
 };
 use crate::{MAX_WBITS, MIN_WBITS};
@@ -39,7 +39,7 @@ pub(super) fn back_init_window(
         return ReturnCode::StreamError;
     };
 
-    let mut state = State::new(InflateStateKind::Back);
+    let mut state = State::new(CodecKind::Back);
     // inflateBack uses the caller-provided window directly, so its typed aligned
     // allocation contains only the State and trailing storage-unit padding.
     state.back_window = window;

@@ -6,7 +6,7 @@ use crate::{
     ADLER32_INITIAL_VALUE, CRC32_INITIAL_VALUE, DeflateFlush, MAX_WBITS, MIN_WBITS, ReturnCode,
     abi_cursor::{SliceBudget, advance_abi_bytes},
     allocate::{ALLOCATION_BLOCK_BYTES, AlignedAllocationBlock, Allocator},
-    c_api::{gz_header, internal_state, z_checksum, z_stream},
+    c_api::{CodecKind, gz_header, internal_state, z_checksum, z_stream},
     crc32::{Crc32Fold, crc32},
     output_buffer::WritableBytes,
     state_ptr::StatePtr,
@@ -573,12 +573,14 @@ impl<'a> DeflateStream<'a> {
     /// Behavior is undefined if any of the following conditions are violated:
     ///
     /// - A non-null `strm` denotes aligned, writable stream storage for the returned lifetime.
-    /// - if not `NULL`, `strm` was initialized using [`init`] or the C ABI initializer;
-    ///   the caller cursor fields need not be initialized.
+    /// - A non-null state pointer identifies a live library-owned codec allocation,
+    ///   of any kind. Library-owned shell fields must be initialized, with exclusive
+    ///   access for the returned lifetime. Caller cursor fields need not be initialized.
+    ///   Other codec kinds are rejected before creating a typed view.
     #[inline]
     pub unsafe fn from_stream_mut(strm: *mut z_stream) -> Option<&'a mut Self> {
         // SAFETY: the caller guarantees the initialized allocator and state fields.
-        unsafe { crate::c_api::checked_state(strm.cast_const())? };
+        unsafe { crate::c_api::checked_state(strm.cast_const(), CodecKind::Deflate)? };
 
         // SAFETY: layout is verified; the caller cursor fields permit uninitialized storage.
         unsafe { strm.cast::<DeflateStream>().as_mut() }
@@ -589,13 +591,16 @@ impl<'a> DeflateStream<'a> {
     /// Behavior is undefined if any of the following conditions are violated:
     ///
     /// - A non-null `strm` denotes aligned, readable stream storage for the returned lifetime.
-    /// - if not `NULL`, `strm` as initialized using [`init`] or similar
+    /// - A non-null state pointer identifies a live library-owned codec allocation,
+    ///   of any kind, without concurrent mutation. Library-owned shell fields must
+    ///   be initialized; caller cursor fields need not be initialized.
+    ///   Other codec kinds are rejected before creating a typed view.
     #[must_use = "The returned option indicates whether the stream has the requested state."]
     #[inline]
     #[cfg(any(test, feature = "__internal-api"))]
     pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
         // SAFETY: the caller guarantees the initialized allocator and state fields.
-        unsafe { crate::c_api::checked_state(strm)? };
+        unsafe { crate::c_api::checked_state(strm, CodecKind::Deflate)? };
 
         // SAFETY: DeflateStream has an equivalent layout as z_stream; its caller cursor fields allow uninitialized storage.
         unsafe { strm.cast::<DeflateStream>().as_ref() }
@@ -1900,6 +1905,7 @@ impl MatchCandidate {
 
 #[repr(C, align(64))]
 pub struct State<'a> {
+    kind: CodecKind,
     status: Status,
 
     last_flush: i8, /* value of flush param for previous deflate call */
@@ -1907,7 +1913,6 @@ pub struct State<'a> {
     pub(crate) wrap: i8, /* bit 0 true for zlib, bit 1 true for gzip */
 
     pub(crate) strategy: Strategy,
-    pub(crate) level: i8,
 
     /// Whether or not a block is currently open for the QUICK deflation scheme.
     /// 0 if the block is closed, 1 if there is an active block, or 2 if there
@@ -1962,6 +1967,10 @@ pub struct State<'a> {
     /// makes decisions based on this field only cares whether the count is greater than 2, so
     /// an 8-bit counter is sufficient.
     pub(crate) matches: u8,
+
+    // The configuration level occupies the former alignment byte before block_start,
+    // leaving room for the common state kind in the first cache line.
+    pub(crate) level: i8,
 
     /// Window position at the beginning of the current output block. Gets
     /// negative when the window is moved backwards.
@@ -2041,6 +2050,8 @@ pub struct State<'a> {
     bl_desc: TreeDesc<{ 2 * BL_CODES + 1 }>, /* Huffman tree for bit lengths */
 }
 
+const _: () = assert!(core::mem::offset_of!(State<'static>, kind) == 0);
+
 // The hot fields of State are deliberately packed into 64-byte cache lines
 // on these 64-bit targets. Enforce the layout for library builds, including
 // the diagnostic counters that extend BitWriter by two machine words.
@@ -2056,7 +2067,7 @@ const _: () = {
     } else {
         0
     };
-    assert!(offset_of!(State<'static>, status) == 0);
+    assert!(offset_of!(State<'static>, status) == 1);
     assert!(offset_of!(State<'static>, _cache_line_0) == 64);
     assert!(offset_of!(State<'static>, _cache_line_1) == 128);
     assert!(offset_of!(State<'static>, _cache_line_2) == 192 + DIAGNOSTIC_BYTES);
@@ -2120,6 +2131,7 @@ impl<'a> State<'a> {
             sym_buf,
         } = buffers;
         Self {
+            kind: CodecKind::Deflate,
             status: self.status,
             last_flush: self.last_flush,
             wrap: self.wrap,
@@ -4651,6 +4663,7 @@ impl DeflateAllocOffsets {
         } = unsafe { self.initialize_buffers(aligned) };
 
         let state = State {
+            kind: CodecKind::Deflate,
             status: Status::Init,
             last_flush: 0,
             wrap: init.wrap,
