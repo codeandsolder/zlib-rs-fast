@@ -46,7 +46,8 @@ impl AnchorIndex {
         let slots = base.len().div_ceil(16).max(1).next_power_of_two() * 2;
         let mask = u32::try_from(slots - 1)?;
         let t = Instant::now();
-        let device_base = stream.clone_htod(if base.is_empty() { &[0] } else { base })?;
+        let upload: &[u8] = if base.is_empty() { &[0] } else { base };
+        let device_base = stream.clone_htod(upload)?;
         let mut table = stream.alloc_zeros::<u64>(slots)?;
         stream.synchronize()?;
         let upload_ms = t.elapsed().as_secs_f64() * 1000.0;

@@ -749,7 +749,13 @@ impl ResidentPool {
             ));
         }
         let limit = u32::try_from(expected).map_err(failure)?;
-        let indexed_source = if index::eligible(source) {
+        let indexed_source = if index::eligible(source)
+            && self
+                .pool
+                .can_fit(super::Capacity::Resident(LaneCapacity::transcode(
+                    expected.max(1),
+                    source.len(),
+                )))? {
             source.len()
         } else {
             0
