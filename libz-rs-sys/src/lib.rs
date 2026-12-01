@@ -42,6 +42,8 @@
 //! [`pointer::as_ref`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_ref
 //! [`pointer::as_mut`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_mut
 
+mod abi_span;
+
 #[cfg(feature = "gz")]
 mod gz;
 
@@ -690,52 +692,8 @@ pub unsafe extern "C" fn uncompress2_z(
     source: *const u8,
     sourceLen: *mut usize,
 ) -> c_int {
-    // stock zlib will just dereference a NULL pointer: that's UB.
-    // Hence us returning an error value is compatible
-    // SAFETY: the FFI contract requires a non-null destLen to be uniquely writable.
-    let Some(destLen) = (unsafe { destLen.as_mut() }) else {
-        return ReturnCode::StreamError as _;
-    };
-
-    // SAFETY: the caller provides a live writable source-length output.
-    let Some(sourceLen) = (unsafe { sourceLen.as_mut() }) else {
-        return ReturnCode::StreamError as _;
-    };
-
-    // Zero-capacity output does not require caller backing storage. The inflate
-    // core already uses its own scratch byte to distinguish an empty stream
-    // from one that would produce output.
-    let output = if *destLen == 0 {
-        &mut [][..]
-    } else {
-        // SAFETY: the contract guarantees a writable, disjoint destination
-        // span of this nonzero length whenever the pointer is non-null.
-        let Some(output) = (unsafe { slice_from_raw_parts_uninit_mut(dest, *destLen) }) else {
-            return ReturnCode::StreamError as _;
-        };
-        output
-    };
-
-    // A NULL source with zero length is an empty input span. Nonzero
-    // lengths still require a readable caller-owned buffer.
-    let input = if *sourceLen == 0 {
-        &[][..]
-    } else {
-        // SAFETY: the contract guarantees a readable input span of this
-        // nonzero length whenever the pointer is non-null.
-        let Some(input) = (unsafe { slice_from_raw_parts(source, *sourceLen) }) else {
-            return ReturnCode::StreamError as _;
-        };
-        input
-    };
-
-    let config = InflateConfig::default();
-    let (consumed, output, err) = zlib_rs::inflate::uncompress2(output, input, config);
-
-    *sourceLen = consumed;
-    *destLen = output.len();
-
-    err as c_int
+    // SAFETY: the caller supplies the initialized length objects and byte spans.
+    unsafe { uncompress_impl(dest, destLen, source, sourceLen) }
 }
 
 /// Inflates `source` into `dest` like [`uncompress`], and writes the final inflated size into `destLen` and the number
@@ -767,8 +725,12 @@ pub unsafe extern "C" fn uncompress2_z(
 ///     - `dest` and `*destLen` satisfy the requirements of [`core::slice::from_raw_parts_mut::<MaybeUninit<u8>>`]
 /// * Either
 ///     - `source` is `NULL`
-///     - `source` and `sourceLen` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
+///     - `source` and `*sourceLen` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
 /// * `sourceLen` satisfies the requirements of `&mut *sourceLen`
+/// Non-null length objects must be initialized. Overlapping buffers or length
+/// objects, or spans exceeding the native address range, return `Z_STREAM_ERROR`
+/// before creating references. Otherwise the caller must provide live storage
+/// for all advertised extents.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(uncompress2)))]
 pub unsafe extern "C" fn uncompress2(
@@ -777,35 +739,8 @@ pub unsafe extern "C" fn uncompress2(
     source: *const u8,
     sourceLen: *mut c_ulong,
 ) -> c_int {
-    // stock zlib will just dereference a NULL pointer: that's UB.
-    // Hence us returning an error value is compatible
-    // SAFETY: The caller provides an aligned writable destLen when non-null; as_mut checks null.
-    let Some(destLen) = (unsafe { destLen.as_mut() }) else {
-        return ReturnCode::StreamError as _;
-    };
-
-    // SAFETY: The caller provides an aligned writable sourceLen when non-null; as_mut checks null.
-    let Some(sourceLen) = (unsafe { sourceLen.as_mut() }) else {
-        return ReturnCode::StreamError as _;
-    };
-
-    // The C unsigned-long width is target-dependent. An advertised span
-    // larger than native address space cannot represent a valid Rust slice.
-    let (Ok(mut got), Ok(mut used)) = (usize::try_from(*destLen), usize::try_from(*sourceLen))
-    else {
-        return ReturnCode::StreamError as _;
-    };
-
-    // SAFETY: checked native lengths preserve both C buffer contracts.
-    let err = unsafe { uncompress2_z(dest, &raw mut got, source, &raw mut used) };
-
-    let (Ok(consumed), Ok(produced)) = (c_ulong::try_from(used), c_ulong::try_from(got)) else {
-        return ReturnCode::StreamError as _;
-    };
-    *sourceLen = consumed;
-    *destLen = produced;
-
-    err as c_int
+    // SAFETY: preserve the caller's actual C-width length objects and spans.
+    unsafe { uncompress_impl(dest, destLen, source, sourceLen) }
 }
 
 /// Decompresses as much data as possible, and stops when the input buffer becomes empty or the output buffer becomes full.
@@ -1031,14 +966,21 @@ pub unsafe extern "C" fn inflateBackEnd(strm: z_streamp) -> c_int {
 ///
 /// * Either
 ///     - `dest` is `NULL`
-///     - `dest` satisfies the requirements of `&mut *(dest as *mut MaybeUninit<z_stream>)`
+///     - `dest` points to writable, aligned shell storage which owns no live state.
 /// * Either
 ///     - `source` is `NULL`
 ///     - `source` points to aligned, exclusively accessible stream storage
 ///       with the initialized library-owned fields described in the module safety contract
+/// Overlapping source and destination shells are rejected before either is borrowed.
+/// Destination storage must otherwise be disjoint from the source state allocation
+/// and its retained caller-owned buffers.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateCopy)))]
 pub unsafe extern "C" fn inflateCopy(dest: *mut z_stream, source: *const z_stream) -> i32 {
+    if !abi_span::shells_disjoint(dest, source) {
+        return ReturnCode::StreamError as _;
+    }
+
     // SAFETY: dest identifies a writable, suitably aligned uninitialized z_stream-sized allocation under inflateCopy’s contract.
     let Some(dest) = (unsafe { dest.cast::<MaybeUninit<InflateStream>>().as_mut() }) else {
         return ReturnCode::StreamError as _;
@@ -1789,43 +1731,8 @@ pub unsafe extern "C" fn compress2_z(
     sourceLen: usize,
     level: c_int,
 ) -> c_int {
-    // stock zlib will just dereference a NULL pointer: that's UB.
-    // Hence us returning an error value is compatible
-    // SAFETY: the FFI contract requires a non-null destLen to be writable.
-    let Some(destLen) = (unsafe { destLen.as_mut() }) else {
-        return ReturnCode::StreamError as _;
-    };
-
-    // SAFETY: the caller owns a writable, disjoint output span of
-    // this length when dest is non-null.
-    let Some(output) = (unsafe { slice_from_raw_parts_uninit_mut(dest, *destLen) }) else {
-        return ReturnCode::StreamError as _;
-    };
-
-    // An empty source has no backing buffer requirement. A positive length
-    // still requires a non-null readable pointer.
-    let input = if sourceLen == 0 {
-        &[][..]
-    } else {
-        // SAFETY: non-null source is guaranteed readable for sourceLen bytes.
-        let Some(input) = (unsafe { slice_from_raw_parts(source, sourceLen) }) else {
-            return ReturnCode::StreamError as _;
-        };
-        input
-    };
-
-    let config = DeflateConfig::new(level);
-    let (output, err) = zlib_rs::deflate::compress_with_flush(
-        output,
-        input,
-        config,
-        DeflateFlush::Finish,
-        DEFAULT_ALLOCATOR,
-    );
-
-    *destLen = output.len();
-
-    err as c_int
+    // SAFETY: the caller supplies the initialized length object and byte spans.
+    unsafe { compress_impl(dest, destLen, source, sourceLen, level) }
 }
 
 /// Compresses `source` into `dest`, and writes the final deflated size into `destLen`.
@@ -1855,6 +1762,10 @@ pub unsafe extern "C" fn compress2_z(
 /// * Either
 ///     - `source` is `NULL`
 ///     - `source` and `sourceLen` satisfy the requirements of [`core::slice::from_raw_parts`]
+/// Non-null length objects must be initialized. Overlapping buffers or length
+/// objects, or spans exceeding the native address range, return `Z_STREAM_ERROR`
+/// before creating references. Otherwise the caller must provide live storage
+/// for all advertised extents.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(compress2)))]
 pub unsafe extern "C" fn compress2(
@@ -1864,26 +1775,8 @@ pub unsafe extern "C" fn compress2(
     sourceLen: c_ulong,
     level: c_int,
 ) -> c_int {
-    // stock zlib will just dereference a NULL pointer: that's UB.
-    // Hence us returning an error value is compatible
-    // SAFETY: The caller provides an aligned writable destLen pointer when non-null; as_mut rejects null.
-    let Some(destLen) = (unsafe { destLen.as_mut() }) else {
-        return ReturnCode::StreamError as _;
-    };
-
-    let (Ok(mut got), Ok(source_len)) = (usize::try_from(*destLen), usize::try_from(sourceLen))
-    else {
-        return ReturnCode::StreamError as _;
-    };
-    // SAFETY: both C byte lengths fit native address space and the caller
-    // supplies the documented readable/writable buffer spans.
-    let ret = unsafe { compress2_z(dest, &raw mut got, source, source_len, level) };
-    let Ok(produced) = c_ulong::try_from(got) else {
-        return ReturnCode::StreamError as _;
-    };
-    *destLen = produced;
-
-    ret
+    // SAFETY: preserve the caller's actual C-width length object and spans.
+    unsafe { compress_impl(dest, destLen, source, sourceLen, level) }
 }
 
 /// Returns an upper bound on the compressed size after [`compress`] or [`compress2`] on `sourceLen` bytes.
@@ -2206,14 +2099,21 @@ pub unsafe extern "C" fn deflateUsed(strm: z_streamp, bits: *mut c_int) -> c_int
 ///
 /// * Either
 ///     - `dest` is `NULL`
-///     - `dest` satisfies the requirements of `&mut *(dest as *mut MaybeUninit<z_stream>)`
+///     - `dest` points to writable, aligned shell storage which owns no live state.
 /// * Either
 ///     - `source` is `NULL`
 ///     - `source` points to aligned, readable stream storage
 ///       with the initialized library-owned fields described in the module safety contract
+/// Overlapping source and destination shells are rejected before either is borrowed.
+/// Destination storage must otherwise be disjoint from the source state allocation
+/// and its retained caller-owned buffers.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateCopy)))]
 pub unsafe extern "C" fn deflateCopy(dest: z_streamp, source: z_streamp) -> c_int {
+    if !abi_span::shells_disjoint(dest, source) {
+        return ReturnCode::StreamError as _;
+    }
+
     // SAFETY: dest is a suitably aligned, writable destination allocation for an uninitialized deflate stream and does not overlap source.
     let Some(dest) = (unsafe { dest.cast::<MaybeUninit<DeflateStream>>().as_mut() }) else {
         return ReturnCode::StreamError as _;
@@ -2776,6 +2676,108 @@ pub unsafe extern "C" fn deflateGetDictionary(
     }
 
     ReturnCode::Ok as _
+}
+
+/// One-shot decompression with the original caller-owned length objects.
+/// # Safety
+/// Non-null lengths must be live, initialized, aligned writable L objects.
+/// Nonempty byte spans must be live readable input or writable output. No
+/// other accesses may overlap the operation. Invalid geometry is rejected
+/// before references or slices are formed; pointer provenance is not checked.
+unsafe fn uncompress_impl<L: Copy + TryInto<usize> + TryFrom<usize>>(
+    dest: *mut u8,
+    dest_len: *mut L,
+    source: *const u8,
+    source_len: *mut L,
+) -> c_int {
+    if dest_len.is_null()
+        || source_len.is_null()
+        || !dest_len.is_aligned()
+        || !source_len.is_aligned()
+    {
+        return Z_STREAM_ERROR;
+    }
+    // SAFETY: both length objects are initialized and readable. Raw reads
+    // do not create overlapping mutable references, even if they coincide.
+    let (Ok(capacity), Ok(length)) = (
+        unsafe { dest_len.read() }.try_into(),
+        unsafe { source_len.read() }.try_into(),
+    ) else {
+        return Z_STREAM_ERROR;
+    };
+    if !abi_span::buffers_disjoint(dest, capacity, source, length, dest_len, Some(source_len)) {
+        return Z_STREAM_ERROR;
+    }
+    let output = if capacity == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: validated geometry plus caller-provided live allocation.
+        unsafe { core::slice::from_raw_parts_mut(dest.cast::<MaybeUninit<u8>>(), capacity) }
+    };
+    let input = if length == 0 {
+        &[][..]
+    } else {
+        // SAFETY: validated geometry plus caller-provided live allocation.
+        unsafe { core::slice::from_raw_parts(source, length) }
+    };
+    let (consumed, output, error) =
+        zlib_rs::inflate::uncompress2(output, input, InflateConfig::default());
+    let (Ok(consumed), Ok(produced)) = (L::try_from(consumed), L::try_from(output.len())) else {
+        return Z_STREAM_ERROR;
+    };
+    // SAFETY: both checked writable length objects are mutually disjoint and
+    // disjoint from the buffers. The temporary slices are no longer used.
+    unsafe {
+        source_len.write(consumed);
+        dest_len.write(produced);
+    }
+    error as c_int
+}
+
+/// One-shot compression with the original caller-owned length object.
+/// # Safety
+/// Same length and live buffer requirements as uncompress_impl; the source
+/// length is passed by value. Geometry is checked before creating slices.
+unsafe fn compress_impl<L: Copy + TryInto<usize> + TryFrom<usize>>(
+    dest: *mut u8,
+    dest_len: *mut L,
+    source: *const u8,
+    source_len: L,
+    level: c_int,
+) -> c_int {
+    if dest_len.is_null() || !dest_len.is_aligned() || dest.is_null() {
+        return Z_STREAM_ERROR;
+    }
+    // SAFETY: caller provides an initialized readable length object.
+    let (Ok(capacity), Ok(length)) = (unsafe { dest_len.read() }.try_into(), source_len.try_into())
+    else {
+        return Z_STREAM_ERROR;
+    };
+    if !abi_span::buffers_disjoint(dest, capacity, source, length, dest_len, None) {
+        return Z_STREAM_ERROR;
+    }
+    // SAFETY: validated non-null geometry and the caller's live output span.
+    let output =
+        unsafe { core::slice::from_raw_parts_mut(dest.cast::<MaybeUninit<u8>>(), capacity) };
+    let input = if length == 0 {
+        &[][..]
+    } else {
+        // SAFETY: validated geometry and the caller's live input span.
+        unsafe { core::slice::from_raw_parts(source, length) }
+    };
+    let (output, error) = zlib_rs::deflate::compress_with_flush(
+        output,
+        input,
+        DeflateConfig::new(level),
+        DeflateFlush::Finish,
+        DEFAULT_ALLOCATOR,
+    );
+    let Ok(produced) = L::try_from(output.len()) else {
+        return Z_STREAM_ERROR;
+    };
+    // SAFETY: the length object is writable and disjoint from both buffers.
+    unsafe { dest_len.write(produced) };
+    error as c_int
 }
 
 /// Write an optional C out-parameter without reading its previous value.

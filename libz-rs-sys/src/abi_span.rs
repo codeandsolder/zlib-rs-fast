@@ -1,0 +1,76 @@
+//! Address-only validation before forming Rust references from C arguments.
+//! These checks cannot establish provenance or allocation liveness.
+
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    start: usize,
+    end: usize,
+}
+
+impl Span {
+    pub(super) fn new<T>(pointer: *const T, count: usize) -> Option<Self> {
+        let bytes = count.checked_mul(core::mem::size_of::<T>())?;
+        let start = pointer.addr();
+        if bytes > isize::MAX as usize
+            || (bytes != 0 && (pointer.is_null() || !pointer.is_aligned()))
+        {
+            return None;
+        }
+        Some(Self {
+            start,
+            end: start.checked_add(bytes)?,
+        })
+    }
+
+    const fn overlaps(self, other: Self) -> bool {
+        self.start < self.end
+            && other.start < other.end
+            && self.start < other.end
+            && other.start < self.end
+    }
+}
+
+pub(super) fn disjoint(spans: &[Span]) -> bool {
+    let mut remaining = spans;
+    while let Some((first, rest)) = remaining.split_first() {
+        if rest.iter().any(|other| first.overlaps(*other)) {
+            return false;
+        }
+        remaining = rest;
+    }
+    true
+}
+
+pub(super) fn shells_disjoint<T>(destination: *mut T, source: *const T) -> bool {
+    match (Span::new(destination, 1), Span::new(source, 1)) {
+        (Some(destination), Some(source)) => disjoint(&[destination, source]),
+        _ => false,
+    }
+}
+
+/// The lengths themselves are writable C objects. Validate their geometry
+/// alongside the input and output buffers, including wrapper-width lengths.
+pub(super) fn buffers_disjoint<L>(
+    destination: *mut u8,
+    capacity: usize,
+    source: *const u8,
+    length: usize,
+    destination_length: *mut L,
+    source_length: Option<*mut L>,
+) -> bool {
+    let (Some(output), Some(input), Some(produced)) = (
+        Span::new(destination, capacity),
+        Span::new(source, length),
+        Span::new(destination_length, 1),
+    ) else {
+        return false;
+    };
+    if let Some(source_length) = source_length {
+        let Some(consumed) = Span::new(source_length, 1) else {
+            return false;
+        };
+        disjoint(&[output, input, produced, consumed])
+    } else {
+        disjoint(&[output, input, produced])
+    }
+}
