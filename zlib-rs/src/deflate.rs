@@ -5787,6 +5787,36 @@ mod test {
     }
 
     #[test]
+    fn shifted_periods_round_trip_at_every_level() {
+        let seed: Vec<u8> = (0..2048usize)
+            .map(|i| (i.wrapping_mul(73) ^ (i >> 3) ^ (i >> 8)).to_le_bytes()[0])
+            .collect();
+        let source: Vec<u8> = (0..100_123usize)
+            .map(|i| seed[(i + i / 8192) % seed.len()])
+            .collect();
+        for level in 1..=9 {
+            let config = DeflateConfig {
+                level,
+                window_bits: -15,
+                ..DeflateConfig::default()
+            };
+            let mut encoded = vec![0; compress_bound(source.len())];
+            let (encoded, status) = compress_slice(&mut encoded, &source, config);
+            assert_eq!(status, ReturnCode::Ok, "level {level}");
+            let mut decoded = vec![0xa5; source.len() + 16];
+            let (restored, status) =
+                crate::decompress_slice(&mut decoded, encoded, InflateConfig { window_bits: -15 });
+            assert_eq!(status, ReturnCode::Ok, "level {level}");
+            assert_eq!(restored.len(), source.len(), "level {level}");
+            assert_eq!(
+                restored.iter().zip(&source).position(|(a, b)| a != b),
+                None,
+                "level {level}"
+            );
+        }
+    }
+
+    #[test]
     fn all_valid_window_bits_slide_positions_and_round_trip() -> Result<(), &'static str> {
         // Cross multiple window slides at every supported zlib window size.
         // Exercising the encoder and inflater catches stale match positions
