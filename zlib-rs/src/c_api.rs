@@ -88,7 +88,7 @@ pub type z_streamp = *mut z_stream;
 /// # Safety
 /// A non-null pointer must reference live aligned stream storage with initialized
 /// allocator callbacks and state pointer. Other fields may be uninitialized.
-pub(crate) unsafe fn checked_state(stream: *const z_stream) -> Option<*mut internal_state> {
+pub unsafe fn checked_state(stream: *const z_stream) -> Option<*mut internal_state> {
     if stream.is_null() {
         return None;
     }

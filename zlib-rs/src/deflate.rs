@@ -2095,14 +2095,16 @@ enum DataType {
     Unknown = 2,
 }
 
-impl<'a> State<'a> {
+impl State<'_> {
     pub const BIT_BUF_SIZE: u8 = BitWriter::BIT_BUF_SIZE;
+}
 
+#[cfg(any(test, feature = "__internal-api"))]
+impl<'a> State<'a> {
     /// Clone stream state while rebinding every view that belongs to the destination allocation.
     ///
     /// Keeping this as an explicit field-wise construction makes new state fields a compile-time
     /// clone-policy decision instead of silently including them in a byte-for-byte state copy.
-    #[cfg(any(test, feature = "__internal-api"))]
     fn clone_rebound(
         &self,
         buffers: DeflateAllocBuffers<'a>,
@@ -2167,7 +2169,9 @@ impl<'a> State<'a> {
             bl_desc: self.bl_desc.clone(),
         }
     }
+}
 
+impl State<'_> {
     /// Encode the resident token block into pending bytes without touching caller I/O.
     pub(crate) fn encode_block(&mut self, is_last: bool) {
         encode_block_core(self, is_last);

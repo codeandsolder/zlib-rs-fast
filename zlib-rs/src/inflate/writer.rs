@@ -30,7 +30,7 @@ pub struct Writer<'a> {
     filled: usize,
 }
 
-impl<'a> Writer<'a> {
+impl Writer<'_> {
     /// Creates a new `Writer` from an uninitialized buffer.
     ///
     /// # Safety
@@ -44,13 +44,15 @@ impl<'a> Writer<'a> {
         let buf = unsafe { WeakSliceMut::from_raw_parts_mut(ptr.cast(), len) };
         Self { buf, filled: 0 }
     }
+}
 
+#[cfg(any(test, feature = "__internal-api"))]
+impl<'a> Writer<'a> {
     /// Reborrow a window with a prefix already produced by the decoder.
     ///
     /// # Safety
     /// The first filled bytes of buf must have been initialized.
     #[inline]
-    #[cfg(any(test, feature = "__internal-api"))]
     unsafe fn from_initialized_prefix(buf: &'a mut [MaybeUninit<u8>], filled: usize) -> Self {
         assert!(
             filled <= buf.len(),
@@ -61,7 +63,9 @@ impl<'a> Writer<'a> {
             filled,
         }
     }
+}
 
+impl Writer<'_> {
     /// Pointer to where the next byte will be written
     #[inline]
     pub const fn next_out(&mut self) -> *mut MaybeUninit<u8> {

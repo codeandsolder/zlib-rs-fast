@@ -424,7 +424,7 @@ pub fn uncompress2<'a>(
     (consumed, output, ret)
 }
 
-pub(crate) fn uncompress2_into<O: WritableBytes + ?Sized>(
+pub fn uncompress2_into<O: WritableBytes + ?Sized>(
     output: &mut O,
     input: &[u8],
     config: InflateConfig,
@@ -442,7 +442,7 @@ pub(crate) fn uncompress2_into<O: WritableBytes + ?Sized>(
 /// Stack-local whole-buffer decoder. The state owns no caller buffers or
 /// history storage; repeated independent jobs reuse only table/scratch storage.
 #[cfg(feature = "std")]
-pub(crate) struct WholeDecoder {
+pub struct WholeDecoder {
     window: InflateWindowSelection,
     state: State<'static>,
 }
@@ -876,7 +876,7 @@ pub struct State<'a> {
     back_window: BackWindow<'a>,
 }
 
-impl<'a> State<'a> {
+impl State<'_> {
     fn new(kind: InflateStateKind) -> Self {
         Self {
             kind,
@@ -928,12 +928,14 @@ impl<'a> State<'a> {
             total_allocation_size: 0,
         }
     }
+}
 
+#[cfg(any(test, feature = "__internal-api"))]
+impl<'a> State<'a> {
     /// Clone regular inflate state while rebinding the destination-owned history window.
     ///
     /// The explicit field list keeps `inflateCopy` semantics reviewable: adding a new state field
     /// requires choosing whether it is copied or rebound instead of silently joining a raw memcpy.
-    #[cfg(any(test, feature = "__internal-api"))]
     fn clone_rebound(
         &self,
         window: Window<'a>,
@@ -948,7 +950,6 @@ impl<'a> State<'a> {
             wbits: self.wbits,
             wrap: self.wrap,
             window,
-            #[cfg(any(test, feature = "__internal-api"))]
             back_window: BackWindow::empty(),
             ncode: self.ncode,
             nlen: self.nlen,
@@ -979,7 +980,9 @@ impl<'a> State<'a> {
             total_allocation_size,
         }
     }
+}
 
+impl State<'_> {
     /// Record one transmitted code-length-alphabet entry in RFC 1951 order.
     const fn append_code_length_alphabet(&mut self, length: u16) {
         self.lens[CODE_LENGTH_ORDER[self.have]] = length;
@@ -1331,7 +1334,7 @@ fn decode_distance_extension(
 /// DEFLATE block. A failed complement check is a format error, not a
 /// truncated or partially accepted length.
 #[inline]
-pub(super) fn stored_block_length(header: u32) -> Option<u16> {
+fn stored_block_length(header: u32) -> Option<u16> {
     let bytes = header.to_le_bytes();
     let len = u16::from_le_bytes([bytes[0], bytes[1]]);
     let complement = u16::from_le_bytes([bytes[2], bytes[3]]);

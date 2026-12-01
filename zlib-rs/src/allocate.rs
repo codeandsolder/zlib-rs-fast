@@ -252,11 +252,11 @@ const FAIL: Allocator<'static> = Allocator {
 // Offsets are part of the internal ABI overlay proof, not a way to mutate
 // callback configuration.
 #[cfg(feature = "rust-allocator")]
-pub(crate) const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = Some(RUST);
+pub const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = Some(RUST);
 #[cfg(all(not(feature = "rust-allocator"), feature = "c-allocator"))]
-pub(crate) const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = Some(C);
+pub const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = Some(C);
 #[cfg(not(any(feature = "rust-allocator", feature = "c-allocator")))]
-pub(crate) const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = None;
+pub const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = None;
 
 impl Allocator<'_> {
     pub(crate) const ZALLOC_OFFSET: usize = core::mem::offset_of!(Self, zalloc);
