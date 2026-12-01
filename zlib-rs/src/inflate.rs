@@ -3362,6 +3362,7 @@ pub fn sync_point(stream: &InflateStream) -> bool {
 }
 
 /// Snapshot the codec state into an independently owned stream.
+///
 /// The snapshot retains the caller cursor and header pointers, but owns its
 /// own codec allocation. Raw buffer operations on either owner still require
 /// their documented pointer lifetimes and exclusive-access contracts.
