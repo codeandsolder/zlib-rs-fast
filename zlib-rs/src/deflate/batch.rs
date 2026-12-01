@@ -1,13 +1,15 @@
 #[cfg(any(feature = "gpu", test))]
 use core::marker::PhantomData;
+#[cfg(feature = "gpu")]
+use core::{num::NonZeroUsize, ops::Range};
 use std::vec::Vec;
 
 #[cfg(test)]
 use super::compress_slice;
 #[cfg(feature = "gpu")]
-use super::gpu_match::{GpuMatchError, GpuMatchSearcher, GpuMatchTable};
-#[cfg(feature = "gpu")]
-use super::STD_MIN_MATCH;
+use super::gpu_match::{
+    validate_search_parameters, GpuMatchError, GpuMatchSearcher, GpuMatchTable,
+};
 #[cfg(any(feature = "gpu", test))]
 use super::{
     algorithm::{
@@ -22,6 +24,8 @@ use super::{
     compress_into_stream, reset_impl, DeflateConfig, DeflateFlush, DeflateStream, HashHistoryReset,
     ReturnCode,
 };
+#[cfg(feature = "gpu")]
+use super::{STD_MAX_MATCH, STD_MIN_MATCH};
 #[cfg(any(feature = "gpu", test))]
 use crate::abi_cursor::SliceBudget;
 #[cfg(any(feature = "gpu", test))]
@@ -97,6 +101,12 @@ impl BatchCodec {
         searcher: &GpuMatchSearcher,
         search_budget: u32,
     ) -> Result<Vec<BatchCompressResult>, GpuMatchError> {
+        #[cfg(feature = "cuda")]
+        if searcher.supports_resident(config) {
+            let window = NonZeroUsize::new(super::gpu_match::CUDA_DEFAULT_WINDOW)
+                .ok_or_else(|| GpuMatchError("invalid resident CUDA default window".into()))?;
+            return self.compress_gpu_windowed(jobs, config, searcher, search_budget, window);
+        }
         let Some((algorithm, tables)) = prepare_gpu_matches(jobs, config, |inputs, max_dist| {
             searcher.search_batch_with_pool(inputs, search_budget, max_dist, self)
         })?
@@ -122,6 +132,82 @@ impl BatchCodec {
             },
         ))
     }
+    /// Encode independent capped streams using bounded GPU match windows.
+    ///
+    /// Match tables are fetched only when the token producer reaches a new
+    /// window, preserving the exact whole-input search semantics and avoiding
+    /// search of an unconsumed tail after output exhaustion. Workers overlap
+    /// independent CPU encoding and device searches through the existing pool.
+    ///
+    /// # Errors
+    /// Returns a GPU search error if initialization, preparation or execution fails.
+    #[cfg(feature = "gpu")]
+    pub fn compress_gpu_windowed(
+        &self,
+        jobs: &mut [BatchJob<'_>],
+        config: DeflateConfig,
+        searcher: &GpuMatchSearcher,
+        search_budget: u32,
+        window_bytes: NonZeroUsize,
+    ) -> Result<Vec<BatchCompressResult>, GpuMatchError> {
+        let Some((algorithm, max_dist)) = gpu_configuration(config) else {
+            return Ok(self.compress(jobs, config));
+        };
+        validate_search_parameters(search_budget, max_dist)?;
+        #[cfg(feature = "cuda")]
+        if searcher.supports_resident(config) {
+            return self
+                .run_items(
+                    jobs,
+                    || {
+                        Ok(BatchCompressResult {
+                            written: 0,
+                            code: ReturnCode::StreamError,
+                        })
+                    },
+                    |_, job| {
+                        compress_resident_job(
+                            job,
+                            config,
+                            searcher,
+                            search_budget,
+                            super::gpu_match::ResidentSchedule {
+                                window: window_bytes,
+                                parallel: true,
+                            },
+                            max_dist,
+                        )
+                    },
+                )
+                .into_iter()
+                .collect();
+        }
+
+        self.run_items(
+            jobs,
+            || {
+                Ok(BatchCompressResult {
+                    written: 0,
+                    code: ReturnCode::StreamError,
+                })
+            },
+            |index, job| {
+                compress_windowed_job(
+                    index,
+                    job,
+                    config,
+                    algorithm,
+                    max_dist,
+                    window_bytes,
+                    |input, distance| {
+                        searcher.search_with_pool(input, search_budget, distance, self)
+                    },
+                )
+            },
+        )
+        .into_iter()
+        .collect()
+    }
 }
 
 /// Compress complete input buffers using a persistent GPU whole-input match table.
@@ -143,6 +229,12 @@ pub fn compress_slices_batch_gpu(
     searcher: &GpuMatchSearcher,
     search_budget: u32,
 ) -> Result<Vec<BatchCompressResult>, GpuMatchError> {
+    #[cfg(feature = "cuda")]
+    if searcher.supports_resident(config) {
+        let window = NonZeroUsize::new(super::gpu_match::CUDA_DEFAULT_WINDOW)
+            .ok_or_else(|| GpuMatchError("invalid resident CUDA default window".into()))?;
+        return compress_slices_batch_gpu_windowed(jobs, config, searcher, search_budget, window);
+    }
     let Some((algorithm, tables)) = prepare_gpu_matches(jobs, config, |inputs, max_dist| {
         searcher.search_batch_with_max_dist(inputs, search_budget, max_dist)
     })?
@@ -159,18 +251,172 @@ pub fn compress_slices_batch_gpu(
     ))
 }
 
+/// Compress independent streams with demand-driven, bounded GPU match tables.
+///
+/// The window size bounds the core searched positions, with additional exact
+/// DEFLATE history and lookahead. Output exhaustion stops future searches.
+/// Produced bytes and partial prefixes match the whole-input GPU API.
+///
+/// # Errors
+/// Returns a GPU search error when preparation, execution or readback fails.
+#[cfg(feature = "gpu")]
+pub fn compress_slices_batch_gpu_windowed(
+    jobs: &mut [BatchJob<'_>],
+    config: DeflateConfig,
+    searcher: &GpuMatchSearcher,
+    search_budget: u32,
+    window_bytes: NonZeroUsize,
+) -> Result<Vec<BatchCompressResult>, GpuMatchError> {
+    let Some((algorithm, max_dist)) = gpu_configuration(config) else {
+        return Ok(compress_synchronously(jobs, config));
+    };
+    validate_search_parameters(search_budget, max_dist)?;
+    #[cfg(feature = "cuda")]
+    if searcher.supports_resident(config) {
+        return jobs
+            .iter_mut()
+            .map(|job| {
+                compress_resident_job(
+                    job,
+                    config,
+                    searcher,
+                    search_budget,
+                    super::gpu_match::ResidentSchedule {
+                        window: window_bytes,
+                        parallel: false,
+                    },
+                    max_dist,
+                )
+            })
+            .collect();
+    }
+
+    jobs.iter_mut()
+        .enumerate()
+        .map(|(index, job)| {
+            compress_windowed_job(
+                index,
+                job,
+                config,
+                algorithm,
+                max_dist,
+                window_bytes,
+                |input, distance| searcher.search_with_max_dist(input, search_budget, distance),
+            )
+        })
+        .collect()
+}
+
+#[cfg(feature = "cuda")]
+fn compress_resident_job(
+    job: &mut BatchJob<'_>,
+    config: DeflateConfig,
+    searcher: &GpuMatchSearcher,
+    search_budget: u32,
+    schedule: super::gpu_match::ResidentSchedule,
+    max_dist: u32,
+) -> Result<BatchCompressResult, GpuMatchError> {
+    // SAFETY: the GPU result is bounded to the destination's declared limit;
+    // only the downloaded initialized prefix is copied and committed.
+    unsafe {
+        job.write(|input, output| {
+            match searcher.compress_resident(
+                input,
+                output.len(),
+                config,
+                search_budget,
+                schedule,
+                max_dist,
+            ) {
+                Ok((bytes, code)) => {
+                    let written = bytes.len();
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), output.byte_ptr(), written);
+                    (written, Ok(BatchCompressResult { written, code }))
+                }
+                Err(error) => (0, Err(error)),
+            }
+        })
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_configuration(config: DeflateConfig) -> Option<(Algorithm, u32)> {
+    let algorithm =
+        configured_algorithm(config).filter(|&algorithm| uses_match_search(algorithm))?;
+    Some((algorithm, configured_max_dist(config)?))
+}
+
+#[cfg(feature = "gpu")]
+struct MatchWindow {
+    core: Range<usize>,
+    origin: usize,
+    table: GpuMatchTable,
+}
+
+#[cfg(feature = "gpu")]
+fn compress_windowed_job(
+    job_index: usize,
+    job: &mut BatchJob<'_>,
+    config: DeflateConfig,
+    algorithm: Algorithm,
+    max_dist: u32,
+    window_bytes: NonZeroUsize,
+    mut search: impl FnMut(&[u8], u32) -> Result<GpuMatchTable, GpuMatchError>,
+) -> Result<BatchCompressResult, GpuMatchError> {
+    let input = job.input;
+    let mut window: Option<MatchWindow> = None;
+    let mut search_error = None;
+    let result = compress_external_job(
+        job_index,
+        job,
+        config,
+        algorithm,
+        &mut |_, state, position, work| {
+            if !work.is_external() {
+                return Err(MatchSearchError::WrongBackend);
+            }
+            let Some(position) = position.filter(|&position| position < input.len()) else {
+                return Ok(match_from_entry(state, position, None));
+            };
+            if !window
+                .as_ref()
+                .is_some_and(|window| window.core.contains(&position))
+            {
+                let core_start = position / window_bytes * window_bytes.get();
+                let core_end = core_start
+                    .saturating_add(window_bytes.get())
+                    .min(input.len());
+                let origin = core_start.saturating_sub(max_dist as usize - 1);
+                let end = core_end.saturating_add(STD_MAX_MATCH - 1).min(input.len());
+                let table = match search(&input[origin..end], max_dist) {
+                    Ok(table) => table,
+                    Err(error) => {
+                        search_error = Some(error);
+                        return Err(MatchSearchError::ExternalSearchFailed);
+                    }
+                };
+                window = Some(MatchWindow {
+                    core: core_start..core_end,
+                    origin,
+                    table,
+                });
+            }
+            let entry = window
+                .as_ref()
+                .and_then(|window| window.table.length_distance(position - window.origin));
+            Ok(match_from_entry(state, Some(position), entry))
+        },
+    );
+    search_error.map_or(Ok(result), Err)
+}
+
 #[cfg(feature = "gpu")]
 fn prepare_gpu_matches(
     jobs: &[BatchJob<'_>],
     config: DeflateConfig,
     search: impl FnOnce(&[&[u8]], u32) -> Result<Vec<GpuMatchTable>, GpuMatchError>,
 ) -> Result<Option<(Algorithm, Vec<GpuMatchTable>)>, GpuMatchError> {
-    let Some(algorithm) =
-        configured_algorithm(config).filter(|&algorithm| uses_match_search(algorithm))
-    else {
-        return Ok(None);
-    };
-    let Some(max_dist) = configured_max_dist(config) else {
+    let Some((algorithm, max_dist)) = gpu_configuration(config) else {
         return Ok(None);
     };
     let inputs = jobs.iter().map(|job| job.input).collect::<Vec<_>>();
@@ -205,7 +451,7 @@ const fn uses_match_search(algorithm: Algorithm) -> bool {
 }
 
 #[cfg(feature = "gpu")]
-fn configured_max_dist(config: DeflateConfig) -> Option<u32> {
+pub(super) fn configured_max_dist(config: DeflateConfig) -> Option<u32> {
     let mut window_bits = config.window_bits;
     let zlib_wrapper = if window_bits < 0 {
         if window_bits < -MAX_WBITS {
@@ -566,6 +812,19 @@ fn match_from_table(
     absolute_position: Option<usize>,
     table: &GpuMatchTable,
 ) -> MatchSearchResult {
+    match_from_entry(
+        state,
+        absolute_position,
+        absolute_position.and_then(|position| table.length_distance(position)),
+    )
+}
+
+#[cfg(feature = "gpu")]
+fn match_from_entry(
+    state: &State<'_>,
+    absolute_position: Option<usize>,
+    entry: Option<(u16, u16)>,
+) -> MatchSearchResult {
     let incumbent_length = if state.prev_length == 0 {
         STD_MIN_MATCH - 1
     } else {
@@ -577,7 +836,7 @@ fn match_from_table(
     let Some(absolute_position) = absolute_position else {
         return incumbent;
     };
-    let Some((length, distance)) = table.length_distance(absolute_position) else {
+    let Some((length, distance)) = entry else {
         return incumbent;
     };
     let candidate_length = usize::from(length).min(state.lookahead);
@@ -817,6 +1076,103 @@ mod tests {
         assert_eq!(decoded, inputs[1]);
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_resident_roundtrips_wrappers_strategies_and_exact_caps(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::Strategy;
+        let searcher = GpuMatchSearcher::new(Some("cuda:0"))?;
+        let window = NonZeroUsize::new(65_537).ok_or("window")?;
+        let mut seed = 0x1234_5678u32;
+        let random = (0..140_013)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed.to_le_bytes()[0]
+            })
+            .collect::<Vec<_>>();
+        let repeated = b"abc".repeat(73_017);
+        let mut mixed = random[..33_009].repeat(3);
+        mixed.extend_from_slice(&repeated);
+        let inputs = [b"".as_slice(), b"a", b"abc", &random, &repeated, &mixed];
+        for (window_bits, strategy) in [
+            (-15, Strategy::Default),
+            (9, Strategy::Default),
+            (15, Strategy::Filtered),
+            (15, Strategy::Fixed),
+            (31, Strategy::Default),
+        ] {
+            let config = DeflateConfig {
+                level: 9,
+                window_bits,
+                strategy,
+                ..DeflateConfig::default()
+            };
+            assert!(searcher.supports_resident(config));
+            for input in inputs {
+                check_resident_caps(&searcher, config, window, input)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn check_resident_caps(
+        searcher: &GpuMatchSearcher,
+        config: DeflateConfig,
+        window: NonZeroUsize,
+        input: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut full = Vec::new();
+        let result = compress_slices_batch_gpu_windowed(
+            &mut [BatchJob::with_vec(
+                input,
+                &mut full,
+                compress_bound(input.len()) + 512,
+            )?],
+            config,
+            searcher,
+            128,
+            window,
+        )?;
+        assert_eq!(result[0].code, ReturnCode::Ok);
+        let mut decoded = vec![0u8; input.len()];
+        let (decoded, code) = decompress_slice(
+            &mut decoded,
+            &full,
+            InflateConfig {
+                window_bits: config.window_bits,
+            },
+        );
+        assert_eq!(code, ReturnCode::Ok);
+        assert_eq!(decoded, input);
+        for cap in [0, 1, 2, full.len() - 1, full.len(), full.len() + 1] {
+            let mut output = vec![0x55; cap + 7];
+            let result = compress_slices_batch_gpu_windowed(
+                &mut [BatchJob::new(input, &mut output[..cap])],
+                config,
+                searcher,
+                128,
+                window,
+            )?[0];
+            let written = full.len().min(cap);
+            assert_eq!(result.written, written);
+            assert_eq!(
+                result.code,
+                if cap < full.len() {
+                    ReturnCode::BufError
+                } else {
+                    ReturnCode::Ok
+                }
+            );
+            assert_eq!(&output[..written], &full[..written]);
+            assert!(output[written..].iter().all(|&b| b == 0x55));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "gpu")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
@@ -914,6 +1270,171 @@ mod tests {
                 assert_eq!(code, ReturnCode::Ok, "level {level} index {index}");
                 assert_eq!(decoded, input.as_slice());
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "gpu", feature = "parallel"))]
+    #[test]
+    #[ignore = "requires a Vulkan compute adapter"]
+    fn mixed_gpu_batch_matches_sequential_partitions() -> Result<(), Box<dyn std::error::Error>> {
+        let searcher = GpuMatchSearcher::new(None)?;
+        let repeated = b"PDF compression repeated input ".repeat(20_000);
+        let varied = (0u8..=255).cycle().take(160_123).collect::<Vec<_>>();
+        let cpu_inputs = [b"".as_slice(), &repeated[..], &varied[..], b"small"];
+        let gpu_inputs = [&varied[..], b"short", &repeated[..], &varied[..]];
+        let cpu_caps = [64, compress_bound(repeated.len()), 0, 1024];
+        let gpu_caps = [64, 128, compress_bound(repeated.len()), 1024];
+        let config = DeflateConfig::new(9);
+        for workers in [1, 4] {
+            let pool = BatchCodec::new(NonZeroUsize::new(workers).ok_or("workers")?)?;
+            for window in [None, NonZeroUsize::new(65_537)] {
+                let run = |mixed: bool| -> Result<_, Box<dyn std::error::Error>> {
+                    let mut cpu_outputs = vec![Vec::new(); cpu_inputs.len()];
+                    let mut gpu_outputs = vec![Vec::new(); gpu_inputs.len()];
+                    let mut cpu_jobs = cpu_inputs
+                        .iter()
+                        .zip(&mut cpu_outputs)
+                        .zip(cpu_caps)
+                        .map(|((&input, output), cap)| BatchJob::with_vec(input, output, cap))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut gpu_jobs = gpu_inputs
+                        .iter()
+                        .zip(&mut gpu_outputs)
+                        .zip(gpu_caps)
+                        .map(|((&input, output), cap)| BatchJob::with_vec(input, output, cap))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let (cpu, gpu) = if mixed {
+                        pool.compress_mixed_gpu(
+                            &mut cpu_jobs,
+                            &mut gpu_jobs,
+                            config,
+                            &searcher,
+                            32,
+                            window,
+                        )?
+                    } else {
+                        let cpu = pool.compress(&mut cpu_jobs, config);
+                        let gpu = match window {
+                            Some(window) => pool.compress_gpu_windowed(
+                                &mut gpu_jobs,
+                                config,
+                                &searcher,
+                                32,
+                                window,
+                            )?,
+                            None => pool.compress_gpu(&mut gpu_jobs, config, &searcher, 32)?,
+                        };
+                        (cpu, gpu)
+                    };
+                    drop(cpu_jobs);
+                    drop(gpu_jobs);
+                    Ok((cpu, gpu, cpu_outputs, gpu_outputs))
+                };
+                assert_eq!(run(true)?, run(false)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[ignore = "requires a Vulkan compute adapter"]
+    fn windowed_gpu_matches_whole_input_and_stops_on_exhausted_output(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let searcher = GpuMatchSearcher::new(None)?;
+        let mut seed = 0x9e37_79b9u32;
+        let random = (0..230_013)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed.to_le_bytes()[0]
+            })
+            .collect::<Vec<_>>();
+        let periodic = random[..32_503].repeat(9);
+        let repeated = b"periodic/PDF/stream/".repeat(17_000);
+        let window_bytes = NonZeroUsize::new(65_537).ok_or("nonzero window")?;
+        for (level, window_bits) in [(2, -15), (6, 9), (9, 31)] {
+            let config = DeflateConfig {
+                level,
+                window_bits,
+                ..DeflateConfig::default()
+            };
+            let inputs: [&[u8]; 7] = [
+                b"", b"abc", &random, &periodic, &repeated, &random, &periodic,
+            ];
+            let caps = [
+                64,
+                64,
+                1_024,
+                compress_bound(periodic.len()) + 64,
+                compress_bound(repeated.len()) + 64,
+                compress_bound(random.len()) + 64,
+                0,
+            ];
+            let run = |windowed: bool| -> Result<_, Box<dyn std::error::Error>> {
+                let mut outputs = vec![Vec::new(); inputs.len()];
+                let results = {
+                    let mut jobs = inputs
+                        .iter()
+                        .zip(&mut outputs)
+                        .zip(caps)
+                        .map(|((&input, output), cap)| BatchJob::with_vec(input, output, cap))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if windowed {
+                        compress_slices_batch_gpu_windowed(
+                            &mut jobs,
+                            config,
+                            &searcher,
+                            32,
+                            window_bytes,
+                        )?
+                    } else {
+                        compress_slices_batch_gpu(&mut jobs, config, &searcher, 32)?
+                    }
+                };
+                Ok((outputs, results))
+            };
+            let expected = run(false)?;
+            assert_eq!(run(true)?, expected);
+            #[cfg(feature = "parallel")]
+            {
+                let pool = BatchCodec::new(NonZeroUsize::new(4).ok_or("workers")?)?;
+                let mut outputs = vec![Vec::new(); inputs.len()];
+                let mut jobs = inputs
+                    .iter()
+                    .zip(&mut outputs)
+                    .zip(caps)
+                    .map(|((&input, output), cap)| BatchJob::with_vec(input, output, cap))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let results =
+                    pool.compress_gpu_windowed(&mut jobs, config, &searcher, 32, window_bytes)?;
+                drop(jobs);
+                assert_eq!((outputs, results), expected);
+            }
+            let (algorithm, max_dist) = gpu_configuration(config).ok_or("GPU configuration")?;
+            let mut output = Vec::new();
+            let mut job = BatchJob::with_vec(&random, &mut output, 1024)?;
+            let mut submitted_bytes = 0;
+            let result = compress_windowed_job(
+                0,
+                &mut job,
+                config,
+                algorithm,
+                max_dist,
+                window_bytes,
+                |input, distance| {
+                    submitted_bytes += input.len();
+                    searcher.search_with_max_dist(input, 32, distance)
+                },
+            )?;
+            assert_eq!(result.code, ReturnCode::BufError);
+            assert!(
+                submitted_bytes < random.len(),
+                "searched {submitted_bytes} of {} bytes",
+                random.len()
+            );
         }
         Ok(())
     }
