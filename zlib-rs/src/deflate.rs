@@ -2041,6 +2041,27 @@ pub struct State<'a> {
     bl_desc: TreeDesc<{ 2 * BL_CODES + 1 }>, /* Huffman tree for bit lengths */
 }
 
+// The hot fields of State are deliberately packed into 64-byte cache lines
+// on these 64-bit targets. Enforce the layout for library builds, including
+// the diagnostic counters that extend BitWriter by two machine words.
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    const DIAGNOSTIC_BYTES: usize = if cfg!(feature = "zlib-debug") {
+        2 * size_of::<usize>()
+    } else {
+        0
+    };
+    assert!(offset_of!(State<'static>, status) == 0);
+    assert!(offset_of!(State<'static>, _cache_line_0) == 64);
+    assert!(offset_of!(State<'static>, _cache_line_1) == 128);
+    assert!(offset_of!(State<'static>, _cache_line_2) == 192 + DIAGNOSTIC_BYTES);
+    assert!(offset_of!(State<'static>, _cache_line_3) == 256 + DIAGNOSTIC_BYTES);
+};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[cfg_attr(feature = "__internal-fuzz", derive(arbitrary::Arbitrary))]
 pub enum Strategy {
@@ -2409,7 +2430,6 @@ impl<'a> State<'a> {
         const END_BLOCK: usize = 256;
 
         // Initialize the trees.
-        // TODO would a memset also work here?
 
         for value in &mut self.l_desc.dyn_tree[..L_CODES] {
             *value.freq_mut() = 0;
@@ -3264,7 +3284,6 @@ fn zng_tr_flush_block(
     } else if static_lenb == opt_lenb {
         state.bit_writer.emit_tree(BlockType::StaticTrees, last);
         state.compress_block_static_trees();
-    // cmpr_bits_add(s, s.static_len);
     } else {
         state.bit_writer.emit_tree(BlockType::DynamicTrees, last);
         send_all_trees(
@@ -3277,16 +3296,10 @@ fn zng_tr_flush_block(
         state.compress_block_dynamic_trees();
     }
 
-    // TODO
-    // This check is made mod 2^32, for files larger than 512 MB and unsigned long implemented on 32 bits.
-    // assert_eq!(state.compressed_len, state.bits_sent, "bad compressed size");
-
     state.init_block();
     if last {
         state.bit_writer.emit_align();
     }
-
-    // Tracev((stderr, "\ncomprlen {}(%lu) ", s->compressed_len>>3, s->compressed_len-7*last));
 }
 
 fn encode_block_core(state: &mut State<'_>, is_last: bool) {
@@ -10413,21 +10426,5 @@ mod test {
             assert_eq!(status, ReturnCode::Ok);
             assert_eq!(restored, input);
         }
-    }
-
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    mod _cache_lines {
-        use super::State;
-        // FIXME: once zlib-rs Minimum Supported Rust Version >= 1.77, switch to core::mem::offset_of
-        // and move this _cache_lines module from up a level from tests to super::
-        use memoffset::offset_of;
-
-        const _: () = assert!(offset_of!(State, status) == 0);
-        const _: () = assert!(offset_of!(State, _cache_line_0) == 64);
-        const _: () = assert!(offset_of!(State, _cache_line_1) == 128);
-        #[cfg(not(feature = "zlib-debug"))] // ZLIB_DEBUG adds 16 bytes
-        const _: () = assert!(offset_of!(State, _cache_line_2) == 192);
-        #[cfg(not(feature = "zlib-debug"))] // ZLIB_DEBUG adds 16 bytes
-        const _: () = assert!(offset_of!(State, _cache_line_3) == 256);
     }
 }
