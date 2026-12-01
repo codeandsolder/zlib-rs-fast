@@ -6,6 +6,5 @@
   ],
   "separateMajorMinor": false,
   "separateMultipleMajor": false,
-  "prConcurrentLimit": 3,
-  "rebaseWhen": "conflicted"
+  "prConcurrentLimit": 3
 }
