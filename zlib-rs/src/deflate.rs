@@ -1908,11 +1908,10 @@ pub struct State<'a> {
     kind: CodecKind,
     status: Status,
 
-    last_flush: i8, /* value of flush param for previous deflate call */
-
     pub(crate) wrap: i8, /* bit 0 true for zlib, bit 1 true for gzip */
 
     pub(crate) strategy: Strategy,
+    pub(crate) level: i8,
 
     /// Whether or not a block is currently open for the QUICK deflation scheme.
     /// 0 if the block is closed, 1 if there is an active block, or 2 if there
@@ -1968,9 +1967,9 @@ pub struct State<'a> {
     /// an 8-bit counter is sufficient.
     pub(crate) matches: u8,
 
-    // The configuration level occupies the former alignment byte before block_start,
-    // leaving room for the common state kind in the first cache line.
-    pub(crate) level: i8,
+    // Outer-call flush history occupies the former alignment byte before
+    // block_start, preserving the hot match-search and configuration offsets.
+    last_flush: i8,
 
     /// Window position at the beginning of the current output block. Gets
     /// negative when the window is moved backwards.
@@ -2068,6 +2067,8 @@ const _: () = {
         0
     };
     assert!(offset_of!(State<'static>, status) == 1);
+    assert!(offset_of!(State<'static>, level) == 4);
+    assert!(offset_of!(State<'static>, last_flush) == 95);
     assert!(offset_of!(State<'static>, _cache_line_0) == 64);
     assert!(offset_of!(State<'static>, _cache_line_1) == 128);
     assert!(offset_of!(State<'static>, _cache_line_2) == 192 + DIAGNOSTIC_BYTES);

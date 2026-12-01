@@ -27,9 +27,11 @@ impl Codec {
     }
 
     /// # Safety
-    /// The stream must have been successfully initialized by this codec.
+    /// A non-null stream must have initialized library-owned fields and a
+    /// null or live library-owned state pointer of any codec kind.
     unsafe fn end(self, stream: z_streamp) -> c_int {
-        // SAFETY: the caller guarantees a live state of the matching kind.
+        // SAFETY: the caller guarantees initialized shell fields and a null or
+        // live library-owned state; each end operation checks its codec kind.
         unsafe {
             match self {
                 Self::Deflate => deflateEnd(stream),
@@ -403,9 +405,9 @@ mod partial_abi {
                 }
             }
         }
-        // SAFETY: null stream pointers are valid rejected inputs for every
-        // operation exercised by this fixture.
         for requested in CODECS {
+            // SAFETY: null stream pointers are valid rejected inputs for every
+            // operation exercised by this fixture.
             unsafe { assert_rejected(null_mut(), requested) };
         }
     }

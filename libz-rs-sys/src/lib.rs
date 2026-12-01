@@ -1449,7 +1449,7 @@ pub unsafe extern "C" fn inflateSetDictionary(
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateGetHeader)))]
 pub unsafe extern "C" fn inflateGetHeader(strm: z_streamp, head: gz_headerp) -> c_int {
-    // SAFETY: The caller provides a live, initialized inflate stream for non-null strm; the converter handles null.
+    // SAFETY: The caller supplies library-initialized stream storage; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2128,7 +2128,7 @@ pub unsafe extern "C" fn deflatePending(
     pending: *mut c_uint,
     bits: *mut c_int,
 ) -> c_int {
-    // SAFETY: The deflate stream is initialized and live for non-null strm; this query takes an immutable borrow.
+    // SAFETY: The caller supplies readable library-initialized stream storage; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_ref(strm.cast_const()) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2175,7 +2175,7 @@ pub unsafe extern "C" fn deflatePending(
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateUsed)))]
 pub unsafe extern "C" fn deflateUsed(strm: z_streamp, bits: *mut c_int) -> c_int {
-    // SAFETY: The deflate stream is initialized and live for non-null strm; this query takes an immutable borrow.
+    // SAFETY: The caller supplies readable library-initialized stream storage; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_ref(strm.cast_const()) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2455,7 +2455,7 @@ pub unsafe extern "C" fn deflateTune(
     nice_length: c_int,
     max_chain: c_int,
 ) -> c_int {
-    // SAFETY: The caller provides a live initialized deflate stream when non-null; the converter handles null.
+    // SAFETY: The caller supplies exclusive library-initialized stream storage; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };

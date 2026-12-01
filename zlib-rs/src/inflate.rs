@@ -211,26 +211,6 @@ pub unsafe fn set_mode_sync(strm: *mut z_stream) {
 }
 
 impl<'a> InflateStream<'a> {
-    /// # Safety
-    ///
-    /// Behavior is undefined if any of the following conditions are violated:
-    ///
-    /// - `strm` satisfies the conditions of [`pointer::as_ref`]
-    /// - A non-null state pointer identifies a live library-owned codec allocation,
-    ///   of any kind, without concurrent mutation. Library-owned shell fields must
-    ///   be initialized; caller cursor fields need not be initialized.
-    ///
-    /// [`pointer::as_ref`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_ref
-    #[inline]
-    #[cfg(feature = "__internal-api")]
-    unsafe fn from_stream_ref_kind(strm: *const z_stream, kind: CodecKind) -> Option<&'a Self> {
-        // SAFETY: the caller guarantees initialized allocator and state fields.
-        unsafe { crate::c_api::checked_state(strm, kind)? };
-
-        // SAFETY: InflateStream has an equivalent layout as z_stream.
-        unsafe { strm.cast::<InflateStream>().as_ref() }
-    }
-
     #[inline]
     unsafe fn from_stream_mut_kind(strm: *mut z_stream, kind: CodecKind) -> Option<&'a mut Self> {
         // SAFETY: inspect only initialized shell fields and the common kind
@@ -252,9 +232,11 @@ impl<'a> InflateStream<'a> {
     #[must_use = "The returned option indicates whether the stream has the requested state."]
     #[cfg(feature = "__internal-api")]
     pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
-        // SAFETY: the caller's validity and lifetime contract is passed
-        // unchanged to the kind-checking regular-inflate constructor.
-        unsafe { Self::from_stream_ref_kind(strm, CodecKind::Inflate) }
+        // SAFETY: the caller guarantees live initialized library-owned fields.
+        unsafe { crate::c_api::checked_state(strm, CodecKind::Inflate)? };
+        // SAFETY: the checked codec kind and equivalent ABI layout permit
+        // the typed shared view; caller cursors can remain uninitialized.
+        unsafe { strm.cast::<InflateStream>().as_ref() }
     }
 
     /// Convert a regular `inflateInit*` stream. `BackInit` streams are deliberately rejected.
