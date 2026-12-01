@@ -5,21 +5,12 @@ mod cuda;
 #[cfg(feature = "cuda")]
 pub(super) use cuda::DEFAULT_WINDOW as CUDA_DEFAULT_WINDOW;
 
-use std::{
-    fmt,
-    num::NonZeroU64,
-    ops::Range,
-    sync::{Mutex, mpsc},
-};
+mod vulkan;
 
-use bytemuck::cast_slice;
-use wgpu::{
-    Adapter, Backends, BindGroupDescriptor, BindGroupEntry, BindingResource, Buffer, BufferBinding,
-    BufferUsages, CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline,
-    ComputePipelineDescriptor, Device, DeviceDescriptor, DeviceType, ExperimentalFeatures,
-    Features, Instance, InstanceDescriptor, Limits, MemoryHints, PipelineCompilationOptions, Queue,
-    ShaderModuleDescriptor, Trace,
-};
+use std::{fmt, ops::Range};
+use wgpu::Limits;
+
+use vulkan::VulkanBackend;
 
 #[cfg(feature = "cuda")]
 #[derive(Clone, Copy)]
@@ -85,230 +76,6 @@ const COOPERATIVE_SPAN: u32 = (WORKGROUP_SIZE + MAX_MATCH - 1).next_multiple_of(
 // The cooperative verifier assigns one word of the overlapping span per lane.
 const _: () = assert!(COOPERATIVE_SPAN <= WORKGROUP_SIZE * 4);
 const DEFAULT_MAX_DIST: u32 = 32_768 - (258 + 3 + 1);
-
-const SHADER: &str = r"
-struct Params {
-    input_len: u32,
-    max_dist: u32,
-    repeat_groups: u32,
-    search_budget: u32,
-}
-
-@group(0) @binding(0) var<storage, read> input_words: array<u32>;
-@group(0) @binding(1) var<storage, read> predecessors: array<u32>;
-@group(0) @binding(2) var<storage, read_write> results: array<u32>;
-@group(0) @binding(3) var<uniform> params: Params;
-
-fn load_byte(index: u32) -> u32 {
-    if aligned_input { return input_words[index] & 0xffu; }
-    let word = input_words[index >> 2u];
-    return (word >> ((index & 3u) * 8u)) & 0xffu;
-}
-
-fn load_u32(index: u32) -> u32 {
-    if aligned_input { return input_words[index]; }
-    let word_index = index >> 2u;
-    let shift = (index & 3u) * 8u;
-    let low = input_words[word_index] >> shift;
-    if shift == 0u {
-        return low;
-    }
-    return low | (input_words[word_index + 1u] << (32u - shift));
-}
-
-// Each 32-bit word carries two unsigned 16-bit backward distances.
-// Zero terminates a chain; a nonzero distance can never denote the current byte.
-fn predecessor_distance(position: u32) -> u32 {
-    return (predecessors[position >> 1u] >> ((position & 1u) * 16u)) & 0xffffu;
-}
-
-// Return as soon as an unequal word identifies the first differing byte.
-// No subsequent smaller-width loop needs to repeat that comparison.
-fn common_length(position: u32, candidate: u32, max_len: u32, probe: u32) -> u32 {
-    var length = 0u;
-    if max_len >= 4u {
-        let difference = probe ^ load_u32(candidate);
-        if difference != 0u { return countTrailingZeros(difference) >> 3u; }
-        length = 4u;
-    }
-    loop {
-        if max_len - length < 16u { break; }
-        var difference = load_u32(position + length) ^ load_u32(candidate + length);
-        if difference != 0u { return length + (countTrailingZeros(difference) >> 3u); }
-        difference = load_u32(position + length + 4u) ^ load_u32(candidate + length + 4u);
-        if difference != 0u { return length + 4u + (countTrailingZeros(difference) >> 3u); }
-        difference = load_u32(position + length + 8u) ^ load_u32(candidate + length + 8u);
-        if difference != 0u { return length + 8u + (countTrailingZeros(difference) >> 3u); }
-        difference = load_u32(position + length + 12u) ^ load_u32(candidate + length + 12u);
-        if difference != 0u { return length + 12u + (countTrailingZeros(difference) >> 3u); }
-        length += 16u;
-    }
-    loop {
-        if max_len - length < 4u { break; }
-        let difference = load_u32(position + length) ^ load_u32(candidate + length);
-        if difference != 0u { return length + (countTrailingZeros(difference) >> 3u); }
-        length += 4u;
-    }
-    loop {
-        if length >= max_len || load_byte(position + length) != load_byte(candidate + length) { break; }
-        length += 1u;
-    }
-    return length;
-}
-
-// A longer match must contain every triple in the known matching prefix.
-// Intersect three chain bounds by choosing the farthest safe predecessor.
-fn shifted_offset(candidate: u32, length: u32) -> u32 {
-    let tail = length - 3u;
-    let middle = tail / 2u;
-    var offset = 0u;
-    var distance = predecessor_distance(candidate);
-    if distance == 0u { return 0u; }
-    let tail_distance = predecessor_distance(candidate + tail);
-    if tail_distance == 0u { return tail; }
-    if tail_distance > distance {
-        offset = tail;
-        distance = tail_distance;
-    }
-    let middle_distance = predecessor_distance(candidate + middle);
-    if middle_distance == 0u || middle_distance > distance { return middle; }
-    return offset;
-}
-
-// The entire group shares one nearest-distance candidate. Collectively
-// compare the union of the 128 overlapping maximum-length matches.
-// This is an exact shortcut: lanes with different predecessors still search.
-var<workgroup> repeat_distance: u32;
-var<workgroup> repeat_equal: atomic<u32>;
-
-fn cooperative_distance(base: u32, lane: u32) -> u32 {
-    // 128 starts with 258 bytes of lookahead span 385 bytes; round
-    // to complete words so each participating lane performs one load.
-    let span = cooperative_span;
-    if params.repeat_groups == 0u || params.input_len - base < span {
-        return 0u;
-    }
-    if lane == 0u {
-        let first = predecessor_distance(base);
-        let last = predecessor_distance(base + group_size - 1u);
-        var selected = 0u;
-        if first != 0u && first == last && first <= base && first < params.max_dist {
-            selected = first;
-        }
-        repeat_distance = selected;
-        atomicStore(&repeat_equal, 1u);
-    }
-    let distance = workgroupUniformLoad(&repeat_distance);
-    if distance == 0u { return 0u; }
-    if lane < span / 4u {
-        let offset = base + lane * 4u;
-        if load_u32(offset) != load_u32(offset - distance) {
-            atomicStore(&repeat_equal, 0u);
-        }
-    }
-    workgroupBarrier();
-    if atomicLoad(&repeat_equal) == 0u { return 0u; }
-    return distance;
-}
-
-@compute @workgroup_size(group_size)
-fn search(
-    @builtin(workgroup_id) group: vec3<u32>,
-    @builtin(num_workgroups) grid: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32,
-) {
-    // Flatten rows of workgroups. Guard padded groups before multiplying so
-    // position arithmetic is valid even at the u32 input-length boundary.
-    let group_index = group.y * grid.x + group.x;
-    if group_index > (params.input_len - 1u) / group_size { return; }
-    let base = group_index * group_size;
-    let shared_distance = cooperative_distance(base, lane);
-    let position = base + lane;
-    if position >= params.input_len { return; }
-    if shared_distance != 0u && predecessor_distance(position) == shared_distance {
-        results[position] = (shared_distance << 16u) | max_match;
-        return;
-    }
-    if params.input_len - position < 3u {
-        results[position] = 0u;
-        return;
-    }
-
-    var minimum_start = 0u;
-    if position >= params.max_dist {
-        // zlib's matcher uses cur_match > strstart - max_dist, not >=.
-        minimum_start = position - params.max_dist + 1u;
-    }
-
-    var cursor = position;
-    var chain_offset = 0u;
-    var distance = predecessor_distance(cursor);
-    let max_len = min(max_match, params.input_len - position);
-    var probe = 0u;
-    if max_len >= 4u { probe = load_u32(position); }
-
-    var best_len = 0u;
-    var best_distance = 0u;
-    var best_probe = probe;
-    var visited = 0u;
-
-    // Walk newest to oldest, shifting to a more selective interior triple
-    // when a longer prefix proves that the skipped candidates cannot improve it.
-    loop {
-        if best_len == max_len || distance == 0u || visited >= params.search_budget {
-            break;
-        }
-        if distance > cursor { break; }
-        let candidate = cursor - distance;
-        if candidate < minimum_start { break; }
-        cursor = candidate;
-        distance = predecessor_distance(cursor + chain_offset);
-        visited += 1u;
-
-        if best_len >= 3u {
-            if aligned_input {
-                if best_probe != load_u32(candidate + best_len - 3u) { continue; }
-            } else if load_byte(position + best_len) != load_byte(candidate + best_len) {
-                continue;
-            }
-        }
-
-        let length = common_length(position, candidate, max_len, probe);
-
-        // Equal lengths keep the nearest match because predecessors are descending.
-        if length >= 3u && length > best_len {
-            best_len = length;
-            best_distance = position - candidate;
-            if best_len < max_len {
-                if best_len > 3u {
-                    chain_offset = shifted_offset(candidate, best_len);
-                    distance = predecessor_distance(candidate + chain_offset);
-                }
-                // The triple spanning the first mismatching byte must also
-                // occur in any longer match. Its query-side predecessor is
-                // another safe bound, but only when older than the candidate.
-                if distance != 0u {
-                    let extension_offset = best_len - 2u;
-                    let extension_distance = predecessor_distance(position + extension_offset);
-                    if extension_distance == 0u {
-                        distance = 0u;
-                    } else if extension_distance > best_distance + distance {
-                        chain_offset = extension_offset;
-                        distance = extension_distance - best_distance;
-                    }
-                }
-            }
-            // A three-byte best match uses the existing first-word probe.
-            // Complete matches never read a following byte.
-            if aligned_input && best_len > 3u && best_len < max_len {
-                best_probe = load_u32(position + best_len - 3u);
-            }
-        }
-    }
-
-    results[position] = (best_distance << 16u) | best_len;
-}
-";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuMatch {
@@ -525,169 +292,6 @@ const fn decode_match(position: u32, entry: u32) -> GpuMatch {
     }
 }
 
-struct ReusableBuffer {
-    buffer: Buffer,
-    capacity: u64,
-    usage: BufferUsages,
-    label: &'static str,
-}
-
-impl ReusableBuffer {
-    fn new(device: &Device, label: &'static str, usage: BufferUsages) -> Self {
-        let capacity = 4;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: capacity,
-            usage,
-            mapped_at_creation: false,
-        });
-        Self {
-            buffer,
-            capacity,
-            usage,
-            label,
-        }
-    }
-
-    fn ensure_capacity(
-        &mut self,
-        device: &Device,
-        required: u64,
-        max_buffer_size: u64,
-    ) -> Result<(), GpuMatchError> {
-        if required <= self.capacity {
-            return Ok(());
-        }
-        if required > max_buffer_size {
-            return Err(GpuMatchError::Message(format!(
-                "GPU {} buffer requires {required} bytes, device limit is {max_buffer_size}",
-                self.label
-            )));
-        }
-        let grown = required
-            .checked_next_power_of_two()
-            .unwrap_or(required)
-            .min(max_buffer_size);
-        let capacity = grown.max(required);
-        self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(self.label),
-            size: capacity,
-            usage: self.usage,
-            mapped_at_creation: false,
-        });
-        self.capacity = capacity;
-        Ok(())
-    }
-}
-
-struct GpuWorkspace {
-    input: ReusableBuffer,
-    predecessors: ReusableBuffer,
-    results: ReusableBuffer,
-    params: ReusableBuffer,
-    download: ReusableBuffer,
-}
-
-impl GpuWorkspace {
-    fn new(device: &Device) -> Self {
-        Self {
-            input: ReusableBuffer::new(
-                device,
-                "match input workspace",
-                BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            ),
-            predecessors: ReusableBuffer::new(
-                device,
-                "match predecessor workspace",
-                BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            ),
-            results: ReusableBuffer::new(
-                device,
-                "match result workspace",
-                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            ),
-            params: ReusableBuffer::new(
-                device,
-                "match parameter workspace",
-                BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            ),
-            download: ReusableBuffer::new(
-                device,
-                "match download workspace",
-                BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            ),
-        }
-    }
-
-    fn ensure_batch(
-        &mut self,
-        device: &Device,
-        layout: &BatchLayout,
-        max_buffer_size: u64,
-    ) -> Result<(), GpuMatchError> {
-        for (buffer, size) in [
-            (&mut self.input, layout.input),
-            (&mut self.predecessors, layout.predecessors),
-            (&mut self.results, layout.results),
-            (&mut self.params, layout.params),
-            (&mut self.download, layout.download),
-        ] {
-            buffer.ensure_capacity(device, size, max_buffer_size)?;
-        }
-        Ok(())
-    }
-
-    fn upload(&self, queue: &Queue, dispatches: &[GpuDispatch]) {
-        for dispatch in dispatches {
-            queue.write_buffer(
-                &self.input.buffer,
-                dispatch.input_offset,
-                cast_slice(&dispatch.input.input_words),
-            );
-            queue.write_buffer(
-                &self.predecessors.buffer,
-                dispatch.predecessors_offset,
-                cast_slice(&dispatch.input.predecessors),
-            );
-            queue.write_buffer(
-                &self.params.buffer,
-                dispatch.params_offset,
-                cast_slice(&dispatch.input.params),
-            );
-        }
-    }
-
-    fn readback(&self, device: &Device, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
-        let download = &self.download.buffer;
-        let slice = download.slice(0..batch.layout.download);
-        let (sender, receiver) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| GpuMatchError::caused_by("GPU poll failed", error))?;
-        receiver
-            .recv()
-            .map_err(|error| GpuMatchError::caused_by("GPU download callback was dropped", error))?
-            .map_err(|error| GpuMatchError::caused_by("GPU result download failed", error))?;
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|error| GpuMatchError::caused_by("GPU mapped range failed", error))?;
-        for dispatch in &batch.dispatches {
-            let words = mapped[dispatch.download.clone()].as_chunks::<4>().0;
-            batch.tables[dispatch.input.input_index] = GpuMatchTable::from_device_words(
-                words,
-                dispatch.input.input_len,
-                dispatch.input.params[1],
-            )?;
-        }
-        drop(mapped);
-        download.unmap();
-        Ok(())
-    }
-}
-
 type PrepareInputs<'a> =
     dyn Fn(&[&[u8]], u32, u32, u32) -> Result<Vec<PreparedSearch>, GpuMatchError> + 'a;
 
@@ -872,145 +476,33 @@ struct PreparedGpuInput {
     params: [u32; 4],
 }
 
-impl PreparedGpuInput {
-    const fn input_size(&self) -> u64 {
-        (self.input_words.len() * size_of::<u32>()) as u64
-    }
-
-    const fn predecessors_size(&self) -> u64 {
-        size_of_val(self.predecessors.as_slice()) as u64
-    }
-
-    fn result_size(&self) -> u64 {
-        u64::from(self.input_len) * size_of::<u32>() as u64
-    }
-}
-
-/// Exact buffer extents of one submission, established before locking
-/// the reusable GPU workspace. Storage and uniform offsets are independent
-/// because their device alignments can differ.
-#[derive(Default)]
-struct BatchLayout {
-    input: u64,
-    predecessors: u64,
-    results: u64,
-    params: u64,
-    download: u64,
-}
-
-struct GpuDispatch {
-    input: PreparedGpuInput,
-    input_offset: u64,
-    predecessors_offset: u64,
-    result_offset: u64,
-    params_offset: u64,
-    download: Range<usize>,
-}
-
-impl BatchLayout {
-    fn place(
-        &mut self,
-        input: PreparedGpuInput,
-        limits: &Limits,
-    ) -> Result<GpuDispatch, GpuMatchError> {
-        let storage_alignment = u64::from(limits.min_storage_buffer_offset_alignment.max(1));
-        let uniform_alignment = u64::from(limits.min_uniform_buffer_offset_alignment.max(1));
-        for (name, size) in [
-            ("input", input.input_size()),
-            ("predecessors", input.predecessors_size()),
-            ("results", input.result_size()),
-        ] {
-            if size > limits.max_storage_buffer_binding_size {
-                return Err(GpuMatchError::Message(format!(
-                    "GPU {name} binding for input {} requires {size} bytes, device limit is {}",
-                    input.input_index, limits.max_storage_buffer_binding_size
-                )));
-            }
-        }
-        let params_size = size_of_val(&input.params) as u64;
-        if params_size > limits.max_uniform_buffer_binding_size {
-            return Err(GpuMatchError::Message(format!(
-                "GPU parameter binding requires {params_size} bytes, device limit is {}",
-                limits.max_uniform_buffer_binding_size
-            )));
-        }
-        let input_offset =
-            allocate_aligned(&mut self.input, input.input_size(), storage_alignment)?;
-        let predecessors_offset = allocate_aligned(
-            &mut self.predecessors,
-            input.predecessors_size(),
-            storage_alignment,
-        )?;
-        let result_offset =
-            allocate_aligned(&mut self.results, input.result_size(), storage_alignment)?;
-        let params_offset = allocate_aligned(&mut self.params, params_size, uniform_alignment)?;
-        let start = self.download;
-        self.download = start.checked_add(input.result_size()).ok_or_else(|| {
-            GpuMatchError::Message("GPU download buffer layout overflowed".into())
-        })?;
-        // Reject host-address-space overflow before mapping a GPU buffer.
-        let host_index = |offset| {
-            usize::try_from(offset).map_err(|error| {
-                GpuMatchError::caused_by("GPU readback exceeds host address space", error)
-            })
-        };
-        let download = host_index(start)?..host_index(self.download)?;
-        Ok(GpuDispatch {
-            input,
-            input_offset,
-            predecessors_offset,
-            result_offset,
-            params_offset,
-            download,
-        })
-    }
-}
-
-/// Locally resolved tables retain their input slots; only placed GPU
-/// dispatches enter the workspace. Each dispatch already has a checked
-/// host readback range before command encoding starts.
+/// Locally resolved tables retain their input slots. Each backend receives
+/// only the prepared inputs that require device execution, and fills the
+/// corresponding result slots using its own submission layout.
 struct GpuBatch {
-    layout: BatchLayout,
-    dispatches: Vec<GpuDispatch>,
+    inputs: Vec<PreparedGpuInput>,
     tables: Vec<GpuMatchTable>,
 }
 
 impl GpuBatch {
-    fn plan(prepared: Vec<PreparedSearch>, limits: &Limits) -> Result<Self, GpuMatchError> {
-        let mut layout = BatchLayout::default();
+    fn new(prepared: Vec<PreparedSearch>) -> Result<Self, GpuMatchError> {
         let mut tables = Vec::with_capacity(prepared.len());
-        let mut dispatches = Vec::new();
+        let mut inputs = Vec::new();
         for (index, item) in prepared.into_iter().enumerate() {
             match item {
                 PreparedSearch::Local(table) => tables.push(table),
                 PreparedSearch::Gpu(input) => {
-                    debug_assert_eq!(input.input_index, index);
-                    dispatches.push(layout.place(input, limits)?);
+                    if input.input_index != index {
+                        return Err(GpuMatchError::Message(
+                            "GPU prepared input is out of order".into(),
+                        ));
+                    }
+                    inputs.push(input);
                     tables.push(GpuMatchTable::default());
                 }
             }
         }
-        // Validate total buffer extents as well as individual bindings
-        // before acquiring the shared workspace or issuing GPU commands.
-        if [
-            layout.input,
-            layout.predecessors,
-            layout.results,
-            layout.params,
-            layout.download,
-        ]
-        .into_iter()
-        .any(|size| size > limits.max_buffer_size)
-        {
-            return Err(GpuMatchError::Message(
-                "GPU batch layout exceeds device buffer size".into(),
-            ));
-        }
-        Ok(Self {
-            layout,
-            dispatches,
-            tables,
-        })
+        Ok(Self { inputs, tables })
     }
 }
 
@@ -1145,15 +637,7 @@ pub struct GpuMatchSearcher {
 enum GpuBackend {
     Vulkan(VulkanBackend),
     #[cfg(feature = "cuda")]
-    Cuda(cuda::CudaBackend),
-}
-
-struct VulkanBackend {
-    device: Device,
-    queue: Queue,
-    packed_pipeline: ComputePipeline,
-    aligned_pipeline: ComputePipeline,
-    workspace: Mutex<Option<GpuWorkspace>>,
+    Cuda(Box<cuda::CudaBackend>),
 }
 
 impl GpuMatchSearcher {
@@ -1181,7 +665,7 @@ impl GpuMatchSearcher {
                 })?;
                 let (backend, adapter_name) = cuda::CudaBackend::new(ordinal, use_resident)?;
                 return Ok(Self {
-                    backend: GpuBackend::Cuda(backend),
+                    backend: GpuBackend::Cuda(Box::new(backend)),
                     limits: Limits::default(),
                     adapter_name,
                 });
@@ -1195,7 +679,7 @@ impl GpuMatchSearcher {
             }
         }
         let (backend, adapter_name) = VulkanBackend::new(adapter_filter)?;
-        let limits = backend.device.limits();
+        let limits = backend.limits();
         Ok(Self {
             backend: GpuBackend::Vulkan(backend),
             limits,
@@ -1507,160 +991,16 @@ impl GpuMatchSearcher {
             limits.max_compute_workgroups_per_dimension,
         )?;
         debug_assert_eq!(prepared.len(), inputs.len());
-        let mut batch = GpuBatch::plan(prepared, limits)?;
-        if batch.dispatches.is_empty() {
+        let mut batch = GpuBatch::new(prepared)?;
+        if batch.inputs.is_empty() {
             return Ok(batch.tables);
         }
         match &self.backend {
-            GpuBackend::Vulkan(backend) => backend.execute(&mut batch, limits.max_buffer_size)?,
+            GpuBackend::Vulkan(backend) => backend.execute(&mut batch, limits)?,
             #[cfg(feature = "cuda")]
             GpuBackend::Cuda(backend) => backend.execute(&mut batch)?,
         }
         Ok(batch.tables)
-    }
-}
-
-impl VulkanBackend {
-    fn new(adapter_filter: Option<&str>) -> Result<(Self, String), GpuMatchError> {
-        let instance = Instance::new(InstanceDescriptor {
-            backends: Backends::VULKAN,
-            ..InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = select_adapter(&instance, adapter_filter)?;
-        let adapter_name = adapter.get_info().name;
-        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
-            required_features: Features::default(),
-            required_limits: Limits::default(),
-            memory_hints: MemoryHints::default(),
-            experimental_features: ExperimentalFeatures::disabled(),
-            trace: Trace::default(),
-            label: Some("zlib-rs gpu match search"),
-        }))
-        .map_err(|error| GpuMatchError::caused_by("failed to create GPU device", error))?;
-
-        let create_pipeline = |aligned: bool| {
-            // Generate a constant-specialized module, rather than leaving
-            // per-candidate layout branches or driver override resolution.
-            let module = device.create_shader_module(ShaderModuleDescriptor {
-                label: Some("zlib whole-input match search"),
-                source: wgpu::ShaderSource::Wgsl(
-                    format!("const aligned_input: bool = {aligned};\nconst max_match: u32 = {MAX_MATCH}u;\nconst group_size: u32 = {WORKGROUP_SIZE}u;\nconst cooperative_span: u32 = {COOPERATIVE_SPAN}u;\n{SHADER}").into(),
-                ),
-            });
-            device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some("whole-input match search"),
-                layout: None,
-                module: &module,
-                entry_point: Some("search"),
-                compilation_options: PipelineCompilationOptions::default(),
-                cache: None,
-            })
-        };
-        let packed_pipeline = create_pipeline(false);
-        let aligned_pipeline = create_pipeline(true);
-
-        let workspace = Mutex::new(Some(GpuWorkspace::new(&device)));
-        Ok((
-            Self {
-                device,
-                queue,
-                packed_pipeline,
-                aligned_pipeline,
-                workspace,
-            },
-            adapter_name,
-        ))
-    }
-
-    fn execute(&self, batch: &mut GpuBatch, max_buffer_size: u64) -> Result<(), GpuMatchError> {
-        let mut reusable = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
-        let mut workspace = reusable
-            .take()
-            .unwrap_or_else(|| GpuWorkspace::new(&self.device));
-        workspace.ensure_batch(&self.device, &batch.layout, max_buffer_size)?;
-        workspace.upload(&self.queue, &batch.dispatches);
-        self.dispatch_batch(&workspace, &batch.dispatches);
-        // A failed poll, map, or readback leaves the buffer mapping state
-        // uncertain. Drop the workspace in that case: wgpu cancels/unmaps
-        // mappings on buffer drop, even if the buffer is already idle. Only
-        // publish resources for reuse after readback and unmap both complete.
-        workspace.readback(&self.device, batch)?;
-        *reusable = Some(workspace);
-        drop(reusable);
-        Ok(())
-    }
-
-    fn dispatch_batch(&self, workspace: &GpuWorkspace, dispatches: &[GpuDispatch]) {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("whole-input match batch command encoder"),
-            });
-        let packed_layout = self.packed_pipeline.get_bind_group_layout(0);
-        let aligned_layout = self.aligned_pipeline.get_bind_group_layout(0);
-        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("whole-input match batch"),
-            timestamp_writes: None,
-        });
-        for dispatch in dispatches {
-            let item = &dispatch.input;
-            let (pipeline, layout) = match item.input_layout {
-                InputLayout::Packed => (&self.packed_pipeline, &packed_layout),
-                InputLayout::Aligned => (&self.aligned_pipeline, &aligned_layout),
-            };
-            let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
-                label: Some("whole-input packed match buffers"),
-                layout,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::Buffer(BufferBinding {
-                            buffer: &workspace.input.buffer,
-                            offset: dispatch.input_offset,
-                            size: NonZeroU64::new(item.input_size()),
-                        }),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Buffer(BufferBinding {
-                            buffer: &workspace.predecessors.buffer,
-                            offset: dispatch.predecessors_offset,
-                            size: NonZeroU64::new(item.predecessors_size()),
-                        }),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Buffer(BufferBinding {
-                            buffer: &workspace.results.buffer,
-                            offset: dispatch.result_offset,
-                            size: NonZeroU64::new(item.result_size()),
-                        }),
-                    },
-                    BindGroupEntry {
-                        binding: 3,
-                        resource: BindingResource::Buffer(BufferBinding {
-                            buffer: &workspace.params.buffer,
-                            offset: dispatch.params_offset,
-                            size: NonZeroU64::new(size_of_val(&item.params) as u64),
-                        }),
-                    },
-                ],
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(item.dispatch.0, item.dispatch.1, 1);
-        }
-        drop(pass);
-        for dispatch in dispatches {
-            encoder.copy_buffer_to_buffer(
-                &workspace.results.buffer,
-                dispatch.result_offset,
-                &workspace.download.buffer,
-                dispatch.download.start as u64,
-                dispatch.input.result_size(),
-            );
-        }
-        self.queue.submit(Some(encoder.finish()));
     }
 }
 
@@ -1679,40 +1019,6 @@ pub(super) fn validate_search_parameters(
         ));
     }
     Ok(())
-}
-
-fn select_adapter(instance: &Instance, filter: Option<&str>) -> Result<Adapter, GpuMatchError> {
-    let adapters = pollster::block_on(instance.enumerate_adapters(Backends::VULKAN));
-    let adapter = if let Some(filter) = filter {
-        let filter = filter.to_ascii_lowercase();
-        adapters.into_iter().find(|adapter| {
-            adapter
-                .get_info()
-                .name
-                .to_ascii_lowercase()
-                .contains(&filter)
-        })
-    } else {
-        adapters
-            .into_iter()
-            .max_by_key(|adapter| device_type_rank(adapter.get_info().device_type))
-    };
-    adapter.ok_or_else(|| {
-        GpuMatchError::Message(format!(
-            "no Vulkan adapter matched {}",
-            filter.unwrap_or("the default selection")
-        ))
-    })
-}
-
-const fn device_type_rank(device_type: DeviceType) -> u8 {
-    match device_type {
-        DeviceType::DiscreteGpu => 5,
-        DeviceType::IntegratedGpu => 4,
-        DeviceType::VirtualGpu => 3,
-        DeviceType::Cpu => 2,
-        DeviceType::Other => 1,
-    }
 }
 
 /// Estimate the fraction of workgroups that can use the exact cooperative
@@ -2207,100 +1513,16 @@ mod tests {
     }
 
     #[test]
-    fn batch_plan_retains_local_slots_and_aligned_gpu_ranges() -> Result<(), GpuMatchError> {
-        let limits = Limits {
-            min_storage_buffer_offset_alignment: 256,
-            min_uniform_buffer_offset_alignment: 512,
-            ..Limits::default()
-        };
-        let make = || -> Result<Vec<PreparedSearch>, GpuMatchError> {
-            Ok(vec![
-                prepare_input(
-                    0,
-                    b"",
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Vulkan,
-                )?,
-                prepare_input(
-                    1,
-                    &[b'a'; 127],
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Forced(InputLayout::Packed),
-                )?,
-                prepare_input(
-                    2,
-                    b"abc",
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Vulkan,
-                )?,
-                prepare_input(
-                    3,
-                    &[b'b'; 131],
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Forced(InputLayout::Aligned),
-                )?,
-            ])
-        };
-        let batch = GpuBatch::plan(make()?, &limits)?;
-        assert_eq!(batch.tables.len(), 4);
-        assert_eq!(batch.tables[2].entries, [0; 3]);
-        assert_eq!(batch.dispatches.len(), 2);
-        let first = &batch.dispatches[0];
-        let second = &batch.dispatches[1];
-        assert_eq!(first.input.input_index, 1);
-        assert_eq!(second.input.input_index, 3);
-        assert_eq!(first.download, 0..127 * 4);
-        assert_eq!(second.download, 127 * 4..258 * 4);
-        assert_eq!(batch.layout.download, 258 * 4);
-        for offset in [
-            second.input_offset,
-            second.predecessors_offset,
-            second.result_offset,
-        ] {
-            assert_ne!(offset, 0);
-            assert_eq!(offset % 256, 0);
-        }
-        assert_eq!(second.params_offset, 512);
-        assert!(batch.layout.input >= second.input_offset + second.input.input_size());
-        assert!(batch.layout.results >= second.result_offset + second.input.result_size());
-        assert!(
-            GpuBatch::plan(
-                make()?,
-                &Limits {
-                    max_buffer_size: 512,
-                    ..limits
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            GpuBatch::plan(
-                make()?,
-                &Limits {
-                    max_storage_buffer_binding_size: 64,
-                    ..limits
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            GpuBatch::plan(
-                make()?,
-                &Limits {
-                    max_uniform_buffer_binding_size: 8,
-                    ..limits
-                }
-            )
-            .is_err()
-        );
+    fn shared_batch_rejects_misplaced_inputs() -> Result<(), GpuMatchError> {
+        let input = prepare_input(
+            1,
+            b"abcabcabc",
+            7,
+            DEFAULT_MAX_DIST,
+            65535,
+            InputPreparation::Forced(InputLayout::Packed),
+        )?;
+        assert!(GpuBatch::new(vec![input]).is_err());
         Ok(())
     }
 
