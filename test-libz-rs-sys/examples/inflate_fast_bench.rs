@@ -12,12 +12,12 @@ use core::ffi::{c_int, c_uint, c_void};
 use std::{hint::black_box, mem::MaybeUninit, time::Instant};
 
 use libz_rs_sys::{
-    inflate, inflateBack, inflateBackEnd, inflateBackInit_, inflateEnd, inflateInit2_, z_stream,
-    zlibVersion, Z_FINISH, Z_OK, Z_STREAM_END,
+    Z_FINISH, Z_OK, Z_STREAM_END, inflate, inflateBack, inflateBackEnd, inflateBackInit_,
+    inflateEnd, inflateInit2_, z_stream, zlibVersion,
 };
 use zlib_rs::{
-    deflate::{compress_bound, compress_slice, DeflateConfig},
     ReturnCode,
+    deflate::{DeflateConfig, compress_bound, compress_slice},
 };
 
 const WINDOW_BITS: i32 = 15;

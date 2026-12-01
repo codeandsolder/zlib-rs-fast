@@ -5,7 +5,7 @@
 //! lane operations in the hot loop. The original weighted byte-dot product
 //! is recovered exactly from those totals and the vector-prefix terms.
 
-use core::simd::{num::SimdUint, Simd};
+use core::simd::{Simd, num::SimdUint};
 
 use super::{BASE, NMAX};
 

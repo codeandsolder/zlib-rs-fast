@@ -1,4 +1,4 @@
-use core::simd::{num::SimdUint, Simd};
+use core::simd::{Simd, num::SimdUint};
 
 use super::{BASE, NMAX};
 

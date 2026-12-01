@@ -5,7 +5,7 @@ mod tests {
     use alloc::string::ToString;
     use alloc::vec::Vec;
 
-    use rand::{rngs::SmallRng, RngExt, SeedableRng};
+    use rand::{RngExt, SeedableRng, rngs::SmallRng};
 
     use crate::stream::Compression;
     use crate::stream::{read, write};
@@ -144,11 +144,12 @@ mod tests {
             Ok(()) => return Err("expected invalid input".into()),
             Err(e) => {
                 assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
-                assert!(e
-                    .get_ref()
-                    .and_then(|error| error.source())
-                    .and_then(|source| source.downcast_ref::<crate::InflateError>())
-                    .is_some());
+                assert!(
+                    e.get_ref()
+                        .and_then(|error| error.source())
+                        .and_then(|source| source.downcast_ref::<crate::InflateError>())
+                        .is_some()
+                );
             }
         }
 

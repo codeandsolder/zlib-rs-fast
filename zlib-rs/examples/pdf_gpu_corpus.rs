@@ -1,7 +1,7 @@
 use std::{env, fs, num::NonZeroUsize, path::Path, time::Instant};
 use zlib_rs::{
-    compress_bound, decompress_slice, BatchCodec, BatchJob, DeflateConfig, GpuMatchSearcher,
-    InflateConfig, ReturnCode,
+    BatchCodec, BatchJob, DeflateConfig, GpuMatchSearcher, InflateConfig, ReturnCode,
+    compress_bound, decompress_slice,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

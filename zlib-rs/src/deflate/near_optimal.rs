@@ -7,11 +7,11 @@ use core::ops::Range;
 use crate::ReturnCode;
 
 mod prefix_groups;
-use prefix_groups::{group_local_frontier, PrefixGroups};
+use prefix_groups::{PrefixGroups, group_local_frontier};
 
 use super::{
-    match_compare, trees_tbl, State, StaticTreeDesc, D_CODES, LENGTH_CODES, L_CODES, STD_MAX_MATCH,
-    STD_MIN_MATCH,
+    D_CODES, L_CODES, LENGTH_CODES, STD_MAX_MATCH, STD_MIN_MATCH, State, StaticTreeDesc,
+    match_compare, trees_tbl,
 };
 
 /// Convert a validated DEFLATE match length into its compact token width.
@@ -489,7 +489,7 @@ const NEARBY_DISTANCE_MASK_BITS: usize = u32::BITS as usize;
 /// three exact bytes together, so nonmatches need no suffix comparison.
 #[inline]
 fn direct_prefix_mask(input: &[u8], position: usize) -> u32 {
-    use core::simd::{cmp::SimdPartialEq, Simd};
+    use core::simd::{Simd, cmp::SimdPartialEq};
     const LANES: usize = match_compare::LANES;
     let start = position - NEARBY_DISTANCE_MASK_BITS;
     let query = &input[position..position + STD_MIN_MATCH];
@@ -707,11 +707,11 @@ impl<'a> FrontierSource<'a> {
         });
         if first_query != 0 {
             for (set, &(min, max)) in active.iter_mut().zip(ranges) {
-                if let Some(set) = set {
-                    if let Some(end) = first_query.checked_sub(min) {
-                        for position in first_query.saturating_sub(max + 1)..end {
-                            set.insert(suffixes.rank_of(position));
-                        }
+                if let Some(set) = set
+                    && let Some(end) = first_query.checked_sub(min)
+                {
+                    for position in first_query.saturating_sub(max + 1)..end {
+                        set.insert(suffixes.rank_of(position));
                     }
                 }
             }
@@ -1457,25 +1457,8 @@ pub fn choose_block_ranges(
         }
 
         let available = STD_MAX_MATCH.min(block_limit - position);
-        let mut match_length = 0usize;
-        if available >= STD_MIN_MATCH && position + 2 < input.len() {
-            let hash = split_hash3(input, position);
-            let mut candidate = head[hash];
-            for _ in 0..SPLIT_MATCH_SEARCH_DEPTH {
-                if candidate == usize::MAX || position - candidate > max_distance {
-                    break;
-                }
-                let length = match_compare::common_prefix_len(
-                    &input[position..position + available],
-                    &input[candidate..candidate + available],
-                );
-                match_length = match_length.max(length);
-                if match_length == available {
-                    break;
-                }
-                candidate = previous[candidate % previous.len()];
-            }
-        }
+        let match_length =
+            splitter_match_length(input, position, available, max_distance, &head, &previous);
 
         let step = if match_length >= min_split_match {
             stats.observe_match(match_length);
@@ -1533,10 +1516,45 @@ pub fn choose_block_ranges(
     debug_assert_eq!(blocks.first().map(|range| range.start), Some(0));
     debug_assert_eq!(blocks.last().map(|range| range.end), Some(input.len()));
     debug_assert!(blocks.windows(2).all(|pair| pair[0].end == pair[1].start));
-    debug_assert!(blocks
-        .iter()
-        .all(|block| block.len() <= MAX_COARSE_BLOCK_INPUT));
+    debug_assert!(
+        blocks
+            .iter()
+            .all(|block| block.len() <= MAX_COARSE_BLOCK_INPUT)
+    );
     Ok(blocks)
+}
+
+/// Probe only the bounded history chain used for coarse split observations.
+#[inline]
+fn splitter_match_length(
+    input: &[u8],
+    position: usize,
+    available: usize,
+    max_distance: usize,
+    head: &[usize],
+    previous: &[usize],
+) -> usize {
+    let mut match_length = 0usize;
+    if available >= STD_MIN_MATCH && position + 2 < input.len() {
+        let hash = split_hash3(input, position);
+        let mut candidate = head[hash];
+        for _ in 0..SPLIT_MATCH_SEARCH_DEPTH {
+            if candidate == usize::MAX || position - candidate > max_distance {
+                break;
+            }
+            let length = match_compare::common_prefix_len(
+                &input[position..position + available],
+                &input[candidate..candidate + available],
+            );
+            match_length = match_length.max(length);
+            if match_length == available {
+                break;
+            }
+            candidate = previous[candidate % previous.len()];
+        }
+    }
+
+    match_length
 }
 
 #[inline]
@@ -2082,8 +2100,8 @@ mod tests {
     }
 
     #[test]
-    fn vector_frontier_retains_exact_records_at_truncated_distance_boundaries(
-    ) -> Result<(), ReturnCode> {
+    fn vector_frontier_retains_exact_records_at_truncated_distance_boundaries()
+    -> Result<(), ReturnCode> {
         let mut input = b"abcabcabdabc0123".repeat(69);
         for position in (0..input.len()).step_by(53) {
             input[position] = b'X';
@@ -2473,10 +2491,12 @@ mod tests {
         input.extend_from_slice(&repeated);
 
         let table = build_match_candidates(&input, 32_768)?;
-        assert!(table
-            .for_position(32_769)
-            .iter()
-            .all(|candidate| usize::from(candidate.length()) < STD_MAX_MATCH));
+        assert!(
+            table
+                .for_position(32_769)
+                .iter()
+                .all(|candidate| usize::from(candidate.length()) < STD_MAX_MATCH)
+        );
         Ok(())
     }
 
@@ -3006,8 +3026,8 @@ mod tests {
     }
 
     #[test]
-    fn splitter_detects_distribution_change_and_preserves_block_invariants(
-    ) -> Result<(), ReturnCode> {
+    fn splitter_detects_distribution_change_and_preserves_block_invariants()
+    -> Result<(), ReturnCode> {
         let input = two_distribution_input();
         let blocks = choose_block_ranges(&input, 32_506)?;
         assert!(
@@ -3022,9 +3042,11 @@ mod tests {
         assert_eq!(blocks[0].start, 0);
         assert_eq!(blocks.last().map(|block| block.end), Some(input.len()));
         assert!(blocks.windows(2).all(|pair| pair[0].end == pair[1].start));
-        assert!(blocks
-            .iter()
-            .all(|block| block.len() <= MAX_COARSE_BLOCK_INPUT));
+        assert!(
+            blocks
+                .iter()
+                .all(|block| block.len() <= MAX_COARSE_BLOCK_INPUT)
+        );
         Ok(())
     }
 
@@ -3034,9 +3056,11 @@ mod tests {
         let blocks = choose_block_ranges(&input, 32_506)?;
         assert_eq!(blocks[0].start, 0);
         assert_eq!(blocks.last().map(|block| block.end), Some(input.len()));
-        assert!(blocks
-            .iter()
-            .all(|block| block.len() <= MAX_COARSE_BLOCK_INPUT));
+        assert!(
+            blocks
+                .iter()
+                .all(|block| block.len() <= MAX_COARSE_BLOCK_INPUT)
+        );
         let (tail, prefix) = blocks.split_last().ok_or(ReturnCode::StreamError)?;
         assert!(prefix.iter().all(|block| block.len() >= MIN_BLOCK_LENGTH));
         assert!(tail.len() >= MIN_BLOCK_LENGTH);
@@ -3128,10 +3152,12 @@ mod tests {
         let parsed = parse_block(&input, &candidates, &costs);
         assert_eq!(parsed.cost_x16, brute_cost(&input, &costs, 64));
         assert_eq!(expand(&parsed.tokens), input);
-        assert!(parsed
-            .tokens
-            .iter()
-            .any(|token| matches!(token, ParseToken::Match { .. })));
+        assert!(
+            parsed
+                .tokens
+                .iter()
+                .any(|token| matches!(token, ParseToken::Match { .. }))
+        );
 
         let length_code = usize::from(trees_tbl::LENGTH_CODE[STD_MAX_MATCH - STD_MIN_MATCH]);
         let expected_length = u32::from(costs.length[length_code])
@@ -3790,10 +3816,10 @@ pub fn tally_tokens(state: &mut super::State<'_>, tokens: &[ParseToken]) -> Resu
     let configured_window = state.w_mask() + 1;
     for &token in tokens {
         let _ = TokenHistogram::token_bins(token)?;
-        if let ParseToken::Match { distance, .. } = token {
-            if usize::from(distance) > configured_window {
-                return Err(ReturnCode::StreamError);
-            }
+        if let ParseToken::Match { distance, .. } = token
+            && usize::from(distance) > configured_window
+        {
+            return Err(ReturnCode::StreamError);
         }
     }
     for &token in tokens {
@@ -4281,11 +4307,10 @@ pub fn optimize_token_partition(
         let merged_histogram = TokenHistogram::merged(&left_histogram, &right_histogram)?;
         if let Some(merged_score) =
             compressed_histogram_score(state, &merged_histogram, merged_len, None)
+            && merged_score.bits < best_total_bits
         {
-            if merged_score.bits < best_total_bits {
-                best_total_bits = merged_score.bits;
-                merge_is_best = true;
-            }
+            best_total_bits = merged_score.bits;
+            merge_is_best = true;
         }
     }
 
@@ -4534,8 +4559,8 @@ mod boundary_tests {
     }
 
     #[test]
-    fn tally_preflight_rejects_invalid_or_oversized_window_before_mutation(
-    ) -> Result<(), ReturnCode> {
+    fn tally_preflight_rejects_invalid_or_oversized_window_before_mutation()
+    -> Result<(), ReturnCode> {
         let config = super::super::DeflateConfig {
             window_bits: 9,
             ..super::super::DeflateConfig::new(9)
@@ -4596,8 +4621,8 @@ mod boundary_tests {
     }
 
     #[test]
-    fn planned_range_rejects_invalid_offsets_and_history_without_panicking(
-    ) -> Result<(), ReturnCode> {
+    fn planned_range_rejects_invalid_offsets_and_history_without_panicking()
+    -> Result<(), ReturnCode> {
         let mut stream = super::super::DeflateStream::new(super::super::DeflateConfig::new(9))?;
         let state = &mut *stream.state;
         let input = b"test input";
@@ -5009,9 +5034,11 @@ mod boundary_tests {
             snapshot.as_ref().map(|(_, right)| right),
             Some(&TokenHistogram::from_tokens(new_right)?)
         );
-        assert!(new_right[..500]
-            .iter()
-            .all(|token| *token == ParseToken::Literal(b'b')));
+        assert!(
+            new_right[..500]
+                .iter()
+                .all(|token| *token == ParseToken::Literal(b'b'))
+        );
         Ok(())
     }
 
@@ -5076,9 +5103,11 @@ mod boundary_tests {
                 .sum::<usize>(),
             5_500
         );
-        assert!(shifted_left[6_000..]
-            .iter()
-            .all(|token| *token == ParseToken::Literal(b'a')));
+        assert!(
+            shifted_left[6_000..]
+                .iter()
+                .all(|token| *token == ParseToken::Literal(b'a'))
+        );
         Ok(())
     }
 }
@@ -5087,9 +5116,8 @@ mod boundary_tests {
 mod encoded_tests {
     use super::*;
     use crate::{
-        compress_bound,
-        inflate::{decompress_slice, InflateConfig},
-        ReturnCode,
+        ReturnCode, compress_bound,
+        inflate::{InflateConfig, decompress_slice},
     };
 
     fn assert_round_trip(input: &[u8], optimization_passes: usize) {

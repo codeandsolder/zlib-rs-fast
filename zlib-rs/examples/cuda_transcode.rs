@@ -2,8 +2,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{fs, num::NonZeroUsize, time::Instant};
     use zlib_rs::{
-        compress_slices_batch_gpu_windowed, decompress_slice, BatchJob, DeflateConfig,
-        GpuMatchSearcher, GpuTranscodeOptions, InflateConfig, ReturnCode,
+        BatchJob, DeflateConfig, GpuMatchSearcher, GpuTranscodeOptions, InflateConfig, ReturnCode,
+        compress_slices_batch_gpu_windowed, decompress_slice,
     };
     let mut args = std::env::args().skip(1);
     let source = fs::read(args.next().ok_or("source path")?)?;
@@ -15,7 +15,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = DeflateConfig::new(9);
     let searcher = GpuMatchSearcher::new(Some("cuda:0"))?;
     let mut scratch = vec![0; decoded.len()];
-    println!("round,mode,ms,decoded,encoded,code,processed,source_upload,descriptor_upload,device_indexed,device_tokens");
+    println!(
+        "round,mode,ms,decoded,encoded,code,processed,source_upload,descriptor_upload,device_indexed,device_tokens"
+    );
     for round in 0..4 {
         let t = Instant::now();
         let (raw, code) = decompress_slice(&mut scratch, &source, InflateConfig::default());

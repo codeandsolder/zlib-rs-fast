@@ -43,12 +43,16 @@ impl Codec {
 const CODECS: [Codec; 3] = [Codec::Deflate, Codec::Inflate, Codec::Back];
 
 fn assert_callbacks(stream: &z_stream, expected: zlib_rs::allocate::Allocator<'_>) {
-    assert!(stream
-        .zalloc
-        .is_some_and(|cb| core::ptr::fn_addr_eq(cb, expected.zalloc())));
-    assert!(stream
-        .zfree
-        .is_some_and(|cb| core::ptr::fn_addr_eq(cb, expected.zfree())));
+    assert!(
+        stream
+            .zalloc
+            .is_some_and(|cb| core::ptr::fn_addr_eq(cb, expected.zalloc()))
+    );
+    assert!(
+        stream
+            .zfree
+            .is_some_and(|cb| core::ptr::fn_addr_eq(cb, expected.zfree()))
+    );
     assert_eq!(stream.opaque, expected.opaque());
 }
 

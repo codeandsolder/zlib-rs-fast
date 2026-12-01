@@ -4,9 +4,17 @@ For Rust applications, prefer `zlib_rs::stream` or the fork’s [Flate2 facade](
 
 ## Features
 
+**`export-symbols`**
+
+Enable external C symbol names. The default Rust dependency does not export
+this namespace. A build exporting unprefixed names must be the implementation
+of zlib in its link namespace; use a distinct reserved prefix when linking
+multiple implementations.
+
 **`custom-prefix`**
 
-Add a custom prefix to all exported symbols.
+Add a custom prefix to all exported symbols. The integrator must choose a
+prefix that does not collide with another linked library.
 
 The compile-time `LIBZ_RS_SYS_PREFIX` setting supplies the prefix when
 `custom-prefix` is enabled. See the [standalone C library instructions](https://github.com/codeandsolder/zlib-rs-fast/tree/main/libz-rs-sys-cdylib#symbol-prefix)

@@ -25,7 +25,7 @@ Build the [shared or static library](libz-rs-sys-cdylib) and use the bundled hea
 
 ## Development and benchmarking
 
-The checked-in [toolchain file](rust-toolchain.toml) selects the nightly compiler used by CI. Portable SIMD requires nightly; this fork does not claim a stable Rust MSRV. Use the configured managed sccache on the project build fleet.
+All Rust packages use Edition 2024. The checked-in [toolchain file](rust-toolchain.toml) selects the nightly compiler used by CI. Portable SIMD requires nightly; this fork does not claim a stable Rust MSRV. Use the configured managed sccache on the project build fleet.
 
 ```sh
 cargo fmt --all --check

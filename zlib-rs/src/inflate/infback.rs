@@ -6,13 +6,13 @@ use crate::inflate::bitreader::BitReader;
 #[cfg(test)]
 use crate::inflate::writer::BackWriter;
 use crate::inflate::{
+    BackWindow, CodeLengthRepeat, Codes, Flags, INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT,
+    INFLATE_STRICT, InflateAllocOffsets, InflateConfig, InflateStateKind, InflateStream, MAX_BITS,
+    Mode, State, Table,
     back_io::{BackInput, BackOutput},
-    BackWindow, CodeLengthRepeat, Codes, Flags, InflateAllocOffsets, InflateConfig,
-    InflateStateKind, InflateStream, Mode, State, Table, INFLATE_FAST_MIN_HAVE,
-    INFLATE_FAST_MIN_LEFT, INFLATE_STRICT, MAX_BITS,
 };
-use crate::{c_api::z_stream, ReturnCode};
 use crate::{MAX_WBITS, MIN_WBITS};
+use crate::{ReturnCode, c_api::z_stream};
 
 pub(super) fn back_init_window(
     stream: &mut z_stream,
@@ -98,7 +98,9 @@ fn decode_back_type(state: &mut State<'_>, input: &mut BackInput) -> Result<(), 
         }
         _ => {
             // LLVM will optimize this branch away
-            unreachable!("BitReader::bits(2) only yields a value of two bits, so this match is already exhaustive")
+            unreachable!(
+                "BitReader::bits(2) only yields a value of two bits, so this match is already exhaustive"
+            )
         }
     }
     Ok(())

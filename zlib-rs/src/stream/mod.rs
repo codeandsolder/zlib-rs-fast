@@ -4,12 +4,12 @@
 use alloc::vec::Vec;
 use std::{error, io};
 
+pub use crate::Status;
 pub use crate::stream::crc::{Crc, CrcReader, CrcWriter};
 pub use crate::stream::gz::GzBuilder;
 pub use crate::stream::gz::GzHeader;
 pub use crate::stream::mem::{Compress, CompressError, Decompress, DecompressError};
 pub use crate::stream::mem::{FlushCompress, FlushDecompress};
-pub use crate::Status;
 
 mod bufreader;
 mod codec;
@@ -133,6 +133,6 @@ impl Default for Compression {
 
 #[cfg(test)]
 fn random_bytes() -> impl Iterator<Item = u8> {
-    use rand::{rngs::SmallRng, RngExt, SeedableRng};
+    use rand::{RngExt, SeedableRng, rngs::SmallRng};
     SmallRng::seed_from_u64(0x7a6c_6962).random_iter()
 }

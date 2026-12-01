@@ -3,7 +3,7 @@
 //! Read adapters may consume bytes after the end of a compressed member.
 //! Use the corresponding bufread adapter when those bytes must be retained.
 
-use super::{bufread, bufreader::BufReader, zio, Compress, Compression, Decompress};
+use super::{Compress, Compression, Decompress, bufread, bufreader::BufReader, zio};
 use core::marker::PhantomData;
 use std::io::{self, Read, Write};
 

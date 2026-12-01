@@ -3,7 +3,7 @@ use crate::stream::io::{Read, Write};
 use alloc::vec::Vec;
 use core::cmp;
 
-use super::{corrupt, GzBuilder, GzHeader, GzHeaderParser};
+use super::{GzBuilder, GzHeader, GzHeaderParser, corrupt};
 use crate::stream::crc::{Crc, CrcWriter};
 use crate::stream::zio;
 use crate::stream::{Compress, Compression, Decompress, Status};

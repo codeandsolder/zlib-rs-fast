@@ -1,6 +1,6 @@
 //! Streaming adapters for buffered I/O.
 
-use super::{zio, Compress, Compression, Decompress};
+use super::{Compress, Compression, Decompress, zio};
 use core::mem;
 use std::io::{self, BufRead, Read, Write};
 

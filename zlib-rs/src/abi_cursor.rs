@@ -1,4 +1,4 @@
-use crate::c_api::{uInt, z_size, Bytef};
+use crate::c_api::{Bytef, uInt, z_size};
 
 /// Advance a live caller buffer cursor and both public counters together.
 /// Length is bounded by the caller-provided available byte count. Zlib totals

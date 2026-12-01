@@ -1,9 +1,9 @@
 //! Whole-stream scheduling shared across the CPU and GPU-fed codecs.
 
 use crate::{
-    inflate::{uncompress2_into, WholeDecoder},
-    output_buffer::WritableBytes,
     InflateConfig, ReturnCode,
+    inflate::{WholeDecoder, uncompress2_into},
+    output_buffer::WritableBytes,
 };
 
 /// One independent input/output pair for batch encoding or decoding.
@@ -396,7 +396,7 @@ impl BatchCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{compress_bound, compress_slice, DeflateConfig};
+    use crate::{DeflateConfig, compress_bound, compress_slice};
 
     #[cfg(feature = "parallel")]
     #[test]
@@ -442,14 +442,14 @@ mod tests {
     }
 
     #[test]
-    fn serial_batch_decode_preserves_independent_results_and_canaries(
-    ) -> Result<(), std::collections::TryReserveError> {
+    fn serial_batch_decode_preserves_independent_results_and_canaries()
+    -> Result<(), std::collections::TryReserveError> {
         run_decode_cases(decompress_slices_batch)
     }
 
     #[test]
-    fn independent_jobs_preserve_results_and_canaries(
-    ) -> Result<(), std::collections::TryReserveError> {
+    fn independent_jobs_preserve_results_and_canaries()
+    -> Result<(), std::collections::TryReserveError> {
         run_decode_cases(|jobs, config| jobs.iter_mut().map(|job| job.decompress(config)).collect())
     }
 
@@ -533,8 +533,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_batch_configuration_preserves_output_contract(
-    ) -> Result<(), std::collections::TryReserveError> {
+    fn invalid_batch_configuration_preserves_output_contract()
+    -> Result<(), std::collections::TryReserveError> {
         let config = InflateConfig {
             window_bits: i32::MAX,
         };

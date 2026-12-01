@@ -6,7 +6,7 @@ use libz_rs_sys::{
 use zlib_rs::c_api::*;
 
 use libc::size_t;
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -1738,15 +1738,17 @@ fn gzgets_error() -> Result<(), ()> {
     let mut buf = [0x5a as c_char; 16];
 
     // gzgets on a null file handle should return null.
-    // SAFETY: the caller provides a live writable buffer of the supplied size and a live handle, or passes a null/invalid argument to exercise the early-error branch.
-    assert!(unsafe {
-        gzgets(
-            ptr::null_mut(),
-            buf.as_mut_ptr(),
-            checked_test_len(buf.len()),
-        )
-    }
-    .is_null());
+    assert!(
+        // SAFETY: the writable buffer is live and a null handle is explicitly rejected.
+        unsafe {
+            gzgets(
+                ptr::null_mut(),
+                buf.as_mut_ptr(),
+                checked_test_len(buf.len()),
+            )
+        }
+        .is_null()
+    );
 
     // gzgets on a write-only file handle should return null.
     // SAFETY: mode points to a live NUL-terminated C string; the integer descriptor is passed by value, including intentionally invalid descriptors in negative tests.

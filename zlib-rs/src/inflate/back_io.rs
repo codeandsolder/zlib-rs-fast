@@ -1,10 +1,10 @@
 use core::ffi::c_void;
 
+use crate::ReturnCode;
 use crate::c_api::{in_func, out_func};
 use crate::inflate::bitreader::BitBuffer;
 use crate::inflate::window::BackWindow;
 use crate::inflate::writer::BackWriter;
-use crate::ReturnCode;
 
 /// Callback-fed input cursor for `inflateBack`.
 ///

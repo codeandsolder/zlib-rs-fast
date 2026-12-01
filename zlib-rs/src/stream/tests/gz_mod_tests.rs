@@ -2,9 +2,9 @@ use crate::stream::io::{Read, Write};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use super::{read, write, GzBuilder, GzHeaderParser};
+use super::{GzBuilder, GzHeaderParser, read, write};
 use crate::stream::{Compression, GzHeader};
-use rand::{rngs::SmallRng, RngExt, SeedableRng};
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 
 #[test]
 fn roundtrip() -> Result<(), Box<dyn std::error::Error>> {

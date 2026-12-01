@@ -2,7 +2,7 @@
 use core::ffi::{c_int, c_uchar, c_uint, c_void};
 use core::mem::MaybeUninit;
 
-use libfuzzer_sys::{fuzz_target, Corpus};
+use libfuzzer_sys::{Corpus, fuzz_target};
 
 fuzz_target!(|input: &[u8]| -> Corpus { entry(input) });
 

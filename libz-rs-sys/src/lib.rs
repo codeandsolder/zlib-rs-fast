@@ -50,9 +50,9 @@ use core::mem::MaybeUninit;
 use core::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 
 use zlib_rs::{
+    DeflateFlush, InflateFlush, ReturnCode,
     deflate::{DeflateConfig, DeflateStream, Method, Strategy},
     inflate::{InflateConfig, InflateStream},
-    DeflateFlush, InflateFlush, ReturnCode,
 };
 
 pub use zlib_rs::c_api::*;
@@ -158,6 +158,12 @@ const fn c_ulong_to_usize_wrapping(value: c_ulong) -> usize {
     result
 }
 
+// Symbol namespace contract for the unsafe export attributes below and in gz.rs:
+// each entry implements its declared C ABI, and prefix! maps each distinct
+// function name injectively into the selected namespace. Rust-only consumers
+// do not export these names by default. A build exporting unprefixed symbols
+// owns the zlib namespace; custom prefixes must be reserved by the integrator.
+// Tests use a separate namespace when linking the reference C library.
 #[cfg(feature = "custom-prefix")]
 #[cfg(feature = "export-symbols")]
 macro_rules! prefix {
@@ -268,7 +274,8 @@ macro_rules! checksum_exports {
         $combine_impl:path
     ) => {
         $(#[$wide_doc])*
-        #[cfg_attr(feature = "export-symbols", export_name = prefix!($wide))]
+        // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+        #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!($wide)))]
         #[must_use = "The checksum is the result of this computation."]
         pub unsafe extern "C" fn $wide(checksum: c_ulong, buf: *const Bytef, len: size_t) -> c_ulong {
             // SAFETY: the caller guarantees a readable span for a non-null
@@ -280,7 +287,8 @@ macro_rules! checksum_exports {
         }
 
         $(#[$narrow_doc])*
-        #[cfg_attr(feature = "export-symbols", export_name = prefix!($narrow))]
+        // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+        #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!($narrow)))]
         #[must_use = "The checksum is the result of this computation."]
         pub unsafe extern "C" fn $narrow(checksum: c_ulong, buf: *const Bytef, len: uInt) -> c_ulong {
             // SAFETY: the caller's buffer contract is forwarded unchanged.
@@ -288,14 +296,16 @@ macro_rules! checksum_exports {
         }
 
         $(#[$combine_doc])*
-        #[cfg_attr(feature = "export-symbols", export_name = prefix!($combine))]
+        // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+        #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!($combine)))]
         #[must_use = "The checksum is the result of this computation."]
         pub extern "C" fn $combine(first: c_ulong, second: c_ulong, length: z_off_t) -> c_ulong {
             $combine_impl(first, second, length)
         }
 
         $(#[$combine64_doc])*
-        #[cfg_attr(feature = "export-symbols", export_name = prefix!($combine64))]
+        // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+        #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!($combine64)))]
         #[must_use = "The checksum is the result of this computation."]
         pub extern "C" fn $combine64(first: c_ulong, second: c_ulong, length: z_off64_t) -> c_ulong {
             $combine_impl(first, second, length)
@@ -417,7 +427,8 @@ checksum_exports! {
 }
 
 /// The CRC table used by the crc32 checksum algorithm.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(get_crc_table))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(get_crc_table)))]
 #[must_use = "The returned table is the result of this accessor."]
 pub const extern "C" fn get_crc_table() -> *const [u32; 256] {
     zlib_rs::crc32::get_crc_table()
@@ -425,7 +436,8 @@ pub const extern "C" fn get_crc_table() -> *const [u32; 256] {
 
 /// Return the operator corresponding to length `len2`, to be used with
 /// [`crc32_combine_op`]. `len2` must be non-negative.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(crc32_combine_gen64))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(crc32_combine_gen64)))]
 #[must_use = "The returned polynomial operator is needed to combine checksums."]
 pub extern "C" fn crc32_combine_gen64(len2: z_off64_t) -> c_ulong {
     combine_crc_operator(len2)
@@ -433,7 +445,8 @@ pub extern "C" fn crc32_combine_gen64(len2: z_off64_t) -> c_ulong {
 
 /// Return the operator corresponding to length `len2`, to be used with
 /// [`crc32_combine_op`]. `len2` must be non-negative.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(crc32_combine_gen))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(crc32_combine_gen)))]
 #[must_use = "The returned polynomial operator is needed to combine checksums."]
 pub extern "C" fn crc32_combine_gen(len2: z_off_t) -> c_ulong {
     combine_crc_operator(len2)
@@ -443,7 +456,8 @@ pub extern "C" fn crc32_combine_gen(len2: z_off_t) -> c_ulong {
 ///
 /// `op` is generated from `len2` by [`crc32_combine_gen`].
 /// This will be faster than [`crc32_combine`] if the generated `op` is used more than once.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(crc32_combine_op))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(crc32_combine_op)))]
 #[must_use = "The checksum is the result of this computation."]
 pub extern "C" fn crc32_combine_op(crc1: c_ulong, crc2: c_ulong, op: c_ulong) -> c_ulong {
     c_ulong::from(zlib_rs::crc32::crc32_combine_op(
@@ -575,7 +589,8 @@ checksum_exports! {
 /// # Safety
 ///
 /// Same as [`uncompress`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(uncompress_z))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(uncompress_z)))]
 pub unsafe extern "C" fn uncompress_z(
     dest: *mut u8,
     destLen: *mut usize,
@@ -641,7 +656,8 @@ pub unsafe extern "C" fn uncompress_z(
 /// dest.truncate(dest_len as usize);
 /// assert_eq!(dest, b"Ferris");
 /// ```
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(uncompress))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(uncompress)))]
 pub unsafe extern "C" fn uncompress(
     dest: *mut u8,
     destLen: *mut c_ulong,
@@ -661,7 +677,8 @@ pub unsafe extern "C" fn uncompress(
 /// # Safety
 ///
 /// Same as [`uncompress2`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(uncompress2_z))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(uncompress2_z)))]
 pub unsafe extern "C" fn uncompress2_z(
     dest: *mut u8,
     destLen: *mut usize,
@@ -747,7 +764,8 @@ pub unsafe extern "C" fn uncompress2_z(
 ///     - `source` is `NULL`
 ///     - `source` and `sourceLen` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
 /// * `sourceLen` satisfies the requirements of `&mut *sourceLen`
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(uncompress2))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(uncompress2)))]
 pub unsafe extern "C" fn uncompress2(
     dest: *mut u8,
     destLen: *mut c_ulong,
@@ -813,7 +831,8 @@ pub unsafe extern "C" fn uncompress2(
 ///     - `strm.next_in` and `strm.avail_in` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
 /// * Any non-empty input/output spans must not overlap each other, `strm`, or the live inflate
 ///   state allocation referenced by `strm.state`.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflate))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflate)))]
 pub unsafe extern "C" fn inflate(strm: *mut z_stream, flush: i32) -> i32 {
     // SAFETY: the `inflate` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -838,7 +857,8 @@ pub unsafe extern "C" fn inflate(strm: *mut z_stream, flush: i32) -> i32 {
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateEnd))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateEnd)))]
 pub unsafe extern "C" fn inflateEnd(strm: *mut z_stream) -> i32 {
     // SAFETY: the `inflateEnd` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -875,7 +895,8 @@ pub unsafe extern "C" fn inflateEnd(strm: *mut z_stream) -> i32 {
 /// * The stream has no unreleased codec state. Custom allocator callbacks and
 ///   their context must obey the allocator contract through final release, including copies.
 /// * The `window` pointer points to an allocation of `1 << windowBits` bytes
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateBackInit_))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateBackInit_)))]
 pub unsafe extern "C" fn inflateBackInit_(
     strm: z_streamp,
     windowBits: c_int,
@@ -925,7 +946,8 @@ pub unsafe extern "C" fn inflateBackInit_(
 ///   valid for the callback's use.
 /// * If `out` is present, it does not mutate or invalidate the `inflateBackInit_` output window
 ///   while this function runs; `out_desc` remains valid for the callback's use.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateBack))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateBack)))]
 pub unsafe extern "C" fn inflateBack(
     strm: z_streamp,
     in_: Option<in_func>,
@@ -966,7 +988,8 @@ pub unsafe extern "C" fn inflateBack(
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateBackInit_`]
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateBackEnd))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateBackEnd)))]
 pub unsafe extern "C" fn inflateBackEnd(strm: z_streamp) -> c_int {
     // SAFETY: A non-null back-inflate stream is initialized and exclusively owned by the caller; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_back_stream_mut(strm) }) else {
@@ -1002,7 +1025,8 @@ pub unsafe extern "C" fn inflateBackEnd(strm: z_streamp) -> c_int {
 /// * Either
 ///     - `source` is `NULL`
 ///     - `source` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateCopy))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateCopy)))]
 pub unsafe extern "C" fn inflateCopy(dest: *mut z_stream, source: *const z_stream) -> i32 {
     // SAFETY: dest identifies a writable, suitably aligned uninitialized z_stream-sized allocation under inflateCopy’s contract.
     let Some(dest) = (unsafe { dest.cast::<MaybeUninit<InflateStream>>().as_mut() }) else {
@@ -1039,7 +1063,8 @@ pub unsafe extern "C" fn inflateCopy(dest: *mut z_stream, source: *const z_strea
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateMark))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateMark)))]
 #[must_use = "The returned mark describes the current inflate position."]
 pub unsafe extern "C" fn inflateMark(strm: *const z_stream) -> c_long {
     // SAFETY: the `inflateMark` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
@@ -1076,7 +1101,8 @@ pub unsafe extern "C" fn inflateMark(strm: *const z_stream) -> c_long {
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
 /// * If `strm` is non-null and `strm.avail_in != 0`, `strm.next_in` must point to a readable span
 ///   of at least `strm.avail_in` bytes.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateSync))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateSync)))]
 pub unsafe extern "C" fn inflateSync(strm: *mut z_stream) -> i32 {
     // SAFETY: the `inflateSync` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -1094,7 +1120,8 @@ pub unsafe extern "C" fn inflateSync(strm: *mut z_stream) -> i32 {
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, readable stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateSyncPoint))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateSyncPoint)))]
 pub unsafe extern "C" fn inflateSyncPoint(strm: *mut z_stream) -> i32 {
     // SAFETY: the `inflateSyncPoint` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_ref(strm.cast_const()) }) else {
@@ -1130,7 +1157,8 @@ pub unsafe extern "C" fn inflateSyncPoint(strm: *mut z_stream) -> i32 {
 ///     - `opaque`
 /// * The stream has no unreleased codec state. Custom allocator callbacks and
 ///   their context must obey the allocator contract through final release, including copies.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateInit_))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateInit_)))]
 pub unsafe extern "C" fn inflateInit_(
     strm: z_streamp,
     version: *const c_char,
@@ -1166,7 +1194,8 @@ pub unsafe extern "C" fn inflateInit_(
 ///     - `opaque`
 /// * The stream has no unreleased codec state. Custom allocator callbacks and
 ///   their context must obey the allocator contract through final release, including copies.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateInit2_))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateInit2_)))]
 pub unsafe extern "C" fn inflateInit2_(
     strm: z_streamp,
     windowBits: c_int,
@@ -1229,7 +1258,8 @@ unsafe extern "C" fn inflateInit2(strm: z_streamp, windowBits: c_int) -> c_int {
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflatePrime))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflatePrime)))]
 pub unsafe extern "C" fn inflatePrime(strm: *mut z_stream, bits: i32, value: i32) -> i32 {
     // SAFETY: the `inflatePrime` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -1255,7 +1285,8 @@ pub unsafe extern "C" fn inflatePrime(strm: *mut z_stream, bits: i32, value: i32
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateReset))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateReset)))]
 pub unsafe extern "C" fn inflateReset(strm: *mut z_stream) -> i32 {
     // SAFETY: the `inflateReset` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -1282,7 +1313,8 @@ pub unsafe extern "C" fn inflateReset(strm: *mut z_stream) -> i32 {
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateReset2))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateReset2)))]
 pub unsafe extern "C" fn inflateReset2(strm: *mut z_stream, windowBits: c_int) -> i32 {
     // SAFETY: the `inflateReset2` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -1321,7 +1353,8 @@ pub unsafe extern "C" fn inflateReset2(strm: *mut z_stream, windowBits: c_int) -
 /// * Either
 ///     - `dictionary` is `NULL`
 ///     - `dictionary` and `dictLength` satisfy the requirements of [`core::slice::from_raw_parts_mut::<u8>`]
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateSetDictionary))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateSetDictionary)))]
 pub unsafe extern "C" fn inflateSetDictionary(
     strm: *mut z_stream,
     dictionary: *const u8,
@@ -1394,7 +1427,8 @@ pub unsafe extern "C" fn inflateSetDictionary(
 ///     - if `head.comment` is not NULL, it must be writable for at least `head.comm_max` bytes
 /// * The header and nested destinations must be disjoint from the codec state and caller input/output spans.
 ///   Nested destinations must not overlap the header itself.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateGetHeader))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateGetHeader)))]
 pub unsafe extern "C" fn inflateGetHeader(strm: z_streamp, head: gz_headerp) -> c_int {
     // SAFETY: The caller provides a live, initialized inflate stream for non-null strm; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -1413,7 +1447,8 @@ pub unsafe extern "C" fn inflateGetHeader(strm: z_streamp, head: gz_headerp) -> 
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateUndermine))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateUndermine)))]
 pub unsafe extern "C" fn inflateUndermine(strm: *mut z_stream, subvert: i32) -> c_int {
     // SAFETY: the `inflateUndermine` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -1430,7 +1465,8 @@ pub unsafe extern "C" fn inflateUndermine(strm: *mut z_stream, subvert: i32) -> 
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateValidate))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateValidate)))]
 pub unsafe extern "C" fn inflateValidate(strm: *mut z_stream, check: i32) -> c_int {
     // SAFETY: the `inflateValidate` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -1448,7 +1484,8 @@ pub unsafe extern "C" fn inflateValidate(strm: *mut z_stream, check: i32) -> c_i
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateResetKeep))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateResetKeep)))]
 pub unsafe extern "C" fn inflateResetKeep(strm: *mut z_stream) -> c_int {
     // SAFETY: the `inflateResetKeep` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
@@ -1467,7 +1504,8 @@ pub unsafe extern "C" fn inflateResetKeep(strm: *mut z_stream) -> c_int {
 ///
 /// - `strm` is `NULL`, or
 /// - `strm` points to aligned, readable stream storage and was initialized with [`inflateInit_`] or similar.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateCodesUsed))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateCodesUsed)))]
 pub unsafe extern "C" fn inflateCodesUsed(strm: *mut z_stream) -> c_ulong {
     // SAFETY: the `inflateCodesUsed` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { InflateStream::from_stream_ref(strm.cast_const()) }) else {
@@ -1499,7 +1537,8 @@ pub unsafe extern "C" fn inflateCodesUsed(strm: *mut z_stream) -> c_ulong {
 ///     - `strm.next_in` is `NULL`
 ///     - `strm.next_in` and `strm.avail_in` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
 /// * The input and output spans must be disjoint from each other, the codec state, and header storage.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflate))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflate)))]
 pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
     // SAFETY: the `deflate` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
@@ -1542,7 +1581,8 @@ pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
 ///         - `head.extra` is `NULL` or is readable for at least `head.extra_len` bytes
 ///         - `head.name` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
 ///         - `head.comment` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateSetHeader))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateSetHeader)))]
 pub unsafe extern "C" fn deflateSetHeader(strm: *mut z_stream, head: gz_headerp) -> c_int {
     // SAFETY: The caller provides a live, exclusively borrowed deflate stream for non-null strm; the converter handles null.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
@@ -1568,7 +1608,8 @@ pub unsafe extern "C" fn deflateSetHeader(strm: *mut z_stream, head: gz_headerp)
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, readable stream storage and was initialized with [`deflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateBound_z))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateBound_z)))]
 pub unsafe extern "C" fn deflateBound_z(strm: *mut z_stream, sourceLen: usize) -> usize {
     zlib_rs::deflate::bound(
         // SAFETY: the `deflateBound_z` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
@@ -1592,7 +1633,8 @@ pub unsafe extern "C" fn deflateBound_z(strm: *mut z_stream, sourceLen: usize) -
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, readable stream storage and was initialized with [`deflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateBound))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateBound)))]
 pub unsafe extern "C" fn deflateBound(strm: *mut z_stream, sourceLen: c_ulong) -> c_ulong {
     zlib_rs::deflate::bound(
         // SAFETY: the `deflateBound` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
@@ -1610,7 +1652,8 @@ pub unsafe extern "C" fn deflateBound(strm: *mut z_stream, sourceLen: c_ulong) -
 /// # Safety
 ///
 /// Same as [`compress`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(compress_z))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(compress_z)))]
 pub unsafe extern "C" fn compress_z(
     dest: *mut Bytef,
     destLen: *mut usize,
@@ -1681,7 +1724,8 @@ pub unsafe extern "C" fn compress_z(
 /// dest.truncate(dest_len as usize);
 /// assert_eq!(dest, [120, 156, 115, 75, 45, 42, 202, 44, 6, 0, 8, 6, 2, 108]);
 /// ```
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(compress))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(compress)))]
 pub unsafe extern "C" fn compress(
     dest: *mut Bytef,
     destLen: *mut c_ulong,
@@ -1709,7 +1753,8 @@ pub unsafe extern "C" fn compress(
 /// # Safety
 ///
 /// Same as [`compress2`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(compress2_z))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(compress2_z)))]
 pub unsafe extern "C" fn compress2_z(
     dest: *mut Bytef,
     destLen: *mut usize,
@@ -1783,7 +1828,8 @@ pub unsafe extern "C" fn compress2_z(
 /// * Either
 ///     - `source` is `NULL`
 ///     - `source` and `sourceLen` satisfy the requirements of [`core::slice::from_raw_parts`]
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(compress2))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(compress2)))]
 pub unsafe extern "C" fn compress2(
     dest: *mut Bytef,
     destLen: *mut c_ulong,
@@ -1816,7 +1862,8 @@ pub unsafe extern "C" fn compress2(
 /// Returns an upper bound on the compressed size after [`compress`] or [`compress2`] on `sourceLen` bytes.
 ///
 /// Can be used before a [`compress`] or [`compress2`] call to allocate the destination buffer.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(compressBound_z))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(compressBound_z)))]
 #[must_use = "The bound is needed to size the destination buffer."]
 pub const extern "C" fn compressBound_z(sourceLen: usize) -> usize {
     zlib_rs::deflate::compress_bound_abi(sourceLen)
@@ -1825,7 +1872,8 @@ pub const extern "C" fn compressBound_z(sourceLen: usize) -> usize {
 /// Returns an upper bound on the compressed size after [`compress`] or [`compress2`] on `sourceLen` bytes.
 ///
 /// Can be used before a [`compress`] or [`compress2`] call to allocate the destination buffer.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(compressBound))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(compressBound)))]
 #[must_use = "The bound is needed to size the destination buffer."]
 pub const extern "C" fn compressBound(sourceLen: c_ulong) -> c_ulong {
     zlib_rs::deflate::compress_bound_abi(c_ulong_to_usize_wrapping(sourceLen)) as c_ulong
@@ -1848,7 +1896,8 @@ pub const extern "C" fn compressBound(sourceLen: c_ulong) -> c_ulong {
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateEnd))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateEnd)))]
 pub unsafe extern "C" fn deflateEnd(strm: *mut z_stream) -> i32 {
     // SAFETY: the `deflateEnd` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
@@ -1877,7 +1926,8 @@ pub unsafe extern "C" fn deflateEnd(strm: *mut z_stream) -> i32 {
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateReset))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateReset)))]
 pub unsafe extern "C" fn deflateReset(strm: *mut z_stream) -> i32 {
     // SAFETY: the `deflateReset` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
@@ -1894,7 +1944,8 @@ pub unsafe extern "C" fn deflateReset(strm: *mut z_stream) -> i32 {
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateResetKeep))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateResetKeep)))]
 pub unsafe extern "C" fn deflateResetKeep(strm: *mut z_stream) -> c_int {
     // SAFETY: the `deflateResetKeep` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
@@ -1929,7 +1980,8 @@ pub unsafe extern "C" fn deflateResetKeep(strm: *mut z_stream) -> c_int {
 /// * The caller must uphold the input/output buffer contract of [`deflate`] for any block flush.
 /// * If a change requires flushing an existing block, initialize the input and output
 ///   cursor fields and uphold the same disjoint-buffer requirements as [`deflate`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateParams))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateParams)))]
 pub unsafe extern "C" fn deflateParams(strm: z_streamp, level: c_int, strategy: c_int) -> c_int {
     let Ok(strategy) = Strategy::try_from(strategy) else {
         return ReturnCode::StreamError as _;
@@ -1962,7 +2014,8 @@ pub unsafe extern "C" fn deflateParams(strm: z_streamp, level: c_int, strategy: 
 /// * Either
 ///     - `dictionary` is `NULL`
 ///     - `dictionary` and `dictLength` satisfy the requirements of [`core::slice::from_raw_parts_mut::<u8>`]
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateSetDictionary))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateSetDictionary)))]
 pub unsafe extern "C" fn deflateSetDictionary(
     strm: z_streamp,
     dictionary: *const Bytef,
@@ -2000,7 +2053,8 @@ pub unsafe extern "C" fn deflateSetDictionary(
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflatePrime))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflatePrime)))]
 pub unsafe extern "C" fn deflatePrime(strm: z_streamp, bits: c_int, value: c_int) -> c_int {
     // SAFETY: the `deflatePrime` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
@@ -2033,7 +2087,8 @@ pub unsafe extern "C" fn deflatePrime(strm: z_streamp, bits: c_int, value: c_int
 /// * Either
 ///     - `bits` is `NULL`
 ///     - `bits` satisfies the requirements of [`core::ptr::write::<c_int>`]
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflatePending))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflatePending)))]
 pub unsafe extern "C" fn deflatePending(
     strm: z_streamp,
     pending: *mut c_uint,
@@ -2082,7 +2137,8 @@ pub unsafe extern "C" fn deflatePending(
 /// * Either
 ///     - `bits` is `NULL`
 ///     - `bits` satisfies the requirements of [`core::ptr::write::<c_int>`]
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateUsed))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateUsed)))]
 pub unsafe extern "C" fn deflateUsed(strm: z_streamp, bits: *mut c_int) -> c_int {
     // SAFETY: The deflate stream is initialized and live for non-null strm; this query takes an immutable borrow.
     let Some(stream) = (unsafe { DeflateStream::from_stream_ref(strm.cast_const()) }) else {
@@ -2119,7 +2175,8 @@ pub unsafe extern "C" fn deflateUsed(strm: z_streamp, bits: *mut c_int) -> c_int
 /// * Either
 ///     - `source` is `NULL`
 ///     - `source` points to aligned, readable stream storage and was initialized with [`deflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateCopy))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateCopy)))]
 pub unsafe extern "C" fn deflateCopy(dest: z_streamp, source: z_streamp) -> c_int {
     // SAFETY: dest is a suitably aligned, writable destination allocation for an uninitialized deflate stream and does not overlap source.
     let Some(dest) = (unsafe { dest.cast::<MaybeUninit<DeflateStream>>().as_mut() }) else {
@@ -2204,7 +2261,8 @@ pub unsafe extern "C" fn deflateCopy(dest: z_streamp, source: z_streamp) -> c_in
 ///
 /// assert_eq!(unsafe { deflateEnd(strm) }, Z_OK);
 /// ```
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateInit_))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateInit_)))]
 pub unsafe extern "C" fn deflateInit_(
     strm: z_streamp,
     level: c_int,
@@ -2295,7 +2353,8 @@ pub unsafe extern "C" fn deflateInit_(
 ///
 /// assert_eq!(unsafe { deflateEnd(strm) }, Z_OK);
 /// ```
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateInit2_))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateInit2_)))]
 pub unsafe extern "C" fn deflateInit2_(
     strm: z_streamp,
     level: c_int,
@@ -2350,7 +2409,8 @@ pub unsafe extern "C" fn deflateInit2_(
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateTune))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateTune)))]
 pub unsafe extern "C" fn deflateTune(
     strm: z_streamp,
     good_length: c_int,
@@ -2407,7 +2467,8 @@ pub unsafe extern "C" fn deflateTune(
 /// // other inputs return an empty string
 /// assert_eq!(cstr(zError(1234)), b"");
 /// ```
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(zError))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(zError)))]
 #[must_use = "The returned string describes the specified status."]
 pub const extern "C" fn zError(err: c_int) -> *const c_char {
     match ReturnCode::try_from_c_int(err) {
@@ -2451,7 +2512,8 @@ unsafe fn is_version_compatible(version: *const c_char, stream_size: i32) -> boo
 ///
 /// - The first component is the version of stock zlib that this release is compatible with
 /// - The final component is the zlib-rs version used to build this release.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(zlibVersion))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(zlibVersion)))]
 #[must_use = "The returned string identifies the library version."]
 pub const extern "C" fn zlibVersion() -> *const c_char {
     LIBZ_RS_SYS_VERSION.as_ptr().cast::<c_char>()
@@ -2515,7 +2577,8 @@ pub const extern "C" fn zlibVersion() -> *const c_char {
 /// Remainder:
 ///
 /// The remaining bits `27..=31` are 0 (reserved).
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(zlibCompileFlags))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(zlibCompileFlags)))]
 #[must_use = "The returned flags describe the library build."]
 pub const extern "C" fn zlibCompileFlags() -> c_ulong {
     const fn encode_size<T>() -> c_ulong {
@@ -2584,7 +2647,8 @@ pub const extern "C" fn zlibCompileFlags() -> c_ulong {
 /// - `dictLength` must `NULL` or satisfy the requirements of [`pointer::as_mut`]
 ///
 /// [`pointer::as_mut`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_mut
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateGetDictionary))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateGetDictionary)))]
 pub unsafe extern "C" fn inflateGetDictionary(
     strm: *const z_stream,
     dictionary: *mut c_uchar,
@@ -2647,7 +2711,8 @@ pub unsafe extern "C" fn inflateGetDictionary(
 /// - `dictLength` must `NULL` or satisfy the requirements of [`pointer::as_mut`]
 ///
 /// [`pointer::as_mut`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_mut
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateGetDictionary))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateGetDictionary)))]
 pub unsafe extern "C" fn deflateGetDictionary(
     strm: *const z_stream,
     dictionary: *mut c_uchar,

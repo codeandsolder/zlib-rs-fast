@@ -1,12 +1,12 @@
-use core::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void, CStr};
+use core::ffi::{CStr, c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
 use core::mem::MaybeUninit;
 
 use zlib_rs::c_api::{
     Z_DATA_ERROR, Z_ERRNO, Z_NEED_DICT, Z_OK, Z_STREAM_END, Z_STREAM_ERROR, Z_VERSION_ERROR,
 };
-use zlib_rs::deflate::{compress_slice, DeflateConfig};
-use zlib_rs::inflate::{decompress_slice, set_mode_dict, InflateConfig, INFLATE_STATE_SIZE};
-use zlib_rs::{InflateFlush, ReturnCode, MAX_WBITS};
+use zlib_rs::deflate::{DeflateConfig, compress_slice};
+use zlib_rs::inflate::{INFLATE_STATE_SIZE, InflateConfig, decompress_slice, set_mode_dict};
+use zlib_rs::{InflateFlush, MAX_WBITS, ReturnCode};
 
 use crate::assert_eq_rs_ng;
 
@@ -15,6 +15,7 @@ const VERSION: *const c_char = libz_rs_sys::zlibVersion();
 // These libc allocation functions back the test's stateful C-ABI allocator.
 // Keep their declarations at module scope rather than hiding items among
 // executable statements inside allocator callbacks.
+// SAFETY: these declarations match the linked C allocator signatures.
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
@@ -1084,8 +1085,8 @@ fn cover_wrap() {
 }
 
 #[test]
-fn undermine_initializes_invalid_back_history_in_fragmented_and_fast_modes(
-) -> Result<(), &'static str> {
+fn undermine_initializes_invalid_back_history_in_fragmented_and_fast_modes()
+-> Result<(), &'static str> {
     use libz_rs_sys::{inflate, inflateEnd, inflateInit2_, inflateUndermine};
     // Final fixed-Huffman block: length-3 match at distance 1, then EOB.
     // There are no preceding literals, so all three history bytes are missing.
@@ -2001,7 +2002,7 @@ fn copy_direct_from_next_in_to_next_out() {
 /// Compare the native C unsigned-long and extended usize compression ABIs
 /// at one selected level, returning the validated complete compressed bytes.
 fn encode_with_both_length_abis(source: &[u8], level: Option<c_int>) -> Vec<u8> {
-    use libz_rs_sys::{compress, compress2, compress2_z, compress_z};
+    use libz_rs_sys::{compress, compress_z, compress2, compress2_z};
 
     let mut extended = vec![0u8; 128];
     let mut legacy = vec![0u8; 128];
@@ -2064,7 +2065,7 @@ fn encode_with_both_length_abis(source: &[u8], level: Option<c_int>) -> Vec<u8> 
 /// Validate all four decompressor variants and their exact bytes-in/out
 /// contracts, not merely the output of the one-shot uncompress family.
 fn assert_decompress_length_abi_parity(compressed: &[u8], expected: &[u8]) {
-    use libz_rs_sys::{uncompress, uncompress2, uncompress2_z, uncompress_z};
+    use libz_rs_sys::{uncompress, uncompress_z, uncompress2, uncompress2_z};
 
     let mut extended = vec![0xa5u8; expected.len() + 8];
     let mut legacy = vec![0xa5u8; expected.len() + 8];
@@ -2347,7 +2348,7 @@ fn inflate_total_in_counter_wraps_as_c_unsigned_long() {
         stream.avail_in = 8; // Fixed-size RFC1950 empty stream.
         stream.next_out = out.as_mut_ptr();
         stream.avail_out = 1; // Fixed-size scratch output.
-                              // SAFETY: all buffers remain allocated, and the stream is initialized.
+        // SAFETY: all buffers remain allocated, and the stream is initialized.
         assert_eq!(unsafe { inflate(stream, Z_FINISH) }, Z_STREAM_END);
         let observed = (stream.total_in, stream.total_out, stream.avail_in);
         // SAFETY: close a successfully initialized stream exactly once.
@@ -2380,7 +2381,7 @@ fn inflate_sync_counter_wraps_as_c_unsigned_long() {
         stream.total_in = c_ulong::MAX - 1;
         stream.next_in = marker.as_mut_ptr();
         stream.avail_in = 4; // Four-byte recovery marker.
-                             // SAFETY: the marker is a valid readable input buffer for the initialized stream.
+        // SAFETY: the marker is a valid readable input buffer for the initialized stream.
         assert_eq!(unsafe { inflateSync(stream) }, Z_OK);
         let observed = (stream.total_in, stream.avail_in);
         // SAFETY: close a successfully initialized stream exactly once.
@@ -4075,8 +4076,8 @@ fn test_dict_inflate() {
 
 mod stable_api {
     use zlib_rs::{
-        deflate::{compress_slice, DeflateConfig},
         InflateError, ReturnCode, Status,
+        deflate::{DeflateConfig, compress_slice},
     };
 
     fn with_window_bits(n: i32) {

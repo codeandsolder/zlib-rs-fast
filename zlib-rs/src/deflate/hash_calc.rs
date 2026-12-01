@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::deflate::{State, HASH_SIZE, STD_MIN_MATCH};
+use crate::deflate::{HASH_SIZE, STD_MIN_MATCH, State};
 
 // Hash-chain entries are 16-bit window positions even when their caller
 // tracks the absolute position as usize. Retain the low word on rollover;
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn spread_hash_matches_scalar_repeated_insertions() -> Result<(), crate::ReturnCode> {
-        use crate::deflate::{set_dictionary, DeflateConfig, DeflateStream};
+        use crate::deflate::{DeflateConfig, DeflateStream, set_dictionary};
         let dictionary: Vec<_> = (0..4096usize)
             .map(|n| ((n * 17) ^ (n >> 4)).to_le_bytes()[0])
             .collect();
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn bulk_insert_matches_ordered_single_insertions() -> Result<(), crate::ReturnCode> {
-        use crate::deflate::{set_dictionary, DeflateConfig, DeflateStream};
+        use crate::deflate::{DeflateConfig, DeflateStream, set_dictionary};
         // Include long collisions, alternating patterns and repeated runs.
         let dictionary: Vec<_> = (0..4096u32)
             .map(|index| {
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn deep_compression_presets_select_their_hash_history() -> Result<(), crate::ReturnCode> {
-        use crate::deflate::{end, DeflateConfig, DeflateStream};
+        use crate::deflate::{DeflateConfig, DeflateStream, end};
 
         for (level, rolling, max_chain, good_match) in [(8, false, 76, 18), (9, true, 4_096, 32)] {
             let mut stream = DeflateStream::new(DeflateConfig::new(level))?;

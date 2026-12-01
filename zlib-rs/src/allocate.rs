@@ -45,7 +45,8 @@ fn allocation_size(items: c_uint, size: c_uint) -> Option<usize> {
 /// This function is safe, but must have this type signature to be used elsewhere in the library
 #[cfg(all(unix, feature = "c-allocator"))]
 unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) -> *mut c_void {
-    extern "C" {
+    // SAFETY: declarations match the linked C library's ABI and types.
+    unsafe extern "C" {
         fn posix_memalign(memptr: *mut *mut c_void, align: size_t, size: size_t) -> c_int;
     }
 
@@ -80,7 +81,8 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
         return core::ptr::null_mut();
     }
 
-    extern "C" {
+    // SAFETY: declarations match the linked C library's ABI and types.
+    unsafe extern "C" {
         fn malloc(size: size_t) -> *mut c_void;
     }
 
@@ -95,7 +97,8 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
 /// The `ptr` must be allocated with the allocator that is used internally by `zcfree`
 #[cfg(feature = "c-allocator")]
 unsafe extern "C" fn zfree_c(opaque: *mut c_void, ptr: *mut c_void) {
-    extern "C" {
+    // SAFETY: declarations match the linked C library's ABI and types.
+    unsafe extern "C" {
         fn free(p: *mut c_void);
     }
 
@@ -464,11 +467,11 @@ pub unsafe extern "C" fn misaligned_free_callback(
 ) {
     // SAFETY: zfree is invoked before the stack-local context is destroyed, and
     // receives the exact pointer previously returned by the matching allocator.
-    if let Some(ctx) = unsafe { opaque.cast::<MisalignedAlloc>().as_mut() } {
-        if let Some(index) = ctx.buffers.iter().position(|(address, _)| *address == ptr) {
-            ctx.buffers.swap_remove(index);
-            ctx.frees += 1;
-        }
+    if let Some(ctx) = unsafe { opaque.cast::<MisalignedAlloc>().as_mut() }
+        && let Some(index) = ctx.buffers.iter().position(|(address, _)| *address == ptr)
+    {
+        ctx.buffers.swap_remove(index);
+        ctx.frees += 1;
     }
 }
 
@@ -510,8 +513,10 @@ mod tests {
     #[test]
     fn rust_allocator_rejects_oversized_requests_before_narrowing() {
         let beyond_c_uint = u64::from(c_uint::MAX) + 16;
-        assert!(usize::try_from(beyond_c_uint)
-            .is_ok_and(|len| RUST.allocate_slice_raw::<u8>(len).is_none()));
+        assert!(
+            usize::try_from(beyond_c_uint)
+                .is_ok_and(|len| RUST.allocate_slice_raw::<u8>(len).is_none())
+        );
 
         // A representable usize can still exceed Layout's ISIZE_MAX limit. The callback must
         // reject it rather than panic across an extern "C" boundary.

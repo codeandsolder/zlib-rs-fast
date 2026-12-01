@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::deflate::{
-    hash_calc::{HashCalcVariant, RollHashCalc, ROLL_HASH_SIZE},
-    Pos, State, STD_MAX_MATCH, STD_MIN_MATCH,
+    Pos, STD_MAX_MATCH, STD_MIN_MATCH, State,
+    hash_calc::{HashCalcVariant, ROLL_HASH_SIZE, RollHashCalc},
 };
 
 const EARLY_EXIT_TRIGGER_LEVEL: i8 = 5;

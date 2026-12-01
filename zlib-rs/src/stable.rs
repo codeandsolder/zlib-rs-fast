@@ -1,9 +1,9 @@
 use core::{ffi::c_uint, fmt, mem::MaybeUninit};
 
+use crate::ReturnCode;
 use crate::deflate::DeflateConfig;
 use crate::inflate::InflateConfig;
 use crate::output_buffer::WritableBytes;
-use crate::ReturnCode;
 pub use crate::{DeflateFlush, InflateFlush};
 
 /// Limit a caller-owned slice to the maximum span representable in the zlib
@@ -719,8 +719,8 @@ mod tests {
     }
 
     #[test]
-    fn streaming_deflate_accounts_for_partial_output_and_detaches_caller_buffers(
-    ) -> Result<(), &'static str> {
+    fn streaming_deflate_accounts_for_partial_output_and_detaches_caller_buffers()
+    -> Result<(), &'static str> {
         let source = b"chunked stream input; ".repeat(137);
         let mut encoder = Deflate::new(6, true, 15);
         let mut compressed = Vec::new();

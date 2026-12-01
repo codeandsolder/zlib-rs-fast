@@ -1,8 +1,8 @@
 #![cfg_attr(not(miri), no_main)]
 
 use std::{
-    ffi::{c_int, c_uint, c_ulong, CString},
-    mem::{size_of, MaybeUninit},
+    ffi::{CString, c_int, c_uint, c_ulong},
+    mem::{MaybeUninit, size_of},
 };
 
 use libfuzzer_sys::{
@@ -10,7 +10,7 @@ use libfuzzer_sys::{
     fuzz_target,
 };
 
-use zlib_rs::{deflate::DeflateConfig, DeflateFlush, ReturnCode};
+use zlib_rs::{DeflateFlush, ReturnCode, deflate::DeflateConfig};
 
 #[derive(Debug, Arbitrary, Clone)]
 struct GzHeaderData {
@@ -191,10 +191,10 @@ fn compress_gz_rs(input: &Input) -> Option<Vec<u8>> {
     use libz_rs_sys::*;
 
     let Input {
-        ref source,
+        source,
         config,
         flush,
-        ref header,
+        header,
     } = input;
 
     let mut header = header.clone();
@@ -292,10 +292,10 @@ fn compress_gz_ng(input: &Input) -> Option<Vec<u8>> {
     use libz_ng_sys::*;
 
     let Input {
-        ref source,
+        source,
         config,
         flush,
-        ref header,
+        header,
     } = input;
 
     let mut header = header.clone();

@@ -9,7 +9,7 @@ use std::{
     fmt,
     num::NonZeroU64,
     ops::Range,
-    sync::{mpsc, Mutex},
+    sync::{Mutex, mpsc},
 };
 
 use bytemuck::cast_slice;
@@ -695,10 +695,9 @@ fn prepare_indexed_input(
     if preparation.allows_local()
         && input_layout == InputLayout::Packed
         && input.len() <= MAX_LOCAL_INPUT_BYTES
+        && let Some(matches) = resolve_bounded(input, &predecessors, search_budget, max_dist)
     {
-        if let Some(matches) = resolve_bounded(input, &predecessors, search_budget, max_dist) {
-            return Ok(PreparedSearch::Local(matches));
-        }
+        return Ok(PreparedSearch::Local(matches));
     }
     let dispatch = dispatch_grid(input_len, max_workgroups)?;
     let repeat_groups = u32::from(cooperative_groups_likely(input, &predecessors));
@@ -2032,13 +2031,17 @@ mod tests {
         let Some(error) = result.err() else {
             unreachable!("invalid ordinal must be rejected");
         };
-        assert!(error
-            .source()
-            .and_then(|source| source.downcast_ref::<core::num::ParseIntError>())
-            .is_some());
-        assert!(error
-            .to_string()
-            .starts_with("invalid CUDA device ordinal:"));
+        assert!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<core::num::ParseIntError>())
+                .is_some()
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid CUDA device ordinal:")
+        );
 
         let mut table = Vec::<u32>::new();
         let result = table
@@ -2047,10 +2050,12 @@ mod tests {
         let Some(error) = result.err() else {
             unreachable!("unrepresentable allocation must fail");
         };
-        assert!(error
-            .source()
-            .and_then(|source| source.downcast_ref::<std::collections::TryReserveError>())
-            .is_some());
+        assert!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<std::collections::TryReserveError>())
+                .is_some()
+        );
         assert!(GpuMatchError::WorkspacePoisoned.source().is_none());
     }
 
@@ -2062,10 +2067,12 @@ mod tests {
         let Some(error) = GpuMatchSearcher::new(Some("cuda:invalid")).err() else {
             unreachable!("invalid ordinal must be rejected");
         };
-        assert!(error
-            .source()
-            .and_then(|source| source.downcast_ref::<core::num::ParseIntError>())
-            .is_some());
+        assert!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<core::num::ParseIntError>())
+                .is_some()
+        );
     }
 
     #[cfg(feature = "parallel")]
@@ -2167,30 +2174,36 @@ mod tests {
         assert_eq!(second.params_offset, 512);
         assert!(batch.layout.input >= second.input_offset + second.input.input_size());
         assert!(batch.layout.results >= second.result_offset + second.input.result_size());
-        assert!(GpuBatch::plan(
-            make()?,
-            &Limits {
-                max_buffer_size: 512,
-                ..limits
-            }
-        )
-        .is_err());
-        assert!(GpuBatch::plan(
-            make()?,
-            &Limits {
-                max_storage_buffer_binding_size: 64,
-                ..limits
-            }
-        )
-        .is_err());
-        assert!(GpuBatch::plan(
-            make()?,
-            &Limits {
-                max_uniform_buffer_binding_size: 8,
-                ..limits
-            }
-        )
-        .is_err());
+        assert!(
+            GpuBatch::plan(
+                make()?,
+                &Limits {
+                    max_buffer_size: 512,
+                    ..limits
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            GpuBatch::plan(
+                make()?,
+                &Limits {
+                    max_storage_buffer_binding_size: 64,
+                    ..limits
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            GpuBatch::plan(
+                make()?,
+                &Limits {
+                    max_uniform_buffer_binding_size: 8,
+                    ..limits
+                }
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -2896,8 +2909,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
-    fn partitioned_search_preserves_full_history_and_lookahead(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn partitioned_search_preserves_full_history_and_lookahead()
+    -> Result<(), Box<dyn std::error::Error>> {
         let searcher = GpuMatchSearcher::new(None)?;
         let actual_geometry = SearchGeometry::from_limits(&searcher.limits)?;
         let mut mixed = b"abc0123456".repeat(210);

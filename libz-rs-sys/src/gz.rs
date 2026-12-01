@@ -1,25 +1,25 @@
 use zlib_rs::c_api::{
-    z_stream, Bytef, Z_BLOCK, Z_BUF_ERROR, Z_DATA_ERROR, Z_DEFLATED, Z_ERRNO, Z_FINISH,
-    Z_MEM_ERROR, Z_NEED_DICT, Z_NO_FLUSH, Z_OK, Z_STREAM_END, Z_STREAM_ERROR,
+    Bytef, Z_BLOCK, Z_BUF_ERROR, Z_DATA_ERROR, Z_DEFLATED, Z_ERRNO, Z_FINISH, Z_MEM_ERROR,
+    Z_NEED_DICT, Z_NO_FLUSH, Z_OK, Z_STREAM_END, Z_STREAM_ERROR, z_stream,
 };
 
 #[cfg(test)]
-use zlib_rs::c_api::{uInt, Z_SYNC_FLUSH};
+use zlib_rs::c_api::{Z_SYNC_FLUSH, uInt};
 
 #[cfg(feature = "export-symbols")]
 use crate::prefix;
 use crate::{
     deflate, deflateEnd, deflateInit2_, deflateReset, inflate, inflateEnd, inflateInit2_,
-    inflateReset, z_off64_t, z_off_t, zlibVersion,
+    inflateReset, z_off_t, z_off64_t, zlibVersion,
 };
 use core::cmp::Ordering;
-use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use libc::size_t; // FIXME: Switch to core::ffi::c_size_t when it's stable.
 use libc::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET};
-use zlib_rs::deflate::Strategy;
 use zlib_rs::MAX_WBITS;
+use zlib_rs::deflate::Strategy;
 
 /// Opaque gzip file handle compatible with the zlib C API.
 ///
@@ -820,7 +820,8 @@ impl Source {
 /// return value is non-NULL, caller must delete it using only [`gzclose`].
 ///
 /// [`gzfree`]: crate::z_stream
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzopen64))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzopen64)))]
 #[must_use = "The returned handle must be checked and closed after use."]
 pub unsafe extern "C" fn gzopen64(path: *const c_char, mode: *const c_char) -> gzFile {
     if path.is_null() {
@@ -854,7 +855,8 @@ pub unsafe extern "C" fn gzopen64(path: *const c_char, mode: *const c_char) -> g
 /// return value is non-NULL, caller must delete it using only [`gzclose`].
 ///
 /// [`gzfree`]: crate::z_stream
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzopen))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzopen)))]
 #[must_use = "The returned handle must be checked and closed after use."]
 pub unsafe extern "C" fn gzopen(path: *const c_char, mode: *const c_char) -> gzFile {
     if path.is_null() {
@@ -894,7 +896,8 @@ pub unsafe extern "C" fn gzopen(path: *const c_char, mode: *const c_char) -> gzF
 /// return value is non-NULL, caller must delete it using only [`gzclose`].
 ///
 /// [`gzfree`]: crate::z_stream
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzdopen))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzdopen)))]
 #[must_use = "The returned handle must be checked and closed after use."]
 pub unsafe extern "C" fn gzdopen(fd: c_int, mode: *const c_char) -> gzFile {
     if mode.is_null() {
@@ -1136,7 +1139,8 @@ fn free_buffers(state: &mut GzState) {
 ///
 /// `file` must not be used after this call returns, as the memory it references may have
 /// been deallocated.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzclose))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzclose)))]
 pub unsafe extern "C" fn gzclose(file: gzFile) -> c_int {
     // SAFETY: The caller supplies either null or a live, correctly aligned gzip handle; as_ref returns None for null and only borrows it.
     let Some(state) = (unsafe { file.cast::<GzState>().as_ref() }) else {
@@ -1166,7 +1170,8 @@ pub unsafe extern "C" fn gzclose(file: gzFile) -> c_int {
 ///
 /// `file` must not be used after this call returns, as the memory it references may have
 /// been deallocated.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzclose_r))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzclose_r)))]
 pub unsafe extern "C" fn gzclose_r(file: gzFile) -> c_int {
     let Some(state_ptr) = NonNull::new(file.cast::<GzState>()) else {
         return Z_STREAM_ERROR;
@@ -1219,7 +1224,8 @@ pub unsafe extern "C" fn gzclose_r(file: gzFile) -> c_int {
 ///
 /// `file` must not be used after this call returns, as the memory it references may have
 /// been deallocated.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzclose_w))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzclose_w)))]
 pub unsafe extern "C" fn gzclose_w(file: gzFile) -> c_int {
     let Some(state_ptr) = NonNull::new(file.cast::<GzState>()) else {
         return Z_STREAM_ERROR;
@@ -1286,7 +1292,8 @@ pub unsafe extern "C" fn gzclose_w(file: gzFile) -> c_int {
 /// `file` must be one of the following:
 /// - A file handle must have been obtained from a function in this library, such as [`gzopen`].
 /// - A null pointer.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzbuffer))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzbuffer)))]
 pub unsafe extern "C" fn gzbuffer(file: gzFile, size: c_uint) -> c_int {
     // SAFETY: The gzip handle contract gives exclusive access to a live, aligned state, or null; as_mut handles null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -1344,7 +1351,8 @@ pub unsafe extern "C" fn gzbuffer(file: gzFile, size: c_uint) -> c_int {
 /// deallocate the string.
 ///
 /// If `errnum` is non-null, it must point to an address at which a [`c_int`] may be written.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzerror))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzerror)))]
 pub unsafe extern "C" fn gzerror(file: gzFile, errnum: *mut c_int) -> *const c_char {
     // Get internal structure and check integrity
     // SAFETY: The gzip handle contract gives a valid, aligned live state for non-null file; as_ref does not take ownership.
@@ -1381,7 +1389,8 @@ pub unsafe extern "C" fn gzerror(file: gzFile, errnum: *mut c_int) -> *const c_c
 /// # Safety
 ///
 /// `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzclearerr))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzclearerr)))]
 pub unsafe extern "C" fn gzclearerr(file: gzFile) {
     // Get internal structure and check integrity
     // SAFETY: The gzip handle contract gives exclusive access to a valid state for non-null file; as_mut handles null.
@@ -1418,7 +1427,8 @@ pub unsafe extern "C" fn gzclearerr(file: gzFile) {
 /// # Safety
 ///
 /// `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzeof))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzeof)))]
 pub unsafe extern "C" fn gzeof(file: gzFile) -> c_int {
     // Get internal structure and check integrity
     // SAFETY: The gzip handle contract gives a valid, aligned live state for non-null file; as_ref handles null.
@@ -1459,7 +1469,8 @@ pub unsafe extern "C" fn gzeof(file: gzFile) -> c_int {
 /// # Safety
 ///
 /// `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzdirect))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzdirect)))]
 pub unsafe extern "C" fn gzdirect(file: gzFile) -> c_int {
     // SAFETY: The gzip handle contract provides a live and uniquely borrowed GzState for non-null file.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -1527,7 +1538,8 @@ pub unsafe extern "C" fn gzdirect(file: gzFile) -> c_int {
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
 /// - The caller must ensure that `buf` points to at least `len` writable bytes.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzread))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzread)))]
 pub unsafe extern "C" fn gzread(file: gzFile, buf: *mut c_void, len: c_uint) -> c_int {
     // SAFETY: The caller guarantees an exclusive live gzip handle; as_mut rejects null without dereferencing it.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -1620,7 +1632,8 @@ fn checked_gz_transfer_len(state: &mut GzState, size: size_t, nitems: size_t) ->
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
 /// - The caller must ensure that `buf` points to at least `size * nitems` writable bytes.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzfread))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzfread)))]
 pub unsafe extern "C" fn gzfread(
     buf: *mut c_void,
     size: size_t,
@@ -2032,6 +2045,7 @@ fn last_io_attempt_error() -> IoAttemptError {
 
     #[cfg(windows)]
     let code = {
+        // SAFETY: the Windows CRT declares _errno as returning int*.
         unsafe extern "C" {
             fn _errno() -> *mut c_int;
         }
@@ -2320,7 +2334,8 @@ fn gz_decomp_into(state: &mut GzState, output: &mut [MaybeUninit<u8>]) -> Result
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
 /// - `buf` must point to at least `len` bytes of readable memory.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzwrite))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzwrite)))]
 pub unsafe extern "C" fn gzwrite(file: gzFile, buf: *const c_void, len: c_uint) -> c_int {
     // SAFETY: The writer receives an exclusive valid gzip handle or null, and as_mut only dereferences non-null handles.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -2368,7 +2383,8 @@ pub unsafe extern "C" fn gzwrite(file: gzFile, buf: *const c_void, len: c_uint) 
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
 /// - The caller must ensure that `buf` points to at least `size * nitems` readable bytes.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzfwrite))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzfwrite)))]
 pub unsafe extern "C" fn gzfwrite(
     buf: *const c_void,
     size: size_t,
@@ -2809,7 +2825,8 @@ fn drain_write_output(
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzflush))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzflush)))]
 pub unsafe extern "C" fn gzflush(file: gzFile, flush: c_int) -> c_int {
     // SAFETY: The flush call receives an exclusive live gzip state when file is non-null; as_mut checks null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -2852,7 +2869,8 @@ pub unsafe extern "C" fn gzflush(file: gzFile, flush: c_int) -> c_int {
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gztell64))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gztell64)))]
 pub unsafe extern "C" fn gztell64(file: gzFile) -> z_off64_t {
     // SAFETY: The tell operation borrows a live aligned gzip state for non-null file; as_ref checks null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_ref() }) else {
@@ -2890,7 +2908,8 @@ pub unsafe extern "C" fn gztell64(file: gzFile) -> z_off64_t {
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gztell))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gztell)))]
 pub unsafe extern "C" fn gztell(file: gzFile) -> z_off_t {
     // SAFETY: The public gztell wrapper inherits the same live-handle precondition as gztell64 and forwards it unchanged.
     z_off_t::try_from(unsafe { gztell64(file) }).unwrap_or(-1)
@@ -2913,7 +2932,8 @@ pub unsafe extern "C" fn gztell(file: gzFile) -> z_off_t {
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzoffset64))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzoffset64)))]
 pub unsafe extern "C" fn gzoffset64(file: gzFile) -> z_off64_t {
     // SAFETY: The offset getter shares a valid aligned live gzip state for non-null file; as_ref checks null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_ref() }) else {
@@ -2956,7 +2976,8 @@ pub unsafe extern "C" fn gzoffset64(file: gzFile) -> z_off64_t {
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzoffset))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzoffset)))]
 pub unsafe extern "C" fn gzoffset(file: gzFile) -> z_off_t {
     // SAFETY: The public gzoffset wrapper inherits the same handle precondition as gzoffset64 and forwards it unchanged.
     z_off_t::try_from(unsafe { gzoffset64(file) }).unwrap_or(-1)
@@ -2972,7 +2993,8 @@ pub unsafe extern "C" fn gzoffset(file: gzFile) -> z_off_t {
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzputc))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzputc)))]
 pub unsafe extern "C" fn gzputc(file: gzFile, c: c_int) -> c_int {
     // SAFETY: The caller supplies a uniquely borrowed live gzip handle or null; as_mut checks null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -3043,7 +3065,8 @@ pub unsafe extern "C" fn gzputc(file: gzFile, c: c_int) -> c_int {
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
 /// - `s` must point to a null-terminated C string.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzputs))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzputs)))]
 pub unsafe extern "C" fn gzputs(file: gzFile, s: *const c_char) -> c_int {
     // SAFETY: The caller supplies a uniquely borrowed live gzip handle or null; as_mut checks null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -3089,7 +3112,8 @@ pub unsafe extern "C" fn gzputs(file: gzFile, s: *const c_char) -> c_int {
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzgetc))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzgetc)))]
 pub unsafe extern "C" fn gzgetc(file: gzFile) -> c_int {
     // SAFETY: The caller supplies an exclusive live gzip handle or null; as_mut checks null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -3136,7 +3160,8 @@ pub unsafe extern "C" fn gzgetc(file: gzFile) -> c_int {
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzgetc_))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzgetc_)))]
 pub unsafe extern "C" fn gzgetc_(file: gzFile) -> c_int {
     // Safety: The caller has ensured that `file` is null or a valid file handle.
     unsafe { gzgetc(file) }
@@ -3160,7 +3185,8 @@ pub unsafe extern "C" fn gzgetc_(file: gzFile) -> c_int {
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzungetc))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzungetc)))]
 pub unsafe extern "C" fn gzungetc(c: c_int, file: gzFile) -> c_int {
     // SAFETY: The caller supplies an exclusive live gzip handle or null; as_mut checks null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -3239,7 +3265,8 @@ pub unsafe extern "C" fn gzungetc(c: c_int, file: gzFile) -> c_int {
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
 /// - `buf` must be null or a pointer to at least `len` writable bytes.
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzgets))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzgets)))]
 pub unsafe extern "C" fn gzgets(file: gzFile, buf: *mut c_char, len: c_int) -> *mut c_char {
     if buf.is_null() || len < 1 {
         return ptr::null_mut();
@@ -3341,7 +3368,8 @@ pub unsafe extern "C" fn gzgets(file: gzFile, buf: *mut c_char, len: c_int) -> *
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzsetparams))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzsetparams)))]
 pub unsafe extern "C" fn gzsetparams(file: gzFile, level: c_int, strategy: c_int) -> c_int {
     let Ok(strategy) = Strategy::try_from(strategy) else {
         return Z_STREAM_ERROR;
@@ -3446,7 +3474,8 @@ pub unsafe extern "C" fn gzsetparams(file: gzFile, level: c_int, strategy: c_int
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzseek64))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzseek64)))]
 pub unsafe extern "C" fn gzseek64(file: gzFile, offset: z_off64_t, whence: c_int) -> z_off64_t {
     // SAFETY: The seek call receives an exclusive valid gzip handle or null; as_mut checks null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -3586,7 +3615,8 @@ pub unsafe extern "C" fn gzseek64(file: gzFile, offset: z_off64_t, whence: c_int
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzseek))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzseek)))]
 pub unsafe extern "C" fn gzseek(file: gzFile, offset: z_off_t, whence: c_int) -> z_off_t {
     // SAFETY: The public gzseek wrapper forwards the live handle and seek arguments to gzseek64 under its matching caller contract.
     z_off_t::try_from(unsafe { gzseek64(file, offset as z_off64_t, whence) }).unwrap_or(-1)
@@ -3604,7 +3634,8 @@ pub unsafe extern "C" fn gzseek(file: gzFile, offset: z_off_t, whence: c_int) ->
 /// # Safety
 ///
 /// - `file`, if non-null, must be an open file handle obtained from [`gzopen`] or [`gzdopen`].
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzrewind))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzrewind)))]
 pub unsafe extern "C" fn gzrewind(file: gzFile) -> c_int {
     // SAFETY: The rewind operation receives an exclusive valid gzip state or null; as_mut checks null.
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
@@ -3646,7 +3677,8 @@ fn gzrewind_help(state: &mut GzState) -> c_int {
 /// - The variadic arguments must correspond with the format string in number and type
 #[cfg(feature = "gzprintf")]
 #[cfg_attr(docsrs, doc(cfg(feature = "gzprintf")))]
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzprintf))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzprintf)))]
 pub unsafe extern "C" fn gzprintf(file: gzFile, format: *const c_char, va: ...) -> c_int {
     // SAFETY: the live-handle and format/argument preconditions are forwarded unchanged.
     unsafe { gzvprintf(file, format, va) }
@@ -3670,14 +3702,16 @@ pub unsafe extern "C" fn gzprintf(file: gzFile, format: *const c_char, va: ...) 
 /// - The variadic arguments must correspond with the format string in number and type
 #[cfg(feature = "gzprintf")]
 #[cfg_attr(docsrs, doc(cfg(feature = "gzprintf")))]
-#[cfg_attr(feature = "export-symbols", export_name = prefix!(gzvprintf))]
+// SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
+#[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(gzvprintf)))]
 pub unsafe extern "C" fn gzvprintf(
     file: gzFile,
     format: *const c_char,
     va: core::ffi::VaList,
 ) -> c_int {
     // The libc crate does not expose vsnprintf on all supported targets.
-    extern "C" {
+    // SAFETY: declarations match the linked C library's ABI and types.
+    unsafe extern "C" {
         fn vsnprintf(
             s: *mut c_char,
             n: libc::size_t,
@@ -4324,20 +4358,12 @@ mod tests {
                 Method::Gets => {
                     // SAFETY: result holds three writable bytes and file is live.
                     let ptr = unsafe { gzgets(file, result.as_mut_ptr().cast(), 2) };
-                    if ptr.is_null() {
-                        -1
-                    } else {
-                        1
-                    }
+                    if ptr.is_null() { -1 } else { 1 }
                 }
                 Method::Items => {
                     // SAFETY: file remains live and result holds one writable item.
                     let count = unsafe { gzfread(result.as_mut_ptr().cast(), 1, 1, file) };
-                    if count == 0 {
-                        -1
-                    } else {
-                        1
-                    }
+                    if count == 0 { -1 } else { 1 }
                 }
                 Method::Ungetc => {
                     // SAFETY: file is live; pushback mutates only its internal buffer.
@@ -4649,20 +4675,12 @@ mod tests {
                     ReadMethod::Line => {
                         // SAFETY: file stays live; data holds an eight-byte line.
                         let result = unsafe { gzgets(file, data.as_mut_ptr().cast(), 8) };
-                        if result.is_null() {
-                            -1
-                        } else {
-                            6
-                        }
+                        if result.is_null() { -1 } else { 6 }
                     }
                     ReadMethod::Items => {
                         // SAFETY: file stays live; data has three writable two-byte items.
                         let count = unsafe { gzfread(data.as_mut_ptr().cast(), 2, 3, file) };
-                        if count == 0 {
-                            -1
-                        } else {
-                            6
-                        }
+                        if count == 0 { -1 } else { 6 }
                     }
                 };
 
@@ -5204,8 +5222,8 @@ mod tests {
     }
 
     #[test]
-    fn pending_seek_before_first_write_survives_all_zero_fill_entrypoints(
-    ) -> Result<(), &'static str> {
+    fn pending_seek_before_first_write_survives_all_zero_fill_entrypoints()
+    -> Result<(), &'static str> {
         #[derive(Clone, Copy)]
         enum Trigger {
             ChangeParams,
@@ -5866,9 +5884,7 @@ mod tests {
     // The test fixtures are already byte arrays with explicit trailing NULs.
     // Preserve their exact byte representation at the C ABI boundary.
     macro_rules! c {
-        ($s:literal) => {{
-            $s.as_ptr().cast::<c_char>()
-        }};
+        ($s:literal) => {{ $s.as_ptr().cast::<c_char>() }};
     }
 
     #[test]

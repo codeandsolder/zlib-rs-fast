@@ -4,7 +4,7 @@
 #[path = "shared/native_uncompress.rs"]
 mod native_uncompress;
 
-use native_uncompress::{uncompress_ng, uncompress_rs, NativeResult};
+use native_uncompress::{NativeResult, uncompress_ng, uncompress_rs};
 
 fn main() -> NativeResult<()> {
     let mut args = std::env::args().skip(1);

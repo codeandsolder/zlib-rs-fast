@@ -1,14 +1,14 @@
 use std::io::{Read, Write};
 
+use flate2::Compression;
 use flate2::read::GzDecoder as ReadGzDecoder;
 use flate2::write::{
     DeflateDecoder, DeflateEncoder, GzDecoder, GzEncoder, ZlibDecoder, ZlibEncoder,
 };
-use flate2::Compression;
 
 #[test]
-fn decoder_flush_drains_pending_output_after_a_short_chunk(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn decoder_flush_drains_pending_output_after_a_short_chunk()
+-> Result<(), Box<dyn std::error::Error>> {
     let input: Vec<u8> = (0_u32..65_537)
         .map(|i| (i / 263 % 251).to_le_bytes()[0])
         .collect();

@@ -11,7 +11,7 @@ mod measurement;
 use measurement::{approximately_f64, iterations_for, repeating_phase};
 
 use zlib_rs::{
-    compress_bound, compress_slice, compress_slices_batch, BatchJob, DeflateConfig, ReturnCode,
+    BatchJob, DeflateConfig, ReturnCode, compress_bound, compress_slice, compress_slices_batch,
 };
 
 const MIB: f64 = (1024 * 1024) as f64;

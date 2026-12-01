@@ -69,8 +69,8 @@ fn blocked_partial_header_read() -> core::result::Result<(), Box<dyn std::error:
 }
 
 fn compress_data(data: &[u8]) -> core::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
-    use crate::stream::write::GzEncoder;
     use crate::stream::Compression;
+    use crate::stream::write::GzEncoder;
 
     let mut e = GzEncoder::new(Vec::new(), Compression::default());
     e.write_all(data)?;

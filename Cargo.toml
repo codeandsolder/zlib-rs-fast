@@ -9,14 +9,13 @@ exclude = [
     "libz-rs-sys-cdylib",
 ]
 
-# Without the `-p` flag, cargo ignores `--no-default-features` when you have a
-# workspace, and without `resolver = "2"` here, you can't use `-p` like this.
-resolver = "2"
+# Resolve dependencies using the Edition 2024 resolver.
+resolver = "3"
 
 # Global settings for our crates
 [workspace.package]
 version = "0.6.8"
-edition = "2021"
+edition = "2024"
 license = "Zlib"
 repository = "https://github.com/codeandsolder/zlib-rs-fast"
 description = "Rust zlib and DEFLATE codec fork with native streaming and C APIs"

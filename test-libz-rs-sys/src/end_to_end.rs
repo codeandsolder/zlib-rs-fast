@@ -1,4 +1,4 @@
-use zlib_rs::{deflate::DeflateConfig, inflate::InflateConfig, ReturnCode};
+use zlib_rs::{ReturnCode, deflate::DeflateConfig, inflate::InflateConfig};
 
 use crate::helpers::{compress_slice_ng, uncompress_slice_ng};
 
