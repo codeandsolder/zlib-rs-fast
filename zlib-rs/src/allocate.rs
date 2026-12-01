@@ -272,6 +272,7 @@ impl Allocator<'_> {
     /// context and both callbacks must remain valid for every use of this
     /// configuration (including copies), and for all allocations made with it.
     /// Callbacks must not unwind or invalidate another live allocation.
+    #[cfg(any(test, feature = "__internal-api"))]
     pub const unsafe fn from_callbacks(
         zalloc: crate::c_api::alloc_func,
         zfree: crate::c_api::free_func,
@@ -286,14 +287,17 @@ impl Allocator<'_> {
     }
 
     #[must_use = "The callback is needed to configure a raw ABI stream."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub const fn zalloc(&self) -> crate::c_api::alloc_func {
         self.zalloc
     }
     #[must_use = "The callback is needed to configure a raw ABI stream."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub const fn zfree(&self) -> crate::c_api::free_func {
         self.zfree
     }
     #[must_use = "The context is needed to configure a raw ABI stream."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub const fn opaque(&self) -> crate::c_api::voidpf {
         self.opaque
     }
