@@ -537,6 +537,17 @@ mod experiment {
         if !(4096..=MEMBER).contains(&frame_size) || !frame_size.is_power_of_two() {
             return Err("packed frame size must be a power of two from 4 KiB to 1 MiB".into());
         }
+        let dump_dir = if packed_mode {
+            args.next().map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+        if let Some(dir) = &dump_dir {
+            if rounds != 1 {
+                return Err("payload export requires exactly one round".into());
+            }
+            fs::create_dir(dir)?;
+        }
         let pool = BatchCodec::new(workers)?;
         let mut pairs = Vec::new();
         for row in manifest.lines() {
@@ -600,6 +611,7 @@ mod experiment {
                 }
                 let mut total = Totals::default();
                 let mut packed = PackedTotals::default();
+                let mut exported = Vec::new();
                 for range in &batches {
                     let group = &pairs[range.clone()];
                     let t = Instant::now();
@@ -663,6 +675,17 @@ mod experiment {
                         .collect::<Result<Vec<_>>>()?;
                     if packed_mode {
                         total.prepare += t.elapsed().as_secs_f64() * 1000.0;
+                        // Optional raw payload export for independent codec
+                        // comparisons. I/O is outside the measured phases.
+                        if let Some(dir) = &dump_dir {
+                            let path = dir.join(format!("{profile}-{}.bin", range.start));
+                            let arena: Vec<u8> = payloads
+                                .iter()
+                                .flat_map(|(p, _)| p.iter().copied())
+                                .collect();
+                            fs::write(&path, arena)?;
+                            exported.push(path);
+                        }
                         packed_group(
                             &pool,
                             gpu.as_ref(),
@@ -746,6 +769,13 @@ mod experiment {
                         total.wins += usize::from(stored < pair.existing);
                         total.jobs += 1;
                     }
+                }
+                if let Some(dir) = &dump_dir {
+                    let manifest = exported
+                        .iter()
+                        .map(|p| format!("{}\n", p.display()))
+                        .collect::<String>();
+                    fs::write(dir.join(format!("{profile}.tsv")), manifest)?;
                 }
                 if packed_mode {
                     packed.read_bytes.sort_unstable();

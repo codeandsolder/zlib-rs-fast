@@ -1,0 +1,3 @@
+backend,level,budget,workers,profile,round,frame_size,pairs,batches,raw_bytes,existing_zstd_bytes,exact_copy_bytes,stored_bytes,frames,payload_bytes,read_p50_bytes,read_p95_bytes,read_sum_bytes,prepare_ms,encode_ms,decode_ms,restore_ms
+vulkan:renoir,6,32,4,full,0,262144,120,14,137089874,49375691,0,53004302,530,137089874,524288,6291456,164688429,91.946,3451.032,154.330,86.579
+vulkan:renoir,6,32,4,gpu-hash4-patch,0,262144,120,14,137089874,49375691,82532647,27777075,231,58841380,262144,3407872,84052262,1459.120,1289.662,72.409,68.920

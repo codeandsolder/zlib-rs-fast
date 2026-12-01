@@ -91,3 +91,5 @@ CAS can expose raw immutable bytes, so compression should be evaluated
 separately for storage and transport. CUDA anchor and codec contexts
 do not share a single admission budget yet. Small-object GPU codec
 should not be enabled without a real batched multi-member kernel.
+
+Native CAS, Radeon and nvCOMP follow-up: [native-cas results](native-cas/README.md).
