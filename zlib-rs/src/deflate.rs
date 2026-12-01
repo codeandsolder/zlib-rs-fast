@@ -242,11 +242,9 @@ impl StreamChecksum {
     }
 }
 
-/// Shared caller-owned gzip header bound by `set_header`.
-///
-/// The constructor captures the public API's unsafe lifetime/readability contract once. Header
-/// emission and `deflateBound` can then inspect the header and its nested buffers without repeated
-/// raw-pointer dereferences.
+/// Shared caller-owned gzip metadata bound by `set_header`.
+/// Only the fields used for compression need to be initialized. Keep the
+/// raw handle so unused fields are never read and copies share the registration.
 #[derive(Clone, Copy)]
 struct GzipHeaderRef<'a> {
     ptr: NonNull<gz_header>,
@@ -255,48 +253,58 @@ struct GzipHeaderRef<'a> {
 
 impl<'a> GzipHeaderRef<'a> {
     /// # Safety
-    ///
-    /// `head` and its non-null `extra`, `name`, and `comment` pointers must satisfy the complete
-    /// contract documented on `set_header` for `'a`.
-    unsafe fn new(head: &'a mut gz_header) -> Self {
+    /// The caller guarantees the complete `set_header` contract for the
+    /// lifetime of this registration and any copies.
+    const unsafe fn new(head: NonNull<gz_header>) -> Self {
         Self {
-            ptr: NonNull::from(head),
+            ptr: head,
             _lifetime: PhantomData,
         }
     }
 
-    const fn header(&self) -> &gz_header {
-        // SAFETY: guaranteed once by `new`. The returned reference is deliberately tied to this
-        // short borrow, so callers may still mutate the C header between compression operations.
-        unsafe { self.ptr.as_ref() }
-    }
-
     const fn flags(self) -> u8 {
-        self.header().flags()
+        // SAFETY: these five fields are required by the compression header contract.
+        let (text, hcrc, extra, name, comment) = unsafe {
+            let head = self.ptr.as_ptr();
+            (
+                (*head).text,
+                (*head).hcrc,
+                (*head).extra,
+                (*head).name,
+                (*head).comment,
+            )
+        };
+        (if text != 0 { 1 } else { 0 })
+            + (if hcrc != 0 { 2 } else { 0 })
+            + (if extra.is_null() { 0 } else { 4 })
+            + (if name.is_null() { 0 } else { 8 })
+            + (if comment.is_null() { 0 } else { 16 })
     }
 
     const fn time(self) -> u32 {
-        low_wire_u32(self.header().time)
+        // SAFETY: time is initialized by the caller.
+        low_wire_u32(unsafe { (*self.ptr.as_ptr()).time })
     }
 
     const fn os(self) -> u8 {
-        // The RFC 1952 OS field is the low byte of a signed C int,
-        // including a caller-supplied negative value such as -1.
-        self.header().os.to_le_bytes()[0]
+        // SAFETY: os is initialized by the caller. RFC 1952 uses its low byte.
+        unsafe { (*self.ptr.as_ptr()).os }.to_le_bytes()[0]
     }
 
     const fn hcrc(self) -> bool {
-        self.header().hcrc != 0
+        // SAFETY: hcrc is initialized by the caller.
+        unsafe { (*self.ptr.as_ptr()).hcrc != 0 }
     }
 
     const fn extra(&self) -> Option<&[u8]> {
-        let header = self.header();
-        if header.extra.is_null() {
+        let head = self.ptr.as_ptr();
+        // SAFETY: the extra pointer is initialized even when the length is not.
+        let extra = unsafe { (*head).extra };
+        if extra.is_null() {
             return None;
         }
-
-        // SAFETY: `new` requires `extra` to be readable for `extra_len` bytes.
-        Some(unsafe { core::slice::from_raw_parts(header.extra, header.extra_len as usize) })
+        // SAFETY: a non-null extra requires an initialized length and readable span.
+        Some(unsafe { core::slice::from_raw_parts(extra, (*head).extra_len as usize) })
     }
 
     fn encoded_extra(&self) -> Option<&[u8]> {
@@ -305,21 +313,23 @@ impl<'a> GzipHeaderRef<'a> {
     }
 
     const fn name(&self) -> Option<&CStr> {
-        let name = self.header().name;
+        // SAFETY: the name pointer is initialized by the caller.
+        let name = unsafe { (*self.ptr.as_ptr()).name };
         if name.is_null() {
             None
         } else {
-            // SAFETY: `new` requires non-null `name` to satisfy `CStr::from_ptr`.
+            // SAFETY: non-null name satisfies CStr::from_ptr.
             Some(unsafe { CStr::from_ptr(name.cast()) })
         }
     }
 
     const fn comment(&self) -> Option<&CStr> {
-        let comment = self.header().comment;
+        // SAFETY: the comment pointer is initialized by the caller.
+        let comment = unsafe { (*self.ptr.as_ptr()).comment };
         if comment.is_null() {
             None
         } else {
-            // SAFETY: `new` requires non-null `comment` to satisfy `CStr::from_ptr`.
+            // SAFETY: non-null comment satisfies CStr::from_ptr.
             Some(unsafe { CStr::from_ptr(comment.cast()) })
         }
     }
@@ -4324,19 +4334,18 @@ impl Heap {
 ///
 /// The caller must guarantee:
 ///
-/// * If `head` is `Some`, the header and nested storage remain valid while this stream or
+/// * A non-null `head` points to aligned storage for a gzip header; only `text`, `time`,
+///   `os`, `hcrc`, `extra`, `name` and `comment` must be initialized, plus `extra_len` if
+///   `extra` is non-null. The header and nested storage remain valid while this stream or
 ///   any copy retains the registration, including across resets and bound queries. The header
 ///   and its contents cannot change during partial header emission or concurrently with any
 ///   stream operation that reads them. They must be disjoint from the codec state and caller output.
 ///     - `head.extra` is `NULL` or is readable for at least `head.extra_len` bytes
 ///     - `head.name` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
 ///     - `head.comment` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
-pub unsafe fn set_header<'a>(
-    stream: &mut DeflateStream<'a>,
-    head: Option<&'a mut gz_header>,
-) -> ReturnCode {
+pub unsafe fn set_header<'a>(stream: &mut DeflateStream<'a>, head: *mut gz_header) -> ReturnCode {
     if stream.state.wrap == 2 {
-        stream.state.gzhead = head.map(|head| {
+        stream.state.gzhead = NonNull::new(head).map(|head| {
             // SAFETY: this function's contract establishes all invariants required by the view.
             unsafe { GzipHeaderRef::new(head) }
         });
@@ -4995,7 +5004,7 @@ mod test {
             };
             // SAFETY: extra is live for the length declared by header;
             // the metadata pointer is borrowed only for this test scope.
-            let view = unsafe { GzipHeaderRef::new(&mut header) };
+            let view = unsafe { GzipHeaderRef::new(NonNull::from(&mut header)) };
             let emitted = view.encoded_extra();
             assert_eq!(emitted.map(<[u8]>::len), Some(usize::from(expected)));
             assert!(emitted.is_some_and(|bytes| bytes.iter().all(|&value| value == 0x5a)));
@@ -5028,7 +5037,7 @@ mod test {
                 .ok_or("initialized gzip stream lacks a state")?;
             // SAFETY: the header and extra backing buffer remain live, readable,
             // and unmodified throughout compression.
-            let header_status = unsafe { set_header(stream, Some(&mut header)) };
+            let header_status = unsafe { set_header(stream, &raw mut header) };
             assert_eq!(header_status, ReturnCode::Ok);
             let predicted = bound(Some(stream), 0);
             let mut encoded = [0u8; 128];
@@ -5123,7 +5132,7 @@ mod test {
         };
         // SAFETY: all header metadata pointers are null; the live C header
         // outlives the borrowed view in this test.
-        let view = unsafe { GzipHeaderRef::new(&mut header) };
+        let view = unsafe { GzipHeaderRef::new(NonNull::from(&mut header)) };
         assert_eq!(view.time(), u32::MAX);
         assert_eq!(view.os(), u8::MAX);
         assert!(view.hcrc());
@@ -7655,7 +7664,7 @@ mod test {
         let stream = owned.stream()?;
         // SAFETY: the header, name and output allocation are live and disjoint;
         // the caller retains the header and name until this stream ends.
-        let header_status = unsafe { set_header(stream, Some(&mut header)) };
+        let header_status = unsafe { set_header(stream, &raw mut header) };
         assert_eq!(header_status, ReturnCode::Ok);
 
         let mut output = [0u8; 400];
@@ -9386,7 +9395,7 @@ mod test {
             let stream = owned.stream()?;
             // SAFETY: the caller-owned header and name remain live and unmodified
             // through final deflate and the matching native stream teardown.
-            let header_status = unsafe { set_header(stream, Some(&mut header)) };
+            let header_status = unsafe { set_header(stream, &raw mut header) };
             assert_eq!(header_status, ReturnCode::Ok);
             assert_eq!(reset(stream), ReturnCode::Ok);
             assert!(stream.state.gzhead.is_some());
@@ -9490,7 +9499,7 @@ mod test {
             DeflateStream::new(config).map_err(|_| "valid gzip compressor configuration failed")?;
         // SAFETY: header and all three backing buffers remain live and
         // unmodified until deflateEnd, including every resumed call.
-        let header_status = unsafe { set_header(&mut stream, Some(&mut header)) };
+        let header_status = unsafe { set_header(&mut stream, &raw mut header) };
         assert_eq!(header_status, ReturnCode::Ok);
         let source = b"chunked gzip header then actual deflate payload".repeat(8);
         stream.next_in.write(source.as_ptr().cast_mut());
@@ -9624,7 +9633,7 @@ mod test {
         let stream = owned.stream()?;
         // SAFETY: the header and all backing string bytes remain alive until
         // the scoped native stream is finalized at the end of this test.
-        let header_status = unsafe { set_header(stream, Some(&mut header)) };
+        let header_status = unsafe { set_header(stream, &raw mut header) };
         assert_eq!(header_status, ReturnCode::Ok);
 
         stream.next_in.write(input.as_ptr().cast_mut());
@@ -9859,7 +9868,7 @@ mod test {
         let source = owned.stream()?;
         // SAFETY: the shared header and its caller-owned strings remain
         // valid until both source and destination streams are ended.
-        let header_status = unsafe { set_header(source, Some(&mut header)) };
+        let header_status = unsafe { set_header(source, &raw mut header) };
         assert_eq!(header_status, ReturnCode::Ok);
 
         // Copy before either stream starts emitting the caller-owned header. zlib semantics require
@@ -9954,7 +9963,7 @@ mod test {
             let stream = encoder.stream()?;
             // SAFETY: header and its three caller-owned backing strings remain
             // valid throughout compression and native state teardown.
-            let header_status = unsafe { set_header(stream, Some(&mut header)) };
+            let header_status = unsafe { set_header(stream, &raw mut header) };
             assert_eq!(header_status, ReturnCode::Ok);
             finish_header_fixture(stream, input, &mut compressed)?
         };
@@ -10014,7 +10023,7 @@ mod test {
             // disjoint from compressed input, and writable for the capacities
             // advertised to the native decoder until its state is ended.
             let header_status =
-                unsafe { crate::inflate::get_header(stream, Some(&mut decoded_header)) };
+                unsafe { crate::inflate::get_header(stream, &raw mut decoded_header) };
             assert_eq!(header_status, ReturnCode::Ok);
             // SAFETY: input and output are valid disjoint caller-owned slices,
             // advertised with checked native sizes throughout this call.

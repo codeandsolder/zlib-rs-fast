@@ -1386,7 +1386,9 @@ pub unsafe extern "C" fn inflateSetDictionary(
 ///     - `head` remains valid and exclusively writable while the stream or any copy may still
 ///       populate it. The caller must not access it concurrently with such an inflate operation,
 ///       or inflate concurrently on copies sharing the registration.
-/// * If `head` is not `NULL`:
+/// * A non-null `head` is aligned and writable. Initialize the `extra`, `name` and
+///   `comment` pointers and the capacities for non-null pointers only. Other fields
+///   need not be initialized.
 ///     - if `head.extra` is not NULL, it must be writable for at least `head.extra_max` bytes
 ///     - if `head.name` is not NULL, it must be writable for at least `head.name_max` bytes
 ///     - if `head.comment` is not NULL, it must be writable for at least `head.comm_max` bytes
@@ -1399,11 +1401,8 @@ pub unsafe extern "C" fn inflateGetHeader(strm: z_streamp, head: gz_headerp) -> 
         return ReturnCode::StreamError as _;
     };
 
-    // SAFETY: the caller guarantees the safety of `&mut *`
-    let header = unsafe { head.as_mut() };
-
-    // SAFETY: the stream and optional header were bound above under the documented lifetime and writability contract.
-    (unsafe { zlib_rs::inflate::get_header(stream, header) }) as i32
+    // SAFETY: the caller supplies the partially initialized header storage and nested output contract.
+    (unsafe { zlib_rs::inflate::get_header(stream, head) }) as i32
 }
 
 #[doc(hidden)]
@@ -1534,7 +1533,9 @@ pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
 ///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
 /// * Either
 ///     - `head` is `NULL`
-///     - `head` and nested storage remain valid while the stream or any copy retains it,
+///     - `head` is aligned storage with initialized `text`, `time`, `os`, `hcrc`,
+///       `extra`, `name` and `comment` fields, and `extra_len` if `extra` is non-null.
+///       Other fields need not be initialized. The header and nested storage remain valid while the stream or any copy retains it,
 ///       including across resets and bound queries. The header must not change during partial
 ///       header emission or concurrently with any reading operation. It must not overlap
 ///       the codec state or caller output and satisfies the following:
@@ -1548,11 +1549,8 @@ pub unsafe extern "C" fn deflateSetHeader(strm: *mut z_stream, head: gz_headerp)
         return ReturnCode::StreamError as _;
     };
 
-    // SAFETY: The optional gzip header points to an aligned writable header for the lifetime required by deflateSetHeader.
-    let header = unsafe { head.as_mut() };
-
-    // SAFETY: the stream and optional header were bound above under the documented lifetime and readability contract.
-    (unsafe { zlib_rs::deflate::set_header(stream, header) }) as _
+    // SAFETY: the caller supplies the partially initialized header storage and nested input contract.
+    (unsafe { zlib_rs::deflate::set_header(stream, head) }) as _
 }
 
 /// Returns an upper bound on the compressed size after deflation of `sourceLen` bytes.
