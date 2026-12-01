@@ -6,7 +6,11 @@ set -euo pipefail
 version=50.0.1
 archive="wasmtime-v${version}-x86_64-linux.tar.xz"
 sha256=685466455dd42a14774a86c36c8f2e45cbb9bd6d92a850139315df60a75498a5
-work=$(mktemp -d)
+# The managed Cargo runtime sees the target directory but has a private /tmp.
+# Keep the verified runner in the build scope, not the host's temporary root.
+target_dir=$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)
+mkdir -p "$target_dir"
+work=$(mktemp -d "$target_dir/wasm-validation.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 curl --fail --location --retry 3 --proto '=https' \
     "https://github.com/bytecodealliance/wasmtime/releases/download/v${version}/${archive}" \
