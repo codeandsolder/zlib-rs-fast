@@ -256,8 +256,9 @@ impl BatchCodec {
     /// codec's bounded worker pool. Each job carries its own size limits and
     /// compression settings; results retain the original job order.
     ///
-    /// CPU entropy indexing runs concurrently across jobs while GPU work
-    /// uses the searcher's bounded resident lane pool.
+    /// Device indexing, decoding and compression share the searcher's
+    /// bounded resident lane pool. Jobs that require host-side structural
+    /// indexing use the same CPU worker pool.
     /// # Errors
     /// Returns the same CUDA errors as the single-member transcode API.
     #[cfg(feature = "cuda")]

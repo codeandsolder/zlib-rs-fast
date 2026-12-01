@@ -15,6 +15,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for line in manifest.lines().filter(|line| !line.is_empty()) {
         let mut fields = line.split_whitespace();
         let source = fs::read(fields.next().ok_or("source")?)?;
+        if source.is_empty() {
+            return Err("empty compressed source".into());
+        }
         let raw = fs::read(fields.next().ok_or("decoded")?)?;
         let cap = fields.next().ok_or("cap")?.parse()?;
         let options = GpuTranscodeOptions {
@@ -37,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Vec<_>>();
     let mut reference = Vec::new();
     // Independently validate every result, including exact bounded prefixes.
-    for (source, raw, options) in &entries {
+    for (_, raw, options) in &entries {
         let mut output = Vec::new();
         let result = zlib_rs::compress_slices_batch_gpu_windowed(
             &mut [zlib_rs::BatchJob::with_vec(
@@ -56,7 +59,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(code, ReturnCode::Ok);
             assert_eq!(decoded, raw);
         }
-        assert!(!source.is_empty());
         reference.push((output, result.code));
     }
     println!(
