@@ -1,13 +1,19 @@
 use core::simd::{cmp::SimdPartialEq, Simd};
 
-// Keep the comparison mask derived from lane width, rather than assuming 32 lanes.
-const LANES: usize = 32;
+// Wasm SIMD has 128-bit native vectors. The pinned Wasm toolchain reverses
+// the 16-bit halves when lowering a 32-lane byte mask to a bitmask there.
+// Keep mask extraction at the native width, rather than depending on that
+// lowering; other targets retain the established 32-byte comparison.
+#[cfg(target_family = "wasm")]
+pub(super) const LANES: usize = 16;
+#[cfg(not(target_family = "wasm"))]
+pub(super) const LANES: usize = 32;
 const ALL_LANES_MASK: u64 = u64::MAX >> (64 - LANES);
 type Bytes = Simd<u8, LANES>;
 
 /// Length of the common prefix of two equally-sized byte slices.
 ///
-/// Full 32-byte chunks use portable SIMD; the final partial chunk is compared scalar so callers
+/// Full native comparison chunks use portable SIMD; the final partial chunk is compared scalar so callers
 /// preserve their exact logical lookahead without padding or over-reading.
 #[inline]
 pub fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {

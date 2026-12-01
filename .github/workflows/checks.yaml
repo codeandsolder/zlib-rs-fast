@@ -33,6 +33,7 @@ jobs:
     with:
       validation-tier: routine
       rust-components: rustfmt
+      rust-targets: wasm32-wasip1
       rustflags: ""
       command: |
         cargo fmt --all --check
@@ -42,6 +43,7 @@ jobs:
         cargo check --locked -p zlib-rs --no-default-features --features rust-allocator,__internal-api
         cargo test --locked --manifest-path tests/flate2-compat/Cargo.toml
         cargo check --locked --workspace --all-targets --features gzprintf
+        bash .github/scripts/test-wasm-codec.sh
 
   miri-focused:
     name: Miri allocation and inflate history
