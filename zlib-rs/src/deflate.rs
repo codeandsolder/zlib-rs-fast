@@ -3405,8 +3405,10 @@ fn flush_bytes(
 /// Non-null input must be readable and unchanged for `avail_in` bytes;
 /// non-null output must be exclusively writable for `avail_out` bytes, and
 /// may be uninitialized. Both spans must remain live for the complete call
-/// and must not overlap one another, the codec state, or registered header
-/// storage. A zero-length input may be null; null output is rejected.
+/// and must not overlap registered header storage. Overlapping input/output,
+/// shell or codec allocation ranges and unrepresentable extents are rejected
+/// before accessing the buffers. A zero-length input may be null; null output
+/// is rejected.
 /// The stream must contain a live initialized compression state. All four
 /// caller-owned cursor fields must be initialized before this call.
 #[cfg_attr(
@@ -3431,7 +3433,13 @@ pub unsafe fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> Return
         )
     };
     let result = if next_out.is_null()
-        || (avail_in != 0 && next_in.is_null())
+        || !crate::abi_span::stream_buffers_disjoint(
+            core::ptr::from_ref(stream),
+            stream.state.allocation_start.as_ptr().cast(),
+            stream.state.total_allocation_size,
+            (next_in, avail_in as usize),
+            (next_out, avail_out as usize),
+        )
         || (stream.state.status == Status::Finish && flush != DeflateFlush::Finish)
     {
         ReturnCode::StreamError
