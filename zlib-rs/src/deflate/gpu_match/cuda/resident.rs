@@ -1150,7 +1150,7 @@ mod tests {
     #[ignore = "requires CUDA hardware and NVRTC"]
     fn cuda_shared_pool_reclaims_real_dense_and_resident_allocations()
     -> Result<(), Box<dyn std::error::Error>> {
-        use super::{DenseBounds, GpuBatch, InputLayout};
+        use super::super::{DenseBounds, GpuBatch, InputLayout};
         let (mut backend, _) = super::super::CudaBackend::new(0, true)?;
         let capacity = LaneCapacity::compression(MIB);
         let resident_bytes = capacity.bytes()?;
