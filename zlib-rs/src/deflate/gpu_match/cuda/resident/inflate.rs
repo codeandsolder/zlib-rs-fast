@@ -266,6 +266,7 @@ impl Decoder {
                         w.index.segments.read()?.slice(offset..offset + word_count),
                         w.index
                             .ranges
+                            .read()?
                             .slice(group.offset * 2..(group.offset + count as usize) * 2),
                         tokens,
                     )
@@ -555,7 +556,7 @@ impl ResidentEncoder {
                 wrapper,
             )?
             .with_index_tiles(index_tiles);
-            b.prepare(&self.stream, g)?;
+            b.prepare(g)?;
             let input = DeviceInput::new(w.raw.read()?, input_origin - origin, g.size)?;
             self.submit_window(&mut b, g, input)?;
             // The stream is now busy with index, parse and entropy kernels.

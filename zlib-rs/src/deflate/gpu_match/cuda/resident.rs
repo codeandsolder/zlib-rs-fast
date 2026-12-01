@@ -755,7 +755,7 @@ impl ResidentEncoder {
             .map_err(failure)?;
         let source = DeviceInput::new(device.read()?, 0, g.size)?;
         let mut b = self.buffers.lock().map_err(GpuMatchError::poisoned)?;
-        b.prepare(&self.stream, g)?;
+        b.prepare(g)?;
         self.submit_window(&mut b, g, source)?;
         let result = self.read_window(&b, g, limit, false);
         drop(b);
@@ -1337,7 +1337,7 @@ mod tests {
         )?
         .with_index_tiles(pool.index_tiles);
         let mut b = encoder.buffers.lock().map_err(GpuMatchError::poisoned)?;
-        b.prepare(&encoder.stream, g)?;
+        b.prepare(g)?;
         let mut device = encoder.host_input.lock().map_err(GpuMatchError::poisoned)?;
         let mut padded = vec![0x65; 3];
         padded.extend_from_slice(&input);
