@@ -77,10 +77,10 @@ pub type z_streamp = *mut z_stream;
 
 impl Default for z_stream {
     fn default() -> Self {
-        let (zalloc, zfree, opaque) = match crate::allocate::DEFAULT_ALLOCATOR {
-            Some(alloc) => (Some(alloc.zalloc()), Some(alloc.zfree()), alloc.opaque()),
-            None => (None, None, core::ptr::null_mut()),
-        };
+        let (zalloc, zfree, opaque) = crate::allocate::DEFAULT_ALLOCATOR
+            .map_or((None, None, core::ptr::null_mut()), |alloc| {
+                (Some(alloc.zalloc()), Some(alloc.zfree()), alloc.opaque())
+            });
         Self {
             next_in: core::ptr::null_mut(),
             avail_in: 0,

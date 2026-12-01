@@ -808,11 +808,11 @@ impl Default for DeflateConfig {
 ///
 /// # Safety
 /// The stream must not own an unreleased codec state. Any supplied allocator
-/// callbacks and context must satisfy [Allocator::from_callbacks] until the
+/// callbacks and context must satisfy [`Allocator::from_callbacks`] until the
 /// resulting state and its copies have been released.
 #[cfg_attr(
     feature = "__internal-api",
-    doc = r#"
+    doc = r"
 Raw stream initialization requires an unsafe caller:
 
 ```compile_fail,E0133
@@ -820,7 +820,7 @@ use zlib_rs::{c_api::z_stream, deflate::{self, DeflateConfig}};
 let mut raw = z_stream::default();
 let _ = deflate::init(&mut raw, DeflateConfig::default());
 ```
-"#
+"
 )]
 pub unsafe fn init(stream: &mut z_stream, config: DeflateConfig) -> ReturnCode {
     // SAFETY: the raw initialization contract is unchanged by the default capacity.
@@ -6368,8 +6368,8 @@ mod test {
     #[test]
     fn tune_wide_parameters_do_not_wrap_to_zero() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, DeflateConfig::new(9)) },
             ReturnCode::Ok
         );
@@ -6483,8 +6483,8 @@ mod test {
     #[test]
     fn deflate_total_out_wraps_like_unsigned_c_counter() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, DeflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -6510,8 +6510,8 @@ mod test {
     #[test]
     fn invalid_match_tokens_do_not_modify_encoder_state() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, DeflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -6664,8 +6664,8 @@ mod test {
         // that pointer before attempting to borrow deflate's initialized state.
         assert!(unsafe { DeflateStream::from_stream_mut(&raw mut raw) }.is_none());
 
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, DeflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -6710,8 +6710,8 @@ mod test {
                 opaque: (&raw const atomic).cast::<core::ffi::c_void>().cast_mut(),
                 ..z_stream::default()
             };
-            // SAFETY: this fresh stream uses live allocator callbacks.
             assert_eq!(
+                // SAFETY: this fresh stream uses live allocator callbacks.
                 unsafe { init(&mut stream, DeflateConfig::default()) },
                 ReturnCode::MemError
             );
@@ -7077,8 +7077,8 @@ mod test {
         stream.zfree = Some(crate::allocate::C.zfree());
 
         // Init consumes the first state allocation; fail the second allocation used by copy.
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut stream, DeflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -7128,8 +7128,8 @@ mod test {
             ];
             for config in invalid {
                 let mut stream = z_stream::default();
-                // SAFETY: this fresh stream uses live allocator callbacks.
                 assert_eq!(
+                    // SAFETY: this fresh stream uses live allocator callbacks.
                     unsafe { init(&mut stream, config) },
                     ReturnCode::StreamError
                 );
@@ -7140,8 +7140,8 @@ mod test {
         #[test]
         fn sanity_check() -> Result<(), ReturnCode> {
             let mut stream = z_stream::default();
-            // SAFETY: this fresh stream uses live allocator callbacks.
             assert_eq!(
+                // SAFETY: this fresh stream uses live allocator callbacks.
                 unsafe { init(&mut stream, DeflateConfig::default()) },
                 ReturnCode::Ok
             );
@@ -7224,8 +7224,8 @@ mod test {
                 window_bits: -16,
                 ..Default::default()
             };
-            // SAFETY: this fresh stream uses live allocator callbacks.
             assert_eq!(
+                // SAFETY: this fresh stream uses live allocator callbacks.
                 unsafe { init(&mut stream, config) },
                 ReturnCode::StreamError
             );
@@ -7239,8 +7239,8 @@ mod test {
                 window_bits: 42,
                 ..Default::default()
             };
-            // SAFETY: this fresh stream uses live allocator callbacks.
             assert_eq!(
+                // SAFETY: this fresh stream uses live allocator callbacks.
                 unsafe { init(&mut stream, config) },
                 ReturnCode::StreamError
             );
@@ -7250,8 +7250,8 @@ mod test {
     #[test]
     fn end_leaves_null_abi_state_pointer() -> Result<(), ReturnCode> {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, DeflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -7270,8 +7270,8 @@ mod test {
     #[test]
     fn end_data_error() -> Result<(), ReturnCode> {
         let mut stream = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut stream, DeflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -7301,8 +7301,8 @@ mod test {
     #[test]
     fn test_reset_keep() -> Result<(), ReturnCode> {
         let mut stream = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut stream, DeflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -7399,8 +7399,8 @@ mod test {
     #[test]
     fn prime_invalid_width_preserves_existing_bit_reservoir() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, DeflateConfig::default()) },
             ReturnCode::Ok
         );

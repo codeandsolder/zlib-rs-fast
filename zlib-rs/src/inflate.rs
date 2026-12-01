@@ -3023,11 +3023,11 @@ fn parse_inflate_window_bits(bits: i32) -> Option<InflateWindowSelection> {
 ///
 /// # Safety
 /// The stream must not own an unreleased codec state. Any supplied allocator
-/// callbacks and context must satisfy [Allocator::from_callbacks] until the
+/// callbacks and context must satisfy [`Allocator::from_callbacks`] until the
 /// resulting state and its copies have been released.
 #[cfg_attr(
     feature = "__internal-api",
-    doc = r#"
+    doc = r"
 Raw stream initialization requires an unsafe caller:
 
 ```compile_fail,E0133
@@ -3035,7 +3035,7 @@ use zlib_rs::{c_api::z_stream, inflate::{self, InflateConfig}};
 let mut raw = z_stream::default();
 let _ = inflate::init(&mut raw, InflateConfig::default());
 ```
-"#
+"
 )]
 pub unsafe fn init(stream: &mut z_stream, config: InflateConfig) -> ReturnCode {
     stream.msg = core::ptr::null_mut();
@@ -3958,8 +3958,8 @@ mod tests {
         let mut payload = [3, 0, 0xfc, 0xff, b'a', b'b', b'c'];
         let mut destination = [0xa5u8; 8];
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig { window_bits: -15 }) },
             ReturnCode::Ok
         );
@@ -4060,8 +4060,8 @@ mod tests {
     fn inflate_prime_keeps_signed_bit_patterns_and_rejects_overflow_without_mutation(
     ) -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -4113,8 +4113,8 @@ mod tests {
                 // rust-allocator/c-allocator features. Rejection must not
                 // replace that choice, or allocate a new state.
                 let alloc_before = (raw.zalloc.is_some(), raw.zfree.is_some(), raw.opaque);
-                // SAFETY: this fresh stream uses live allocator callbacks.
                 assert_eq!(
+                    // SAFETY: this fresh stream uses live allocator callbacks.
                     unsafe { init(&mut raw, InflateConfig { window_bits: bits }) },
                     ReturnCode::StreamError,
                 );
@@ -4168,8 +4168,8 @@ mod tests {
             ..z_stream::default()
         };
 
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig::default()) },
             ReturnCode::MemError
         );
@@ -4224,8 +4224,8 @@ mod tests {
     #[test]
     fn invalid_inflate_reconfiguration_preserves_existing_state() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -4567,8 +4567,8 @@ mod tests {
     #[test]
     fn inflate_sync_total_in_wraps_like_unsigned_c_counter() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -4592,8 +4592,8 @@ mod tests {
     fn inflate_sync_rebinds_disjoint_buffers_and_preserves_null_input() -> Result<(), &'static str>
     {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -4642,8 +4642,8 @@ mod tests {
         let mut input = [0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
         let mut output = [0u8; 1];
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -4668,8 +4668,8 @@ mod tests {
     #[test]
     fn end_leaves_null_abi_state_pointer() -> Result<(), ReturnCode> {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -4686,8 +4686,8 @@ mod tests {
     fn inflate_copy_rejects_inconsistent_owned_window_before_allocating() -> Result<(), &'static str>
     {
         let mut raw = z_stream::default();
-        // SAFETY: this fresh stream uses live allocator callbacks.
         assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig::default()) },
             ReturnCode::Ok
         );
@@ -5260,8 +5260,8 @@ mod tests {
                     ..gz_header::default()
                 };
                 let mut raw = z_stream::default();
-                // SAFETY: this fresh stream uses live allocator callbacks.
                 assert_eq!(
+                    // SAFETY: this fresh stream uses live allocator callbacks.
                     unsafe { init(&mut raw, InflateConfig { window_bits: 47 }) },
                     ReturnCode::Ok
                 );

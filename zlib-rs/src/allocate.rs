@@ -179,7 +179,7 @@ const unsafe extern "C" fn zfree_fail(_: *mut c_void, _: *mut c_void) {
 /// An allocator whose callback pair and context satisfy the allocation contract.
 #[cfg_attr(
     feature = "__internal-api",
-    doc = r#"
+    doc = r"
 The callback context cannot be modified by safe Rust:
 
 ```compile_fail,E0616
@@ -188,7 +188,7 @@ fn replace_context(allocator: &mut Allocator<'_>) {
     allocator.opaque = core::ptr::null_mut();
 }
 ```
-"#
+"
 )]
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -234,7 +234,7 @@ pub(crate) const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = Some(C);
 #[cfg(not(any(feature = "rust-allocator", feature = "c-allocator")))]
 pub(crate) const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = None;
 
-impl<'a> Allocator<'a> {
+impl Allocator<'_> {
     pub(crate) const ZALLOC_OFFSET: usize = core::mem::offset_of!(Self, zalloc);
     pub(crate) const ZFREE_OFFSET: usize = core::mem::offset_of!(Self, zfree);
     pub(crate) const OPAQUE_OFFSET: usize = core::mem::offset_of!(Self, opaque);
