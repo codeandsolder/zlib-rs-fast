@@ -1134,10 +1134,13 @@ mod tests {
     }
 
     fn retire_test_workspace(workspace: TestWorkspace) -> Result<(), GpuMatchError> {
-        workspace
-            .retired
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if workspace.fail_retirement {
+        let TestWorkspace {
+            retired,
+            fail_retirement,
+        } = workspace;
+        retired.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(retired);
+        if fail_retirement {
             return Err(GpuMatchError::Message("injected free failure".into()));
         }
         Ok(())
@@ -1148,12 +1151,12 @@ mod tests {
         ready: &'a Condvar,
         retired: &Arc<std::sync::atomic::AtomicUsize>,
         fail_retirement: bool,
-    ) -> Lane<'a, TestWorkspace> {
-        let mut current = state.lock().unwrap();
+    ) -> Result<Lane<'a, TestWorkspace>, GpuMatchError> {
+        let mut current = state.lock().map_err(GpuMatchError::poisoned)?;
         current.active += 1;
         current.reserved += 123;
         drop(current);
-        Lane::new(
+        Ok(Lane::new(
             state,
             ready,
             CachedLane {
@@ -1165,7 +1168,7 @@ mod tests {
                 bytes: 123,
             },
             retire_test_workspace,
-        )
+        ))
     }
 
     #[test]
@@ -1174,48 +1177,66 @@ mod tests {
         let state = Mutex::new(LaneState::default());
         let ready = Condvar::new();
         let retired = Arc::new(AtomicUsize::new(0));
-        test_lease(&state, &ready, &retired, false).run(|_| Ok(()))?;
-        assert_eq!(state.lock().unwrap().idle.len(), 1);
+        test_lease(&state, &ready, &retired, false)?.run(|_| Ok(()))?;
+        assert_eq!(state.lock().map_err(GpuMatchError::poisoned)?.idle.len(), 1);
         assert_eq!(retired.load(Ordering::Relaxed), 0);
-        let result = test_lease(&state, &ready, &retired, false)
+        let result = test_lease(&state, &ready, &retired, false)?
             .run(|_| Err::<(), _>(GpuMatchError::Message("injected operation failure".into())));
         assert!(result.is_err());
-        let panic = std::panic::catch_unwind(|| {
-            let _ = test_lease(&state, &ready, &retired, false)
-                .run::<()>(|_| panic!("injected operation unwind"));
+        let unwind = std::panic::catch_unwind(|| {
+            // Deliberately resume an unwind to exercise the lease destructor,
+            // without installing or modifying the process-wide panic hook.
+            test_lease(&state, &ready, &retired, false)?
+                .run::<()>(|_| std::panic::resume_unwind(Box::new("injected operation unwind")))
         });
-        assert!(panic.is_err());
-        let mut current = state.lock().unwrap();
+        assert!(unwind.is_err());
+        let mut current = state.lock().map_err(GpuMatchError::poisoned)?;
         assert_eq!(
             (current.active, current.idle.len(), current.reserved),
             (0, 1, 123)
         );
         assert_eq!(retired.load(Ordering::Relaxed), 2);
-        let idle = current.idle.pop().unwrap();
+        let idle = current
+            .idle
+            .pop()
+            .ok_or_else(|| GpuMatchError::Message("missing reusable test workspace".into()))?;
         current.retire(idle, retire_test_workspace);
         assert_eq!(current.reserved, 0);
+        current.check_retirement()?;
+        drop(current);
         assert_eq!(retired.load(Ordering::Relaxed), 3);
-        current.check_retirement()
+        Ok(())
     }
 
     #[test]
-    fn failed_lane_retirement_preserves_reservation_and_blocks_admission() {
+    fn failed_lane_retirement_preserves_reservation_and_blocks_admission()
+    -> Result<(), GpuMatchError> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let state = Mutex::new(LaneState::default());
         let ready = Condvar::new();
         let retired = Arc::new(AtomicUsize::new(0));
-        let pending = test_lease(&state, &ready, &retired, false);
-        drop(test_lease(&state, &ready, &retired, true));
-        assert!(state.lock().unwrap().check_retirement().is_err());
-        pending.run(|_| Ok(())).unwrap();
-        let current = state.lock().unwrap();
+        let pending = test_lease(&state, &ready, &retired, false)?;
+        drop(test_lease(&state, &ready, &retired, true)?);
+        assert!(
+            state
+                .lock()
+                .map_err(GpuMatchError::poisoned)?
+                .check_retirement()
+                .is_err()
+        );
+        pending.run(|_| Ok(()))?;
+        let current = state.lock().map_err(GpuMatchError::poisoned)?;
         assert_eq!(
             (current.active, current.idle.len(), current.reserved),
             (0, 0, 123)
         );
-        let error = current.check_retirement().unwrap_err();
+        let Err(error) = current.check_retirement() else {
+            return Err(GpuMatchError::Message("retirement failure was lost".into()));
+        };
+        drop(current);
         assert!(core::error::Error::source(&error).is_some());
         assert_eq!(retired.load(Ordering::Relaxed), 2);
+        Ok(())
     }
 
     #[test]
