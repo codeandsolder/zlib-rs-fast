@@ -2080,7 +2080,7 @@ fn gz_read_io_error(state: &mut GzState, error: IoAttemptError) {
 }
 
 /// A failed write can still have committed a prefix to the descriptor.
-/// The C gzip API reports the failure as Z_ERRNO, but its owned cursors must
+/// The C gzip API reports the failure as `Z_ERRNO`, but its owned cursors must
 /// advance by this exact count before any later retry or close.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WriteFailure {
