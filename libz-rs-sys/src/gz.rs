@@ -3712,7 +3712,7 @@ pub unsafe extern "C" fn gzvprintf(
     //
     // We do not support using `vsprintf`, and therefore don't need to write or check that byte.
 
-    // This function is not currently exposed by libc, because `core::ffi::VaList` is unstable.
+    // The libc crate does not expose vsnprintf on all supported targets.
     extern "C" {
         fn vsnprintf(
             s: *mut c_char,
@@ -3771,7 +3771,8 @@ fn lseek64(fd: c_int, offset: z_off64_t, origin: c_int) -> z_off64_t {
 mod tests {
     use super::*;
     use std::ffi::CString;
-    use std::path::Path;
+    // Cargo runs unit tests from the package root; fixture paths must not embed
+    // the build machine's checkout directory.
 
     fn test_seek(state: &mut GzState, offset: i64, whence: c_int) -> i64 {
         // SAFETY: the state remains live, initialized and uniquely borrowed
@@ -3839,17 +3840,6 @@ mod tests {
                 len,
             )
         }
-    }
-
-    // Generate a file path relative to the project's root
-    fn crate_path(file: &str) -> String {
-        path(Path::new(env!("CARGO_MANIFEST_DIR")), file)
-    }
-
-    fn path(prefix: &Path, file: &str) -> String {
-        let mut path_buf = prefix.to_path_buf();
-        path_buf.push(file);
-        path_buf.to_string_lossy().into_owned()
     }
 
     #[cfg(unix)]
@@ -5988,7 +5978,7 @@ mod tests {
         // SAFETY: both path and mode are NUL-terminated CString buffers that remain alive during this gzopen call.
         let file = unsafe {
             gzopen(
-                CString::new(crate_path("src/test-data/example.gz"))
+                CString::new("src/test-data/example.gz")
                     .map_err(|_| ())?
                     .as_ptr(),
                 CString::new("r").map_err(|_| ())?.as_ptr(),
@@ -6048,7 +6038,7 @@ mod tests {
         // SAFETY: both path and mode are NUL-terminated CString buffers that remain alive during this gzopen call.
         let file = unsafe {
             gzopen(
-                CString::new(crate_path("src/test-data/example.txt"))
+                CString::new("src/test-data/example.txt")
                     .map_err(|_| ())?
                     .as_ptr(),
                 CString::new("r").map_err(|_| ())?.as_ptr(),
@@ -6076,7 +6066,7 @@ mod tests {
         // SAFETY: both path and mode are NUL-terminated CString buffers that remain alive during this gzopen call.
         let file = unsafe {
             gzopen(
-                CString::new(crate_path("src/test-data/magic-only.gz"))
+                CString::new("src/test-data/magic-only.gz")
                     .map_err(|_| ())?
                     .as_ptr(),
                 CString::new("r").map_err(|_| ())?.as_ptr(),
@@ -6103,7 +6093,7 @@ mod tests {
         // SAFETY: both path and mode are NUL-terminated CString buffers that remain alive during this gzopen call.
         let file = unsafe {
             gzopen(
-                CString::new(crate_path("src/test-data/incomplete-magic.gz"))
+                CString::new("src/test-data/incomplete-magic.gz")
                     .map_err(|_| ())?
                     .as_ptr(),
                 CString::new("r").map_err(|_| ())?.as_ptr(),
@@ -6141,7 +6131,7 @@ mod tests {
         // SAFETY: both path and mode are NUL-terminated CString buffers that remain alive during this gzopen call.
         let file = unsafe {
             gzopen(
-                CString::new(crate_path("src/test-data/example.txt"))
+                CString::new("src/test-data/example.txt")
                     .map_err(|_| ())?
                     .as_ptr(),
                 CString::new("r").map_err(|_| ())?.as_ptr(),
