@@ -4797,7 +4797,7 @@ mod tests {
                 frees: 0,
                 buffers: Vec::new(),
             };
-            let mut source = {
+            let source = {
                 // SAFETY: this fixture uses a fresh stream and retains its allocator context until release.
                 unsafe {
                     InflateStream::new_with_abi_stream(
@@ -4836,7 +4836,7 @@ mod tests {
             // SAFETY: successful copy constructed every field, including an
             // independently allocated native state. Owning the cloned value
             // releases it automatically if an invariant check fails.
-            let mut cloned = unsafe { cloned_raw.assume_init() };
+            let cloned = unsafe { cloned_raw.assume_init() };
             assert_eq!(cloned.state.as_ptr().addr() % ALLOCATION_BLOCK_BYTES, 0);
             assert_eq!(
                 cloned.state.window.as_ptr().addr() % ALLOCATION_BLOCK_BYTES,
@@ -5087,7 +5087,7 @@ mod tests {
 
     #[test]
     fn inflate_copy_owns_independent_state_and_window_storage() -> Result<(), ReturnCode> {
-        let mut source = InflateStream::new(InflateConfig::default())?;
+        let source = InflateStream::new(InflateConfig::default())?;
         let source_state = source.state.as_ptr();
         let source_window = source.state.window.as_ptr();
 
@@ -5095,7 +5095,7 @@ mod tests {
         assert_eq!(copy(&mut copied, &source), ReturnCode::Ok);
         // SAFETY: successful native copy initialized the entire independent
         // stream. Owning it ensures Drop frees its allocation on any failure.
-        let mut copied = unsafe { copied.assume_init() };
+        let copied = unsafe { copied.assume_init() };
 
         assert_ne!(source_state, copied.state.as_ptr());
         assert_ne!(source_window, copied.state.window.as_ptr());

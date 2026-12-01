@@ -330,7 +330,7 @@ mod tests {
             assert_eq!(stream.state.max_chain_length, max_chain);
             assert_eq!(stream.state.good_match, good_match);
             assert_eq!(i32::from(stream.state.level), level);
-            assert!(end(&mut stream).is_ok());
+            assert!(end(stream).is_ok());
         }
         Ok(())
     }

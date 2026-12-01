@@ -6436,7 +6436,6 @@ mod test {
                 0
             );
             assert_eq!(owned.finish(), ReturnCode::Ok);
-            drop(owned);
 
             let mut original = before.clone();
             original.extend_from_slice(&after);
@@ -7000,8 +6999,7 @@ mod test {
         );
         // SAFETY: initialization succeeded and this test has exclusive
         // ownership of the live state until the matching end below.
-        let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
-            .ok_or(ReturnCode::StreamError)?;
+        assert!(unsafe { DeflateStream::from_stream_mut(&raw mut raw) }.is_some());
         // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
         assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
         Ok(())
@@ -7211,7 +7209,6 @@ mod test {
         // Finalize before verifying the emitted zlib stream, checking the
         // native teardown status rather than only relying on Drop.
         assert_eq!(owned.finish(), ReturnCode::Ok);
-        drop(owned);
         let mut decoded = vec![0u8; input.len()];
         let (decoded, code) =
             decompress_slice(&mut decoded, &output[..produced], InflateConfig::default());
@@ -7324,7 +7321,7 @@ mod test {
             // SAFETY: successful native deflate copy constructed the entire
             // independent state. Moving it into an owned Rust value ensures
             // Drop releases it even on error or an assertion unwind.
-            let mut cloned = unsafe { dest.assume_init() };
+            let cloned = unsafe { dest.assume_init() };
             assert_eq!(cloned.state.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
             assert_eq!(cloned.state.window.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
             assert_eq!(cloned.state.prev.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
@@ -7336,8 +7333,8 @@ mod test {
             assert_eq!(cloned.state.bit_writer.pending.pending(), &[11, 22, 33]);
             source.state.prev.as_mut_slice()[0] = 0xabcd;
             assert_eq!(cloned.state.prev.as_slice()[0], 0x1234);
-            assert_eq!(source_owner.finish(), ReturnCode::Ok);
             assert!(end(cloned).is_ok());
+            assert_eq!(source_owner.finish(), ReturnCode::Ok);
 
             assert_eq!(
                 ctx.allocations, 2,
@@ -9830,7 +9827,7 @@ mod test {
         // SAFETY: copy returned Ok and initialized the entire destination
         // DeflateStream. Moving it into an owned local enables Drop cleanup
         // on any subsequent failure, unlike a borrowed MaybeUninit slot.
-        let mut copied = unsafe { clone_storage.assume_init() };
+        let copied = unsafe { clone_storage.assume_init() };
 
         assert_ne!(source_state, copied.state.as_ptr());
         assert_ne!(source_window, copied.state.window.as_ptr());
@@ -9858,8 +9855,8 @@ mod test {
             assert_eq!(copied_symbols.next(), None);
         }
 
-        assert_eq!(owned.finish(), ReturnCode::Ok);
         assert!(end(copied).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         Ok(())
     }
 
@@ -9975,8 +9972,8 @@ mod test {
         assert_eq!(decode_status, ReturnCode::Ok);
         assert_eq!(decoded, input);
 
-        assert_eq!(owned.finish(), ReturnCode::Ok);
         assert!(end(copied).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         Ok(())
     }
 
