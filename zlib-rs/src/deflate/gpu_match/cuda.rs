@@ -463,9 +463,8 @@ impl CudaBackend {
             || Ok(Workspace::empty()),
             |workspace| {
                 workspace.initialize(&self.stream)?;
-                for dispatch in &batch.dispatches {
-                    batch.tables[dispatch.input.input_index] =
-                        self.search(workspace, &dispatch.input)?;
+                for input in &batch.inputs {
+                    batch.tables[input.input_index] = self.search(workspace, input)?;
                 }
                 Ok(())
             },
@@ -690,8 +689,8 @@ mod tests {
             limits.max_compute_workgroups_per_dimension,
             super::super::InputPreparation::ForcedCuda(InputLayout::Packed),
         )?;
-        let mut batch = GpuBatch::plan(vec![prepared], &limits)?;
-        assert_eq!(batch.dispatches.len(), 1);
+        let mut batch = GpuBatch::new(vec![prepared])?;
+        assert_eq!(batch.inputs.len(), 1);
         backend.execute(&mut batch)?;
         assert_eq!(
             batch.tables[0].get(3),

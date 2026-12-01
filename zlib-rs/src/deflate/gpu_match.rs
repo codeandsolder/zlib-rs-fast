@@ -476,145 +476,33 @@ struct PreparedGpuInput {
     params: [u32; 4],
 }
 
-impl PreparedGpuInput {
-    const fn input_size(&self) -> u64 {
-        (self.input_words.len() * size_of::<u32>()) as u64
-    }
-
-    const fn predecessors_size(&self) -> u64 {
-        size_of_val(self.predecessors.as_slice()) as u64
-    }
-
-    fn result_size(&self) -> u64 {
-        u64::from(self.input_len) * size_of::<u32>() as u64
-    }
-}
-
-/// Exact buffer extents of one submission, established before locking
-/// the reusable GPU workspace. Storage and uniform offsets are independent
-/// because their device alignments can differ.
-#[derive(Default)]
-struct BatchLayout {
-    input: u64,
-    predecessors: u64,
-    results: u64,
-    params: u64,
-    download: u64,
-}
-
-struct GpuDispatch {
-    input: PreparedGpuInput,
-    input_offset: u64,
-    predecessors_offset: u64,
-    result_offset: u64,
-    params_offset: u64,
-    download: Range<usize>,
-}
-
-impl BatchLayout {
-    fn place(
-        &mut self,
-        input: PreparedGpuInput,
-        limits: &Limits,
-    ) -> Result<GpuDispatch, GpuMatchError> {
-        let storage_alignment = u64::from(limits.min_storage_buffer_offset_alignment.max(1));
-        let uniform_alignment = u64::from(limits.min_uniform_buffer_offset_alignment.max(1));
-        for (name, size) in [
-            ("input", input.input_size()),
-            ("predecessors", input.predecessors_size()),
-            ("results", input.result_size()),
-        ] {
-            if size > limits.max_storage_buffer_binding_size {
-                return Err(GpuMatchError::Message(format!(
-                    "GPU {name} binding for input {} requires {size} bytes, device limit is {}",
-                    input.input_index, limits.max_storage_buffer_binding_size
-                )));
-            }
-        }
-        let params_size = size_of_val(&input.params) as u64;
-        if params_size > limits.max_uniform_buffer_binding_size {
-            return Err(GpuMatchError::Message(format!(
-                "GPU parameter binding requires {params_size} bytes, device limit is {}",
-                limits.max_uniform_buffer_binding_size
-            )));
-        }
-        let input_offset =
-            allocate_aligned(&mut self.input, input.input_size(), storage_alignment)?;
-        let predecessors_offset = allocate_aligned(
-            &mut self.predecessors,
-            input.predecessors_size(),
-            storage_alignment,
-        )?;
-        let result_offset =
-            allocate_aligned(&mut self.results, input.result_size(), storage_alignment)?;
-        let params_offset = allocate_aligned(&mut self.params, params_size, uniform_alignment)?;
-        let start = self.download;
-        self.download = start.checked_add(input.result_size()).ok_or_else(|| {
-            GpuMatchError::Message("GPU download buffer layout overflowed".into())
-        })?;
-        // Reject host-address-space overflow before mapping a GPU buffer.
-        let host_index = |offset| {
-            usize::try_from(offset).map_err(|error| {
-                GpuMatchError::caused_by("GPU readback exceeds host address space", error)
-            })
-        };
-        let download = host_index(start)?..host_index(self.download)?;
-        Ok(GpuDispatch {
-            input,
-            input_offset,
-            predecessors_offset,
-            result_offset,
-            params_offset,
-            download,
-        })
-    }
-}
-
-/// Locally resolved tables retain their input slots; only placed GPU
-/// dispatches enter the workspace. Each dispatch already has a checked
-/// host readback range before command encoding starts.
+/// Locally resolved tables retain their input slots. Each backend receives
+/// only the prepared inputs that require device execution, and fills the
+/// corresponding result slots using its own submission layout.
 struct GpuBatch {
-    layout: BatchLayout,
-    dispatches: Vec<GpuDispatch>,
+    inputs: Vec<PreparedGpuInput>,
     tables: Vec<GpuMatchTable>,
 }
 
 impl GpuBatch {
-    fn plan(prepared: Vec<PreparedSearch>, limits: &Limits) -> Result<Self, GpuMatchError> {
-        let mut layout = BatchLayout::default();
+    fn new(prepared: Vec<PreparedSearch>) -> Result<Self, GpuMatchError> {
         let mut tables = Vec::with_capacity(prepared.len());
-        let mut dispatches = Vec::new();
+        let mut inputs = Vec::new();
         for (index, item) in prepared.into_iter().enumerate() {
             match item {
                 PreparedSearch::Local(table) => tables.push(table),
                 PreparedSearch::Gpu(input) => {
-                    debug_assert_eq!(input.input_index, index);
-                    dispatches.push(layout.place(input, limits)?);
+                    if input.input_index != index {
+                        return Err(GpuMatchError::Message(
+                            "GPU prepared input is out of order".into(),
+                        ));
+                    }
+                    inputs.push(input);
                     tables.push(GpuMatchTable::default());
                 }
             }
         }
-        // Validate total buffer extents as well as individual bindings
-        // before acquiring the shared workspace or issuing GPU commands.
-        if [
-            layout.input,
-            layout.predecessors,
-            layout.results,
-            layout.params,
-            layout.download,
-        ]
-        .into_iter()
-        .any(|size| size > limits.max_buffer_size)
-        {
-            return Err(GpuMatchError::Message(
-                "GPU batch layout exceeds device buffer size".into(),
-            ));
-        }
-        Ok(Self {
-            layout,
-            dispatches,
-            tables,
-        })
+        Ok(Self { inputs, tables })
     }
 }
 
@@ -1103,12 +991,12 @@ impl GpuMatchSearcher {
             limits.max_compute_workgroups_per_dimension,
         )?;
         debug_assert_eq!(prepared.len(), inputs.len());
-        let mut batch = GpuBatch::plan(prepared, limits)?;
-        if batch.dispatches.is_empty() {
+        let mut batch = GpuBatch::new(prepared)?;
+        if batch.inputs.is_empty() {
             return Ok(batch.tables);
         }
         match &self.backend {
-            GpuBackend::Vulkan(backend) => backend.execute(&mut batch, limits.max_buffer_size)?,
+            GpuBackend::Vulkan(backend) => backend.execute(&mut batch, limits)?,
             #[cfg(feature = "cuda")]
             GpuBackend::Cuda(backend) => backend.execute(&mut batch)?,
         }
@@ -1625,100 +1513,16 @@ mod tests {
     }
 
     #[test]
-    fn batch_plan_retains_local_slots_and_aligned_gpu_ranges() -> Result<(), GpuMatchError> {
-        let limits = Limits {
-            min_storage_buffer_offset_alignment: 256,
-            min_uniform_buffer_offset_alignment: 512,
-            ..Limits::default()
-        };
-        let make = || -> Result<Vec<PreparedSearch>, GpuMatchError> {
-            Ok(vec![
-                prepare_input(
-                    0,
-                    b"",
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Vulkan,
-                )?,
-                prepare_input(
-                    1,
-                    &[b'a'; 127],
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Forced(InputLayout::Packed),
-                )?,
-                prepare_input(
-                    2,
-                    b"abc",
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Vulkan,
-                )?,
-                prepare_input(
-                    3,
-                    &[b'b'; 131],
-                    32,
-                    DEFAULT_MAX_DIST,
-                    65535,
-                    InputPreparation::Forced(InputLayout::Aligned),
-                )?,
-            ])
-        };
-        let batch = GpuBatch::plan(make()?, &limits)?;
-        assert_eq!(batch.tables.len(), 4);
-        assert_eq!(batch.tables[2].entries, [0; 3]);
-        assert_eq!(batch.dispatches.len(), 2);
-        let first = &batch.dispatches[0];
-        let second = &batch.dispatches[1];
-        assert_eq!(first.input.input_index, 1);
-        assert_eq!(second.input.input_index, 3);
-        assert_eq!(first.download, 0..127 * 4);
-        assert_eq!(second.download, 127 * 4..258 * 4);
-        assert_eq!(batch.layout.download, 258 * 4);
-        for offset in [
-            second.input_offset,
-            second.predecessors_offset,
-            second.result_offset,
-        ] {
-            assert_ne!(offset, 0);
-            assert_eq!(offset % 256, 0);
-        }
-        assert_eq!(second.params_offset, 512);
-        assert!(batch.layout.input >= second.input_offset + second.input.input_size());
-        assert!(batch.layout.results >= second.result_offset + second.input.result_size());
-        assert!(
-            GpuBatch::plan(
-                make()?,
-                &Limits {
-                    max_buffer_size: 512,
-                    ..limits
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            GpuBatch::plan(
-                make()?,
-                &Limits {
-                    max_storage_buffer_binding_size: 64,
-                    ..limits
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            GpuBatch::plan(
-                make()?,
-                &Limits {
-                    max_uniform_buffer_binding_size: 8,
-                    ..limits
-                }
-            )
-            .is_err()
-        );
+    fn shared_batch_rejects_misplaced_inputs() -> Result<(), GpuMatchError> {
+        let input = prepare_input(
+            1,
+            b"abcabcabc",
+            7,
+            DEFAULT_MAX_DIST,
+            65535,
+            InputPreparation::Forced(InputLayout::Packed),
+        )?;
+        assert!(GpuBatch::new(vec![input]).is_err());
         Ok(())
     }
 
