@@ -21,7 +21,7 @@ jobs:
   strict-rust-optional:
     uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@eaf1d0cfec690cdbfe59c58608acd4dad009533d # main
     with:
-      cargo-args: --locked --workspace --all-targets --features gz,gpu,cuda,parallel,near-optimal,__internal-api
+      cargo-args: --locked --workspace --all-targets --features gzprintf,gpu,cuda,parallel,near-optimal,__internal-api
 
   merge-gate:
     name: Zlib strict merge gate
