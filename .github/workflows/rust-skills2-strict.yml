@@ -16,10 +16,10 @@ permissions:
 
 jobs:
   strict-rust:
-    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@81e8d1c9809c5dcc5916fdecc6b6c0684bfee145 # main
+    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@47c75ee5a0eded59e93332d77d4deb7cd3732c16 # main
 
   strict-rust-optional:
-    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@81e8d1c9809c5dcc5916fdecc6b6c0684bfee145 # main
+    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@47c75ee5a0eded59e93332d77d4deb7cd3732c16 # main
     with:
       cargo-args: --locked --workspace --all-targets --features gzprintf,gpu,parallel,near-optimal,__internal-api
 
