@@ -6280,10 +6280,8 @@ mod test {
                 .try_into()
                 .map_err(|_| SchedulerFixtureError::Invariant("tail too long"))?;
             loop {
-                match {
-                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
-                    unsafe { deflate(stream, DeflateFlush::Finish) }
-                } {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                match unsafe { deflate(stream, DeflateFlush::Finish) } {
                     ReturnCode::Ok => assert_ne!(stream.avail_out, 0),
                     ReturnCode::StreamEnd => break,
                     other => return Err(SchedulerFixtureError::Native(other)),
@@ -7786,10 +7784,8 @@ mod test {
             stream.avail_in = 0;
             loop {
                 let before = stream.avail_out;
-                match {
-                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
-                    unsafe { deflate(stream, DeflateFlush::Finish) }
-                } {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                match unsafe { deflate(stream, DeflateFlush::Finish) } {
                     ReturnCode::Ok if stream.avail_out != 0 && before != stream.avail_out => {}
                     ReturnCode::Ok => return Err(ReturnCode::BufError),
                     ReturnCode::StreamEnd => break,
