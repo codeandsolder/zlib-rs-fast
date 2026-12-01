@@ -648,11 +648,7 @@ impl<'a> DeflateStream<'a> {
         }
 
         // Successful initialization retains the selected complete callback pair.
-        if inner.state.is_null() {
-            return Err(ReturnCode::StreamError);
-        }
-
-        let state = inner.state.cast::<State<'a>>();
+        let state = NonNull::new(inner.state.cast::<State<'a>>()).ok_or(ReturnCode::StreamError)?;
         Ok(Self {
             next_in: MaybeUninit::new(inner.next_in.cast_mut()),
             avail_in: MaybeUninit::new(inner.avail_in),
@@ -662,7 +658,7 @@ impl<'a> DeflateStream<'a> {
             total_out: inner.total_out,
             msg: inner.msg.cast_const(),
             // SAFETY: successful initialization created the exclusively owned State.
-            state: unsafe { StatePtr::from_raw(state) },
+            state: unsafe { StatePtr::new(state) },
             alloc,
             data_type: inner.data_type,
             adler: inner.adler,
@@ -673,10 +669,15 @@ impl<'a> DeflateStream<'a> {
 
 impl Drop for DeflateStream<'_> {
     fn drop(&mut self) {
-        // End nulls the State pointer before releasing it, so an explicit
-        // deflateEnd and this owner cleanup cannot free the same state twice.
-        if !self.state.as_ptr().is_null() {
-            let _ = end(self);
+        let allocation_start = self.state.allocation_start;
+        let total_allocation_size = self.state.total_allocation_size;
+        // SAFETY: the live typed owner exclusively owns this allocation;
+        // its original address and size match the allocation contract.
+        unsafe {
+            self.alloc.deallocate(
+                allocation_start.as_ptr(),
+                total_allocation_size / DEFLATE_ALLOC_ALIGN,
+            );
         }
     }
 }
@@ -1245,7 +1246,7 @@ pub fn copy<'a>(
         msg: source.msg,
         // SAFETY: clone_state allocated and initialized a separate live
         // destination State; this wrapper owns it until deflateEnd.
-        state: unsafe { StatePtr::from_raw(state_allocation.as_ptr()) },
+        state: unsafe { StatePtr::new(state_allocation) },
         alloc: source.alloc,
         data_type: source.data_type,
         adler: source.adler,
@@ -1255,35 +1256,49 @@ pub fn copy<'a>(
     ReturnCode::Ok
 }
 
-/// Release the compression allocation, detaching it before calling the
-/// allocator. The typed stream is not exposed as a mutable raw ABI shell.
-///
+/// Consume an owned compressor, releasing its state even if compression
+/// was interrupted before completion. A consumed stream cannot be reused.
 /// # Errors
-/// Returns [`ReturnCode::StreamError`] if already ended, or [`ReturnCode::DataError`] if compression was
-/// interrupted before completion. The allocation is released in either case.
-pub fn end(stream: &mut DeflateStream<'_>) -> Result<(), ReturnCode> {
-    if stream.state.as_ptr().is_null() {
-        return Err(ReturnCode::StreamError);
-    }
-
+/// Returns [`ReturnCode::DataError`] if compression was interrupted.
+#[cfg(any(test, feature = "__internal-api"))]
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r"
+```compile_fail,E0382
+use zlib_rs::deflate::{self, DeflateConfig, DeflateStream};
+fn consume(mut stream: DeflateStream<'_>) {
+    let _ = deflate::end(stream);
+    let _ = deflate::reset(&mut stream);
+}
+```
+"
+)]
+pub fn end(stream: DeflateStream<'_>) -> Result<(), ReturnCode> {
     let status = stream.state.status;
-    let allocation_start = stream.state.allocation_start;
-    let total_allocation_size = stream.state.total_allocation_size;
-    let alloc = stream.alloc;
-    stream.state.clear();
-
-    // SAFETY: this stream exclusively owns the live State allocation from
-    // init/copy; the saved address and size describe that exact allocation.
-    unsafe {
-        alloc.deallocate(
-            allocation_start.as_ptr(),
-            total_allocation_size / DEFLATE_ALLOC_ALIGN,
-        );
-    }
-
+    drop(stream);
     match status {
         Status::Busy => Err(ReturnCode::DataError),
         _ => Ok(()),
+    }
+}
+
+/// End a raw C compressor, detaching it before releasing its allocation.
+/// # Safety
+/// A non-null pointer must designate exclusively accessible C stream storage
+/// with initialized library-owned fields and a null or live library-owned
+/// state of any kind. No typed borrow or owned Rust stream may alias it.
+#[cfg(any(test, feature = "__internal-api"))]
+pub unsafe fn end_abi(raw: *mut z_stream) -> ReturnCode {
+    // SAFETY: the raw C shell contract and deflate's verified ABI layout
+    // allow moving out a validated live owner, then detaching the shell.
+    let Some(owner) =
+        (unsafe { crate::c_api::take_abi_stream::<DeflateStream<'_>>(raw, CodecKind::Deflate) })
+    else {
+        return ReturnCode::StreamError;
+    };
+    match end(owner) {
+        Ok(()) => ReturnCode::Ok,
+        Err(code) => code,
     }
 }
 
@@ -4886,8 +4901,7 @@ mod test {
     use core::sync::atomic::AtomicUsize;
 
     #[test]
-    fn owned_stream_rejects_invalid_config_and_does_not_double_free_after_end()
-    -> Result<(), ReturnCode> {
+    fn owned_stream_rejects_invalid_config_and_consumes_live_state() -> Result<(), ReturnCode> {
         let invalid = DeflateConfig {
             level: i32::MAX,
             ..DeflateConfig::default()
@@ -4897,12 +4911,10 @@ mod test {
             Err(ReturnCode::StreamError)
         ));
 
-        let mut owned = DeflateStream::new(DeflateConfig::default())?;
-        assert!(!owned.state.as_ptr().is_null());
-        assert!(end(&mut owned).is_ok());
-        assert!(owned.state.as_ptr().is_null());
-        // Drop must not release state a second time after explicit deflateEnd.
-        drop(owned);
+        let owned = DeflateStream::new(DeflateConfig::default())?;
+        assert_eq!(owned.state.kind, CodecKind::Deflate);
+        assert!(end(owned).is_ok());
+
         Ok(())
     }
 
@@ -5112,7 +5124,8 @@ mod test {
                 .map_err(|_| "output remaining count exceeds pointer width")?;
             assert!(written <= predicted);
             assert_eq!(&encoded[10..13], &[1, 0, 0x5a]);
-            assert!(end(stream).is_ok());
+            // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+            assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
 
             if let Some(expected) = reference_bound {
                 assert_eq!(predicted, expected);
@@ -5169,7 +5182,8 @@ mod test {
         assert!(written >= 18);
         assert_eq!(&encoded[written - 8..written - 4], &[0, 0, 0, 0]);
         assert_eq!(&encoded[written - 4..written], &[19, 0, 0, 0]);
-        assert!(end(stream).is_ok());
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
         Ok(())
     }
 
@@ -5408,7 +5422,7 @@ mod test {
             for &code in &used {
                 assert_eq!(desc.dyn_tree[code].len(), 1);
             }
-            assert!(end(&mut stream).is_ok());
+            assert!(end(stream).is_ok());
         }
         Ok(())
     }
@@ -5793,7 +5807,7 @@ mod test {
             );
             let written = usize::try_from(stream.total_out)
                 .map_err(|_| "test output count exceeds host usize")?;
-            assert!(end(&mut stream).is_ok());
+            assert!(end(stream).is_ok());
             let mut decoded = vec![0u8; source.len()];
             let (restored, code) = crate::decompress_slice(
                 &mut decoded,
@@ -5878,7 +5892,7 @@ mod test {
                 );
                 let written = usize::try_from(stream.total_out)
                     .map_err(|_| "test output count exceeds host usize")?;
-                assert!(end(&mut stream).is_ok());
+                assert!(end(stream).is_ok());
                 let mut decoded = vec![0u8; source.len()];
                 let (restored, status) = crate::decompress_slice(
                     &mut decoded,
@@ -5916,7 +5930,7 @@ mod test {
         }
         stream.state.level = original_level;
         assert_eq!(reset(&mut stream), ReturnCode::Ok);
-        let _ = end(&mut stream);
+        let _ = end(stream);
         Ok(())
     }
 
@@ -5977,7 +5991,7 @@ mod test {
             0
         );
         let written = usize::try_from(stream.total_out).map_err(|_| ReturnCode::StreamError)?;
-        assert!(end(stream).is_ok());
+
         Ok(written)
     }
 
@@ -6282,7 +6296,7 @@ mod test {
                 assert_eq!(stream.state.bit_writer.compressed_len, 32);
                 assert_eq!(stream.state.bit_writer.bits_sent, 40);
             }
-            assert!(end(&mut stream).is_ok());
+            assert!(end(stream).is_ok());
         }
         Ok(())
     }
@@ -6421,8 +6435,7 @@ mod test {
                 unsafe { stream.avail_in.assume_init() },
                 0
             );
-            assert!(end(stream).is_ok());
-            drop(owned);
+            assert_eq!(owned.finish(), ReturnCode::Ok);
 
             let mut original = before.clone();
             original.extend_from_slice(&after);
@@ -6457,7 +6470,7 @@ mod test {
             "unavailable stored history must fail before accessing output"
         );
         stream.state.block_start = 0;
-        assert!(end(&mut stream).is_ok());
+        assert!(end(stream).is_ok());
         Ok(())
     }
 
@@ -6503,7 +6516,7 @@ mod test {
                     "stored {len}-byte payload and header must count exactly"
                 );
             }
-            assert!(end(&mut stream).is_ok());
+            assert!(end(stream).is_ok());
         }
         Ok(())
     }
@@ -6541,7 +6554,7 @@ mod test {
                 "level {level}, tuned chain {chain}, hash mode {:?}",
                 stream.state.hash_calc_variant
             );
-            assert!(end(&mut stream).is_ok());
+            assert!(end(stream).is_ok());
         }
         Ok(())
     }
@@ -6593,8 +6606,8 @@ mod test {
             );
             assert_eq!(stream.state.head.as_slice(), fresh.state.head.as_slice());
             assert_eq!(stream.state.insert, fresh.state.insert);
-            assert!(end(&mut fresh).is_ok());
-            assert!(end(&mut stream).is_ok());
+            assert!(end(fresh).is_ok());
+            assert!(end(stream).is_ok());
         }
         Ok(())
     }
@@ -6627,7 +6640,8 @@ mod test {
             ReturnCode::Ok
         );
         assert_eq!(stream.state.max_chain_length, u16::MAX);
-        assert!(end(stream).is_ok());
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
         Ok(())
     }
 
@@ -6724,7 +6738,7 @@ mod test {
         assert_eq!(stream.total_out, 3);
         assert_eq!(&destination[..3], &source[..3]);
         assert_eq!(&destination[3..5], &source[5..7]);
-        assert!(end(&mut stream).is_ok());
+        assert!(end(stream).is_ok());
         Ok(())
     }
 
@@ -6801,7 +6815,8 @@ mod test {
             stream.total_out,
             (crate::c_api::z_size::MAX - 1).wrapping_add(written as crate::c_api::z_size)
         );
-        assert!(end(stream).is_ok());
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
         Ok(())
     }
 
@@ -6888,7 +6903,8 @@ mod test {
                 Some((max_distance, u8::MAX))
             );
         }
-        assert!(end(stream).is_ok());
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
         Ok(())
     }
 
@@ -6956,7 +6972,7 @@ mod test {
                 .map_err(|_| ReturnCode::StreamError)?,
             )
             .ok_or(ReturnCode::StreamError)?;
-        assert!(end(stream).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
 
         let mut restored = [0u8; 256];
         let (decoded, status) =
@@ -6967,7 +6983,7 @@ mod test {
     }
 
     #[test]
-    fn from_stream_mut() -> Result<(), ReturnCode> {
+    fn from_stream_mut() {
         // SAFETY: the accessor explicitly checks for null before reading the stream.
         assert!(unsafe { DeflateStream::from_stream_mut(core::ptr::null_mut()) }.is_none());
 
@@ -6983,10 +6999,9 @@ mod test {
         );
         // SAFETY: initialization succeeded and this test has exclusive
         // ownership of the live state until the matching end below.
-        let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
-            .ok_or(ReturnCode::StreamError)?;
-        assert!(end(stream).is_ok());
-        Ok(())
+        assert!(unsafe { DeflateStream::from_stream_mut(&raw mut raw) }.is_some());
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
     }
 
     #[cfg(feature = "c-allocator")]
@@ -7090,7 +7105,7 @@ mod test {
         assert_eq!(left.tokens.as_slice(), &[]);
         assert_eq!(right.tokens.as_slice(), &[]);
         // A successful native teardown is itself an ABI invariant.
-        assert!(end(stream).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         Ok(())
     }
 
@@ -7137,7 +7152,7 @@ mod test {
             near_optimal::MAX_BLOCK_TOKENS + 1
         );
         // A successful native teardown is itself an ABI invariant.
-        assert!(end(stream).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         Ok(())
     }
 
@@ -7192,8 +7207,7 @@ mod test {
 
         // Finalize before verifying the emitted zlib stream, checking the
         // native teardown status rather than only relying on Drop.
-        assert!(end(owned.stream()?).is_ok());
-        drop(owned);
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         let mut decoded = vec![0u8; input.len()];
         let (decoded, code) =
             decompress_slice(&mut decoded, &output[..produced], InflateConfig::default());
@@ -7252,7 +7266,8 @@ mod test {
                 "State placement must retain its cache-line alignment"
             );
 
-            assert!(end(stream).is_ok());
+            // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+            assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
         }
         Ok(())
     }
@@ -7305,7 +7320,7 @@ mod test {
             // SAFETY: successful native deflate copy constructed the entire
             // independent state. Moving it into an owned Rust value ensures
             // Drop releases it even on error or an assertion unwind.
-            let mut cloned = unsafe { dest.assume_init() };
+            let cloned = unsafe { dest.assume_init() };
             assert_eq!(cloned.state.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
             assert_eq!(cloned.state.window.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
             assert_eq!(cloned.state.prev.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
@@ -7317,10 +7332,9 @@ mod test {
             assert_eq!(cloned.state.bit_writer.pending.pending(), &[11, 22, 33]);
             source.state.prev.as_mut_slice()[0] = 0xabcd;
             assert_eq!(cloned.state.prev.as_slice()[0], 0x1234);
-            assert!(end(source).is_ok());
-            assert!(end(&mut cloned).is_ok());
-            drop(cloned);
-            drop(source_owner);
+            assert!(end(cloned).is_ok());
+            assert_eq!(source_owner.finish(), ReturnCode::Ok);
+
             assert_eq!(
                 ctx.allocations, 2,
                 "allocation count at remainder {remainder}"
@@ -7387,7 +7401,7 @@ mod test {
                 crate::adler32::adler32(ADLER32_INITIAL_VALUE, &dictionary),
                 "zlib dictionary id must cover the whole dictionary: length {dictionary_size}"
             );
-            assert!(end(stream).is_ok());
+            assert_eq!(owned.finish(), ReturnCode::Ok);
         }
         Ok(())
     }
@@ -7417,7 +7431,7 @@ mod test {
         // This is the second allocation attempt: the first initialized the
         // source, the deliberately failed second must not produce a clone.
         assert_eq!(atomic.load(core::sync::atomic::Ordering::Relaxed), 2);
-        assert!(end(native).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         Ok(())
     }
 
@@ -7465,42 +7479,44 @@ mod test {
 
         #[test]
         fn sanity_check() -> Result<(), ReturnCode> {
-            let mut stream = z_stream::default();
+            let mut raw = z_stream::default();
             assert_eq!(
                 // SAFETY: this fresh stream uses live allocator callbacks.
-                unsafe { init(&mut stream, DeflateConfig::default()) },
+                unsafe { init(&mut raw, DeflateConfig::default()) },
                 ReturnCode::Ok
             );
 
-            assert!(stream.zalloc.is_some());
-            assert!(stream.zfree.is_some());
+            assert!(raw.zalloc.is_some());
+            assert!(raw.zfree.is_some());
 
             // this should be the default level
             // SAFETY: successful init created a live state with a unique mutable borrow.
-            let stream = unsafe { DeflateStream::from_stream_mut(&raw mut stream) }
+            let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
                 .ok_or(ReturnCode::StreamError)?;
             assert_eq!(stream.state.level, 6);
 
-            assert!(end(stream).is_ok());
+            // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+            assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
             Ok(())
         }
 
         #[test]
         fn window_bits_correction() -> Result<(), ReturnCode> {
             // window_bits of 8 gets turned into 9 internally
-            let mut stream = z_stream::default();
+            let mut raw = z_stream::default();
             let config = DeflateConfig {
                 window_bits: 8,
                 ..Default::default()
             };
             // SAFETY: this fresh stream uses live allocator callbacks.
-            assert_eq!(unsafe { init(&mut stream, config) }, ReturnCode::Ok);
+            assert_eq!(unsafe { init(&mut raw, config) }, ReturnCode::Ok);
             // SAFETY: successful init created a live state with a unique mutable borrow.
-            let stream = unsafe { DeflateStream::from_stream_mut(&raw mut stream) }
+            let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
                 .ok_or(ReturnCode::StreamError)?;
             assert_eq!(stream.state.w_bits(), 9);
 
-            assert!(end(stream).is_ok());
+            // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+            assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
             Ok(())
         }
 
@@ -7538,7 +7554,8 @@ mod test {
                     assert_eq!(state.header(), Err(ReturnCode::StreamError));
                 }
                 state.w_size = original_size;
-                assert!(end(stream).is_ok());
+                // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+                assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
             }
             Ok(())
         }
@@ -7574,7 +7591,24 @@ mod test {
     }
 
     #[test]
-    fn end_leaves_null_abi_state_pointer() -> Result<(), ReturnCode> {
+    fn end_leaves_null_abi_state_pointer() {
+        let mut raw = z_stream::default();
+        assert_eq!(
+            // SAFETY: this fresh stream uses live allocator callbacks.
+            unsafe { init(&mut raw, DeflateConfig::default()) },
+            ReturnCode::Ok
+        );
+        // SAFETY: the raw fixture owns its live state, and subsequent calls see null.
+        unsafe {
+            assert_eq!(end_abi(&raw mut raw), ReturnCode::Ok);
+            assert!(raw.state.is_null());
+            assert_eq!(end_abi(&raw mut raw), ReturnCode::StreamError);
+            assert!(raw.state.is_null());
+        }
+    }
+
+    #[test]
+    fn end_data_error() -> Result<(), ReturnCode> {
         let mut raw = z_stream::default();
         assert_eq!(
             // SAFETY: this fresh stream uses live allocator callbacks.
@@ -7584,26 +7618,6 @@ mod test {
         // SAFETY: a preceding successful init owns a live deflate state; this test
         // holds the only mutable borrow of its raw stream during this operation.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
-            .ok_or(ReturnCode::StreamError)?;
-
-        assert!(end(stream).is_ok());
-        assert!(stream.state.as_ptr().is_null());
-        assert!(end(stream).is_err());
-        assert!(stream.state.as_ptr().is_null());
-        Ok(())
-    }
-
-    #[test]
-    fn end_data_error() -> Result<(), ReturnCode> {
-        let mut stream = z_stream::default();
-        assert_eq!(
-            // SAFETY: this fresh stream uses live allocator callbacks.
-            unsafe { init(&mut stream, DeflateConfig::default()) },
-            ReturnCode::Ok
-        );
-        // SAFETY: a preceding successful init owns a live deflate state; this test
-        // holds the only mutable borrow of its raw stream during this operation.
-        let stream = unsafe { DeflateStream::from_stream_mut(&raw mut stream) }
             .ok_or(ReturnCode::StreamError)?;
 
         // next deflate into too little space
@@ -7628,21 +7642,22 @@ mod test {
         );
 
         // but end is not
-        assert!(end(stream).is_err());
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::DataError);
         Ok(())
     }
 
     #[test]
     fn test_reset_keep() -> Result<(), ReturnCode> {
-        let mut stream = z_stream::default();
+        let mut raw = z_stream::default();
         assert_eq!(
             // SAFETY: this fresh stream uses live allocator callbacks.
-            unsafe { init(&mut stream, DeflateConfig::default()) },
+            unsafe { init(&mut raw, DeflateConfig::default()) },
             ReturnCode::Ok
         );
         // SAFETY: a preceding successful init owns a live deflate state; this test
         // holds the only mutable borrow of its raw stream during this operation.
-        let stream = unsafe { DeflateStream::from_stream_mut(&raw mut stream) }
+        let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
             .ok_or(ReturnCode::StreamError)?;
 
         // next deflate into too little space
@@ -7680,7 +7695,8 @@ mod test {
             ReturnCode::StreamEnd
         );
 
-        assert!(end(stream).is_ok());
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
         Ok(())
     }
 
@@ -7748,7 +7764,7 @@ mod test {
             "deflateResetKeep must rewind pending_out to pending_buf"
         );
 
-        assert!(end(stream).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         Ok(())
     }
 
@@ -7784,7 +7800,8 @@ mod test {
             );
         }
         assert_eq!(prime(stream, 0, -1), ReturnCode::Ok);
-        assert!(end(stream).is_ok());
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
         Ok(())
     }
 
@@ -7810,7 +7827,8 @@ mod test {
         assert_eq!(stream.state.bit_writer.pending.remaining(), 0);
         assert_eq!(prime(stream, 16, 0xa55a), ReturnCode::BufError);
 
-        assert!(end(stream).is_ok());
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
         Ok(())
     }
 
@@ -8012,7 +8030,8 @@ mod test {
                 .checked_sub(remaining)
                 .ok_or(ReturnCode::StreamError)
         })();
-        if end(stream).is_err() {
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        if unsafe { end_abi(&raw mut raw) } != ReturnCode::Ok {
             return Err(ReturnCode::StreamError);
         }
         let written = result?;
@@ -8086,7 +8105,8 @@ mod test {
             }
             Ok(output)
         })();
-        if end(stream).is_err() {
+        // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+        if unsafe { end_abi(&raw mut raw) } != ReturnCode::Ok {
             return Err(ReturnCode::StreamError);
         }
         result
@@ -8168,6 +8188,10 @@ mod test {
             }
             Ok(Self { raw })
         }
+        fn finish(self) -> ReturnCode {
+            // SAFETY: the guard is consumed, so no typed borrow can survive.
+            unsafe { end_abi(self.raw) }
+        }
 
         fn stream(&mut self) -> Result<&mut DeflateStream<'_>, SchedulerFixtureError> {
             // SAFETY: construction succeeded and this guard exclusively holds
@@ -8180,11 +8204,8 @@ mod test {
 
     impl Drop for ScopedDeflateStream<'_> {
         fn drop(&mut self) {
-            // SAFETY: successful construction installed a live state in raw;
-            // the accessor checks whether a prior call already ended it.
-            if let Some(stream) = unsafe { DeflateStream::from_stream_mut(self.raw) } {
-                let _ = end(stream);
-            }
+            // SAFETY: the guard exclusively owns the initialized C shell.
+            let _ = unsafe { end_abi(self.raw) };
         }
     }
 
@@ -8218,11 +8239,8 @@ mod test {
 
     impl Drop for ScopedInflateStream<'_> {
         fn drop(&mut self) {
-            // SAFETY: this guard exclusively owns an initialized stream and
-            // the accessor checks if it has already been ended.
-            if let Some(stream) = unsafe { InflateStream::from_stream_mut(self.raw) } {
-                crate::inflate::end(stream);
-            }
+            // SAFETY: the guard exclusively owns the initialized C shell.
+            let _ = unsafe { crate::inflate::end_abi(self.raw) };
         }
     }
 
@@ -8269,11 +8287,8 @@ mod test {
 
     impl Drop for RoundRobinCore<'_> {
         fn drop(&mut self) {
-            // SAFETY: init in new() created the only state, and end() nulls
-            // its pointer; an early error must still release that state.
-            if let Some(stream) = unsafe { DeflateStream::from_stream_mut(&raw mut self.raw) } {
-                let _ = end(stream);
-            }
+            // SAFETY: construction installed the sole owned state in this C shell.
+            let _ = unsafe { end_abi(&raw mut self.raw) };
         }
     }
 
@@ -8303,7 +8318,8 @@ mod test {
             stream.avail_in.write(avail_in);
             let Some(driver) = algorithm::StandardDriver::for_algorithm(algorithm, &stream.state)
             else {
-                let _ = end(stream);
+                // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+                let _ = unsafe { end_abi(&raw mut raw) };
                 return Err(SchedulerFixtureError::Invariant(
                     "unavailable standard algorithm",
                 ));
@@ -8468,7 +8484,8 @@ mod test {
                     "final native input/output counters mismatch",
                 ));
             }
-            if end(stream).is_err() {
+            // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
+            if unsafe { end_abi(&raw mut self.raw) } != ReturnCode::Ok {
                 return Err(SchedulerFixtureError::Invariant(
                     "native deflate cleanup failed",
                 ));
@@ -8502,7 +8519,7 @@ mod test {
         stream.next_out.write(output.as_mut_ptr());
         stream.avail_out.write(output_avail);
         let result = run(&mut stream, input_avail, capacity);
-        if end(&mut stream).is_err() {
+        if end(stream).is_err() {
             return Err(SchedulerFixtureError::Invariant(
                 "fixture native teardown failed",
             ));
@@ -9619,7 +9636,7 @@ mod test {
                 "the one-byte output fixture must interrupt FHCRC"
             );
         }
-        assert!(end(&mut stream).is_ok());
+        assert!(end(stream).is_ok());
         encoded.truncate(written);
         assert!(encoded.starts_with(&[31, 139, 8, 0x1f]));
         Ok(encoded)
@@ -9769,7 +9786,7 @@ mod test {
                 .map_err(|_| SchedulerFixtureError::Invariant("native total output too large"))?
         );
         assert_eq!(written, 500 + 99);
-        assert!(end(stream).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         Ok(())
     }
 
@@ -9807,7 +9824,7 @@ mod test {
         // SAFETY: copy returned Ok and initialized the entire destination
         // DeflateStream. Moving it into an owned local enables Drop cleanup
         // on any subsequent failure, unlike a borrowed MaybeUninit slot.
-        let mut copied = unsafe { clone_storage.assume_init() };
+        let copied = unsafe { clone_storage.assume_init() };
 
         assert_ne!(source_state, copied.state.as_ptr());
         assert_ne!(source_window, copied.state.window.as_ptr());
@@ -9835,8 +9852,8 @@ mod test {
             assert_eq!(copied_symbols.next(), None);
         }
 
-        assert!(end(source).is_ok());
-        assert!(end(&mut copied).is_ok());
+        assert!(end(copied).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         Ok(())
     }
 
@@ -9952,8 +9969,8 @@ mod test {
         assert_eq!(decode_status, ReturnCode::Ok);
         assert_eq!(decoded, input);
 
-        assert!(end(source).is_ok());
-        assert!(end(&mut copied).is_ok());
+        assert!(end(copied).is_ok());
+        assert_eq!(owned.finish(), ReturnCode::Ok);
         Ok(())
     }
 

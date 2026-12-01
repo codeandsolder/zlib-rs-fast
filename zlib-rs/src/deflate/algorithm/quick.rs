@@ -253,7 +253,7 @@ mod tests {
                 assert_eq!(state.lookahead, lookahead - consumed);
             }
         }
-        assert!(end(&mut stream).is_ok());
+        assert!(end(stream).is_ok());
         Ok(())
     }
 
@@ -286,7 +286,7 @@ mod tests {
 
         state.w_size = original_w_size;
         state.strstart = 0;
-        assert!(end(&mut stream).is_ok());
+        assert!(end(stream).is_ok());
         Ok(())
     }
 }

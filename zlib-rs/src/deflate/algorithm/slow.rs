@@ -268,7 +268,7 @@ mod tests {
                 use_rolling_history && chain > 1024,
                 "level {level}, tuned chain {chain}, rolling history {use_rolling_history}",
             );
-            assert!(end(&mut stream).is_ok());
+            assert!(end(stream).is_ok());
         }
         Ok(())
     }

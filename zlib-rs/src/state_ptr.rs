@@ -1,31 +1,26 @@
-use core::ops::{Deref, DerefMut};
+use core::{
+    ops::{Deref, DerefMut},
+    ptr::NonNull,
+};
 
-/// Nullable raw state pointer used at the zlib ABI boundary.
-///
-/// `z_stream.state` is a C pointer: it is null before initialization/after `*End`, and copyable
-/// as a pointer value. Keeping that representation here avoids pretending the ABI shell owns a
-/// long-lived Rust `&mut` reference. Rust references are materialized only for the duration of a
-/// borrow through `Deref`/`DerefMut`.
+/// Live state handle in the typed stream representation. The raw C shell
+/// can store null; a typed stream can only be constructed after validation.
+/// References to the separately allocated state are confined to each borrow.
 #[repr(transparent)]
-pub struct StatePtr<T>(*mut T);
+pub struct StatePtr<T>(NonNull<T>);
 
 impl<T> StatePtr<T> {
     /// # Safety
-    ///
-    /// A non-null pointer must point to a live, correctly aligned T whenever the handle
-    /// is dereferenced. The caller must also uphold shared/exclusive reference aliasing
-    /// rules for each Deref/DerefMut access. Null may be stored but not dereferenced.
-    pub(crate) const unsafe fn from_raw(ptr: *mut T) -> Self {
+    /// The pointer must designate a uniquely owned, live initialized T for
+    /// the lifetime of the stream, with shared/exclusive accesses confined
+    /// to the corresponding borrows of this handle.
+    pub(crate) const unsafe fn new(ptr: NonNull<T>) -> Self {
         Self(ptr)
     }
 
-    pub(crate) const fn clear(&mut self) {
-        self.0 = core::ptr::null_mut();
-    }
-
-    #[inline]
+    #[cfg(test)]
     pub(crate) const fn as_ptr(&self) -> *mut T {
-        self.0
+        self.0.as_ptr()
     }
 }
 
@@ -34,33 +29,23 @@ impl<T> Deref for StatePtr<T> {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        // SAFETY: construction requires every non-null pointer to be valid while dereferenced.
-        unsafe { self.0.as_ref() }.unwrap_or_else(|| unreachable!("zlib stream state is null"))
+        // SAFETY: the live-state construction contract and the shared
+        // borrow establish a readable, initialized T for this borrow.
+        unsafe { self.0.as_ref() }
     }
 }
 
 impl<T> DerefMut for StatePtr<T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: mutable access requires `&mut self`, so safe callers cannot materialize two
-        // mutable references through the same handle at once.
-        unsafe { self.0.as_mut() }.unwrap_or_else(|| unreachable!("zlib stream state is null"))
+        // SAFETY: the live-state construction contract and exclusive
+        // handle borrow establish unique access to the state.
+        unsafe { self.0.as_mut() }
     }
 }
 
 const _: () = {
     assert!(core::mem::size_of::<StatePtr<u8>>() == core::mem::size_of::<*mut u8>());
     assert!(core::mem::align_of::<StatePtr<u8>>() == core::mem::align_of::<*mut u8>());
+    assert!(core::mem::size_of::<Option<StatePtr<u8>>>() == core::mem::size_of::<*mut u8>());
 };
-
-#[cfg(test)]
-mod tests {
-    use super::StatePtr;
-
-    #[test]
-    fn null_is_a_valid_abi_state() {
-        // SAFETY: null is a representable zlib ABI state and is never dereferenced here.
-        let state = unsafe { StatePtr::<u8>::from_raw(core::ptr::null_mut()) };
-        assert!(state.as_ptr().is_null());
-    }
-}

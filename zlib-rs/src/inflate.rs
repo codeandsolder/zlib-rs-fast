@@ -38,8 +38,6 @@ use crate::{
 use crate::crc32::{Crc32Fold, crc32};
 
 #[cfg(any(test, feature = "__internal-api"))]
-pub use self::infback::back_end;
-#[cfg(any(test, feature = "__internal-api"))]
 use self::window::BackWindow;
 pub use self::window::Window;
 use self::{
@@ -314,7 +312,7 @@ impl<'a> InflateStream<'a> {
             total_out: inner.total_out,
             msg: inner.msg,
             // SAFETY: successful init created a live regular-inflate State.
-            state: unsafe { StatePtr::from_raw(state.as_ptr()) },
+            state: unsafe { StatePtr::new(state) },
             alloc,
             data_type: inner.data_type,
             adler: inner.adler,
@@ -325,10 +323,17 @@ impl<'a> InflateStream<'a> {
 
 impl Drop for InflateStream<'_> {
     fn drop(&mut self) {
-        // Explicit inflateEnd detaches the state pointer first, so dropping
-        // the typed owner afterwards cannot free the same allocation twice.
-        if !self.state.as_ptr().is_null() {
-            end(self);
+        let allocation_start = self.state.allocation_start;
+        let total_allocation_size = self.state.total_allocation_size;
+        // The window handles are non-owning. Regular history belongs to this
+        // allocation; callback history belongs to the caller, not the allocator.
+        // SAFETY: this live owner has the original address and exact size of
+        // the exclusively owned state allocation.
+        unsafe {
+            self.alloc.deallocate(
+                allocation_start,
+                total_allocation_size / InflateAllocOffsets::ALIGN_SIZE,
+            );
         }
     }
 }
@@ -3068,12 +3073,14 @@ pub unsafe fn init(stream: &mut z_stream, config: InflateConfig) -> ReturnCode {
     stream.state = state_allocation.as_ptr().cast::<internal_state>();
 
     // SAFETY: `allocate_state` initialized a regular `State` behind the ABI state pointer.
-    let Some(stream) = (unsafe { InflateStream::from_stream_mut(stream) }) else {
+    let Some(typed) = (unsafe { InflateStream::from_stream_mut(stream) }) else {
         return ReturnCode::StreamError;
     };
-    let ret = reset_with_config(stream, config);
+    let ret = reset_with_config(typed, config);
     if ret != ReturnCode::Ok {
-        end(stream);
+        // SAFETY: the typed borrow has ended, and this fresh C shell owns
+        // the allocation above. Detach and release on a failed reset.
+        let _ = unsafe { end_abi(stream) };
     }
     ret
 }
@@ -3407,7 +3414,7 @@ pub fn copy<'a>(
         msg: source.msg,
         // SAFETY: `clone_state` returns a live initialized `State` in an allocation owned by this
         // destination stream.
-        state: unsafe { StatePtr::from_raw(copy.as_ptr()) },
+        state: unsafe { StatePtr::new(copy) },
         alloc: source.alloc,
         data_type: source.data_type,
         adler: source.adler,
@@ -3494,29 +3501,37 @@ pub fn set_dictionary(stream: &mut InflateStream, dictionary: &[u8]) -> ReturnCo
     ReturnCode::Ok
 }
 
-/// Release the decompression allocation without exposing the raw ABI shell.
-pub fn end(stream: &mut InflateStream<'_>) {
-    if stream.state.as_ptr().is_null() {
-        return;
-    }
+/// End a raw C inflater, detaching it before releasing its allocation.
+/// # Safety
+/// A non-null pointer must designate exclusively accessible C stream storage
+/// with initialized library-owned fields and a null or live library-owned
+/// state of any kind. No typed borrow or owned Rust stream may alias it.
+pub unsafe fn end_abi(raw: *mut z_stream) -> ReturnCode {
+    // SAFETY: the caller supplies the raw C shell contract; only ordinary
+    // inflate state is accepted by the kind-specific ownership transfer.
+    unsafe { end_abi_kind(raw, CodecKind::Inflate) }
+}
 
-    let alloc = stream.alloc;
-    let allocation_start = stream.state.allocation_start;
-    let total_allocation_size = stream.state.total_allocation_size;
+/// End a raw callback inflater without releasing the caller's history window.
+/// # Safety
+/// Same raw C shell contract as [`end_abi`]; a live callback window must remain
+/// valid until the operation completes.
+#[cfg(any(test, feature = "__internal-api"))]
+pub unsafe fn back_end_abi(raw: *mut z_stream) -> ReturnCode {
+    // SAFETY: the caller supplies the raw C shell and callback-window contract.
+    unsafe { end_abi_kind(raw, CodecKind::Back) }
+}
 
-    let mut window = Window::empty();
-    core::mem::swap(&mut window, &mut stream.state.window);
-
-    stream.state.clear();
-
-    // SAFETY: the state retains the original typed allocation and its exact byte
-    // count; it is detached before this matching deallocation.
-    unsafe {
-        alloc.deallocate(
-            allocation_start,
-            total_allocation_size / InflateAllocOffsets::ALIGN_SIZE,
-        );
-    }
+/// # Safety
+/// The caller must uphold `end_abi`'s raw shell contract and pass an inflate kind.
+unsafe fn end_abi_kind(raw: *mut z_stream, kind: CodecKind) -> ReturnCode {
+    // SAFETY: both inflate kinds use the verified InflateStream ABI layout.
+    let Some(owner) = (unsafe { crate::c_api::take_abi_stream::<InflateStream<'_>>(raw, kind) })
+    else {
+        return ReturnCode::StreamError;
+    };
+    drop(owner);
+    ReturnCode::Ok
 }
 
 /// # Safety
@@ -3564,9 +3579,10 @@ pub fn dictionary<'stream>(stream: &'stream InflateStream<'_>) -> (&'stream [u8]
 mod tests {
     use super::*;
 
-    fn end_and_assert_detached(stream: &mut InflateStream<'_>) {
-        end(stream);
-        assert!(stream.state.as_ptr().is_null());
+    fn end_and_assert_detached(raw: &mut z_stream) {
+        // SAFETY: the fixture exclusively owns a live C shell.
+        assert_eq!(unsafe { end_abi(raw) }, ReturnCode::Ok);
+        assert!(raw.state.is_null());
     }
 
     /// # Safety
@@ -4035,7 +4051,7 @@ mod tests {
         assert_eq!(stream.total_out, 3);
         assert_eq!(&destination[..3], b"abc");
         assert_eq!(&destination[3..], &[0xa5; 5]);
-        end_and_assert_detached(stream);
+        end_and_assert_detached(&mut raw);
         Ok(())
     }
 
@@ -4135,7 +4151,7 @@ mod tests {
         assert_eq!(stream.state.bit_buffer, BitBuffer::default());
         assert_eq!(prime(stream, 16, i32::MIN), ReturnCode::Ok);
         assert_eq!(stream.state.bit_buffer.hold(), 0);
-        end_and_assert_detached(stream);
+        end_and_assert_detached(&mut raw);
         Ok(())
     }
 
@@ -4220,17 +4236,17 @@ mod tests {
 
     #[test]
     fn successful_fallible_inflate_stream_construction_can_be_ended() -> Result<(), ReturnCode> {
-        let mut stream = InflateStream::new(InflateConfig::default())?;
-        end_and_assert_detached(&mut stream);
+        let stream = InflateStream::new(InflateConfig::default())?;
+        drop(stream);
         Ok(())
     }
 
     #[test]
     fn owned_inflate_stream_releases_custom_allocation_exactly_once() -> Result<(), ReturnCode> {
-        // Test both unconditional Drop and explicit inflateEnd followed by
-        // Drop. Misaligned callbacks also exercise the generic C allocator's
+        // Test unconditional Drop across misaligned custom allocations.
+        // Misaligned callbacks also exercise the generic C allocator's
         // alignment-prefix path, not just its normal Rust allocator fast path.
-        for (remainder, explicit_end) in [(1usize, false), (1, true), (31, false), (63, true)] {
+        for remainder in [1usize, 31, 63] {
             let mut context = MisalignedAlloc {
                 remainder,
                 modulus: ALLOCATION_BLOCK_BYTES,
@@ -4246,15 +4262,12 @@ mod tests {
                 ..z_stream::default()
             };
             // SAFETY: the fixture keeps its allocator and context valid until release.
-            let mut owned =
+            let owned =
                 unsafe { InflateStream::new_with_abi_stream(raw, InflateConfig::default()) }?;
             assert_eq!(context.allocations, 1);
             assert_eq!(context.frees, 0);
             assert_eq!(context.buffers.len(), 1);
-            if explicit_end {
-                end_and_assert_detached(&mut owned);
-                assert_eq!(context.frees, 1);
-            }
+
             drop(owned);
             assert_eq!(context.frees, 1);
             assert_eq!(context.buffers, []);
@@ -4302,7 +4315,7 @@ mod tests {
             assert_eq!(stream.state.wbits, initial_window_bits);
             assert_eq!(stream.state.bit_buffer, initial_buffer);
         }
-        end_and_assert_detached(stream);
+        end_and_assert_detached(&mut raw);
         Ok(())
     }
 
@@ -4637,7 +4650,7 @@ mod tests {
             unsafe { stream.avail_in.assume_init() },
             0
         );
-        end_and_assert_detached(stream);
+        end_and_assert_detached(&mut raw);
         Ok(())
     }
 
@@ -4700,7 +4713,7 @@ mod tests {
                 assert_eq!(stream.total_in, z_size::MAX - 1);
             }
         }
-        end_and_assert_detached(stream);
+        end_and_assert_detached(&mut raw);
         Ok(())
     }
 
@@ -4733,25 +4746,21 @@ mod tests {
             unsafe { stream.avail_in.assume_init() },
             0
         );
-        end_and_assert_detached(stream);
+        end_and_assert_detached(&mut raw);
         Ok(())
     }
 
     #[test]
-    fn end_leaves_null_abi_state_pointer() -> Result<(), ReturnCode> {
+    fn end_leaves_null_abi_state_pointer() {
         let mut raw = z_stream::default();
         assert_eq!(
             // SAFETY: this fresh stream uses live allocator callbacks.
             unsafe { init(&mut raw, InflateConfig::default()) },
             ReturnCode::Ok
         );
-        // SAFETY: successful initialization created a live, uniquely borrowed inflate state.
-        let stream = unsafe { InflateStream::from_stream_mut(&raw mut raw) }
-            .ok_or(ReturnCode::StreamError)?;
-
-        end_and_assert_detached(stream);
-        end_and_assert_detached(stream);
-        Ok(())
+        end_and_assert_detached(&mut raw);
+        // SAFETY: the raw shell remains initialized, with its state detached.
+        assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::StreamError);
     }
 
     #[test]
@@ -4771,7 +4780,7 @@ mod tests {
         assert_eq!(copy(&mut destination, stream), ReturnCode::StreamError);
         stream.state.window = original_window;
 
-        end_and_assert_detached(stream);
+        end_and_assert_detached(&mut raw);
         Ok(())
     }
 
@@ -4786,7 +4795,7 @@ mod tests {
                 frees: 0,
                 buffers: Vec::new(),
             };
-            let mut source = {
+            let source = {
                 // SAFETY: this fixture uses a fresh stream and retains its allocator context until release.
                 unsafe {
                     InflateStream::new_with_abi_stream(
@@ -4825,7 +4834,7 @@ mod tests {
             // SAFETY: successful copy constructed every field, including an
             // independently allocated native state. Owning the cloned value
             // releases it automatically if an invariant check fails.
-            let mut cloned = unsafe { cloned_raw.assume_init() };
+            let cloned = unsafe { cloned_raw.assume_init() };
             assert_eq!(cloned.state.as_ptr().addr() % ALLOCATION_BLOCK_BYTES, 0);
             assert_eq!(
                 cloned.state.window.as_ptr().addr() % ALLOCATION_BLOCK_BYTES,
@@ -4841,8 +4850,8 @@ mod tests {
                 cloned.state.window.as_ptr().addr(),
                 cloned.state.allocation_start.addr() + window_pos
             );
-            end_and_assert_detached(&mut cloned);
-            end_and_assert_detached(&mut source);
+            drop(cloned);
+            drop(source);
 
             let mut back_raw = z_stream {
                 zalloc: Some(misaligned_alloc_callback),
@@ -4880,7 +4889,8 @@ mod tests {
                 back.state.total_allocation_size,
                 InflateAllocOffsets::state_only().total_size
             );
-            back_end(back);
+            // SAFETY: the callback shell is exclusively owned and its window remains live.
+            assert_eq!(unsafe { back_end_abi(&raw mut back_raw) }, ReturnCode::Ok);
             assert_eq!(ctx.allocations, 3, "allocations at remainder {remainder}");
             assert_eq!(ctx.frees, 3, "frees at remainder {remainder}");
             assert!(ctx.buffers.is_empty(), "outstanding memory at {remainder}");
@@ -4972,10 +4982,8 @@ mod tests {
             assert_eq!(message, expected_message);
         }
 
-        // SAFETY: the same initialized stream is still live and exclusive.
-        let back = unsafe { InflateStream::from_back_stream_mut(&raw mut raw) }
-            .ok_or("callback decoder missing at end")?;
-        back_end(back);
+        // SAFETY: the callback shell is exclusively owned and its window remains live.
+        assert_eq!(unsafe { back_end_abi(&raw mut raw) }, ReturnCode::Ok);
         Ok(())
     }
 
@@ -5062,7 +5070,8 @@ mod tests {
         let remaining =
         // SAFETY: this fixture initialized the cursor field before use.
         unsafe { back.avail_in.assume_init() };
-        back_end(back);
+        // SAFETY: the callback shell is exclusively owned and its window remains live.
+        assert_eq!(unsafe { back_end_abi(&raw mut raw) }, ReturnCode::Ok);
 
         assert_eq!(status, ReturnCode::BufError);
         assert_eq!(
@@ -5076,7 +5085,7 @@ mod tests {
 
     #[test]
     fn inflate_copy_owns_independent_state_and_window_storage() -> Result<(), ReturnCode> {
-        let mut source = InflateStream::new(InflateConfig::default())?;
+        let source = InflateStream::new(InflateConfig::default())?;
         let source_state = source.state.as_ptr();
         let source_window = source.state.window.as_ptr();
 
@@ -5084,7 +5093,7 @@ mod tests {
         assert_eq!(copy(&mut copied, &source), ReturnCode::Ok);
         // SAFETY: successful native copy initialized the entire independent
         // stream. Owning it ensures Drop frees its allocation on any failure.
-        let mut copied = unsafe { copied.assume_init() };
+        let copied = unsafe { copied.assume_init() };
 
         assert_ne!(source_state, copied.state.as_ptr());
         assert_ne!(source_window, copied.state.window.as_ptr());
@@ -5093,8 +5102,8 @@ mod tests {
             copied.state.total_allocation_size
         );
 
-        end_and_assert_detached(&mut copied);
-        end_and_assert_detached(&mut source);
+        drop(copied);
+        drop(source);
         Ok(())
     }
 
@@ -5404,7 +5413,7 @@ mod tests {
                     assert_eq!(name, *b"test.txt\0");
                     assert_eq!(comment, *b"A comment\0");
                 }
-                end_and_assert_detached(stream);
+                end_and_assert_detached(&mut raw);
             }
         }
         Ok(())
@@ -5485,8 +5494,8 @@ mod tests {
         assert_eq!(&name, b"test.txt\0");
         assert_eq!(&comment, b"A comment\0");
 
-        end_and_assert_detached(&mut source);
-        end_and_assert_detached(&mut copied);
+        drop(source);
+        drop(copied);
         Ok(())
     }
 
