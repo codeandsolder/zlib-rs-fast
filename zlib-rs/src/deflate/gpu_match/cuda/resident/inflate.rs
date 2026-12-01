@@ -1,6 +1,6 @@
 //! Bounded compressed-input pipeline. Only the validated entropy index and
 //! compressed source bytes are uploaded. Decoded windows never leave CUDA.
-use super::super::{allocation_capacity, failure, reserve};
+use super::super::{allocation_capacity, failure};
 use super::{
     Checksum, DeviceInput, Geometry, LaneCapacity, MAX_WINDOW, ResidentEncoder, ResidentPool,
     WORKGROUP_SIZE, Wrapper, append, stream_header,
@@ -10,9 +10,7 @@ use crate::{
     deflate::gpu_match::{GpuMatchError, GpuTranscodeOptions, GpuTranscodeResult},
     inflate::gpu_index::{IndexScanner, InflateSegment},
 };
-use cudarc::driver::{
-    CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaFunction, CudaModule, CudaStream, LaunchConfig, PushKernelArg};
 use std::sync::{Arc, Mutex};
 
 mod index;
@@ -34,37 +32,18 @@ pub(super) struct Decoder {
 
 kernel_set! { inflate_symbolic, inflate_status, inflate_seed, inflate_resolve }
 
-struct Workspace {
-    index: index::Workspace,
-    input: CudaSlice<u8>,
-    header: CudaSlice<u8>,
-    segments: CudaSlice<u64>,
-    symbolic: CudaSlice<u16>,
-    seeds: CudaSlice<u8>,
-    used_seeds: CudaSlice<u32>,
-    status: CudaSlice<u32>,
-    error: CudaSlice<u32>,
-    raw: CudaSlice<u8>,
-    carry: CudaSlice<u8>,
+scratch_set! {
+    struct Workspace {
+        nested { index: index::Workspace }
+        buffers {
+            input: u8 = 1, header: u8 = 1, segments: u64 = 1,
+            symbolic: u16 = 1, seeds: u8 = 1, used_seeds: u32 = 1,
+            status: u32 = 1, error: u32 = 1, raw: u8 = 1, carry: u8 = 1,
+        }
+    }
 }
 
 impl Workspace {
-    fn new(stream: &Arc<CudaStream>) -> Result<Self, GpuMatchError> {
-        Ok(Self {
-            index: index::Workspace::new(stream)?,
-            input: stream.alloc_zeros(1).map_err(failure)?,
-            header: stream.alloc_zeros(1).map_err(failure)?,
-            segments: stream.alloc_zeros(1).map_err(failure)?,
-            symbolic: stream.alloc_zeros(1).map_err(failure)?,
-            seeds: stream.alloc_zeros(1).map_err(failure)?,
-            used_seeds: stream.alloc_zeros(1).map_err(failure)?,
-            status: stream.alloc_zeros(1).map_err(failure)?,
-            error: stream.alloc_zeros(1).map_err(failure)?,
-            raw: stream.alloc_zeros(1).map_err(failure)?,
-            carry: stream.alloc_zeros(1).map_err(failure)?,
-        })
-    }
-
     pub(super) fn upper_bound(window: usize, source: usize) -> usize {
         if window == 0 {
             return 4096;
@@ -202,6 +181,13 @@ impl Decoder {
         Workspace::upper_bound(window, source)
     }
 
+    pub(super) fn discard_all(&mut self) -> Result<(), GpuMatchError> {
+        self.workspace
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .discard_all()
+    }
+
     fn device_index(
         &self,
         source: &[u8],
@@ -232,10 +218,10 @@ impl Decoder {
         }
         if retained != 0 {
             self.stream
-                .memcpy_dtod(&w.raw.slice(offset..end), &mut w.carry)
+                .memcpy_dtod(&w.raw.read()?.slice(offset..end), w.carry.write()?)
                 .map_err(failure)?;
             self.stream
-                .memcpy_dtod(&w.carry.slice(..retained), &mut w.raw)
+                .memcpy_dtod(&w.carry.read()?.slice(..retained), w.raw.write()?)
                 .map_err(failure)?;
         }
         cursor.origin = origin;
@@ -255,29 +241,29 @@ impl Decoder {
     ) -> Result<(), GpuMatchError> {
         let (count, start, end) = group.bounds()?;
         let base = cursor.decoded;
-        if start != base || (end - cursor.origin) as usize > w.raw.len() {
+        if start != base || (end - cursor.origin) as usize > w.raw.read()?.len() {
             return Err(GpuMatchError::Message(
                 "inflate group exceeds decoded workspace".into(),
             ));
         }
         let seed_count = (count * window) as usize;
         let word_count = count as usize * WORDS_PER_SEGMENT;
-        reserve(&self.stream, &mut w.symbolic, (end - base) as usize)?;
-        reserve(&self.stream, &mut w.seeds, seed_count)?;
-        reserve(&self.stream, &mut w.used_seeds, seed_count / 32)?;
-        reserve(&self.stream, &mut w.status, count as usize)?;
+        w.symbolic.reserve((end - base) as usize)?;
+        w.seeds.reserve(seed_count)?;
+        w.used_seeds.reserve(seed_count / 32)?;
+        w.status.reserve(count as usize)?;
         let (input, header, input_origin, header_origin, first_header, descriptors, ranges, tokens) =
             match group {
                 DecodeBatch::Device(group, tokens) => {
                     let offset = group.offset * WORDS_PER_SEGMENT;
                     cursor.group += 1;
                     (
-                        &w.index.source,
-                        &w.index.source,
+                        w.index.source.read()?,
+                        w.index.source.read()?,
                         0_u64,
                         0_u64,
                         0_u64,
-                        w.index.segments.slice(offset..offset + word_count),
+                        w.index.segments.read()?.slice(offset..offset + word_count),
                         w.index
                             .ranges
                             .slice(group.offset * 2..(group.offset + count as usize) * 2),
@@ -303,45 +289,45 @@ impl Decoder {
                             ]
                         })
                         .collect::<Vec<_>>();
-                    reserve(&self.stream, &mut w.input, group.payload.len())?;
-                    reserve(&self.stream, &mut w.header, group.header.len())?;
-                    reserve(&self.stream, &mut w.segments, words.len())?;
+                    w.input.reserve(group.payload.len())?;
+                    w.header.reserve(group.header.len())?;
+                    w.segments.reserve(words.len())?;
                     self.stream
-                        .memcpy_htod(group.payload, &mut w.input)
+                        .memcpy_htod(group.payload, w.input.write()?)
                         .map_err(failure)?;
                     self.stream
-                        .memcpy_htod(group.header, &mut w.header)
+                        .memcpy_htod(group.header, w.header.write()?)
                         .map_err(failure)?;
                     self.stream
-                        .memcpy_htod(&words, &mut w.segments)
+                        .memcpy_htod(&words, w.segments.write()?)
                         .map_err(failure)?;
                     cursor.source_bytes_uploaded += group.payload.len() + group.header.len();
                     cursor.descriptor_bytes_uploaded += words.len() * core::mem::size_of::<u64>();
                     cursor.segment += count as usize;
                     (
-                        &w.input,
-                        &w.header,
+                        w.input.read()?,
+                        w.header.read()?,
                         group.input_origin,
                         group.header_origin,
                         first.header_bit,
-                        w.segments.slice(..word_count),
-                        w.index.ranges.slice(..1),
+                        w.segments.read()?.slice(..word_count),
+                        w.index.ranges.read()?.slice(..1),
                         0_u32,
                     )
                 }
             };
         self.stream
-            .memset_zeros(&mut w.used_seeds.slice_mut(..seed_count / 32))
+            .memset_zeros(&mut w.used_seeds.write()?.slice_mut(..seed_count / 32))
             .map_err(failure)?;
         launch!(self,inflate_symbolic,(count.div_ceil(4),1,1),WORKGROUP_SIZE;
             input,header,&input_origin,&header_origin,&first_header,
-            &descriptors,&count,&w.index.tokens,&ranges,&tokens,&mut w.symbolic,&mut w.status,&mut w.used_seeds,&window,&base);
+            &descriptors,&count,w.index.tokens.read()?,&ranges,&tokens,w.symbolic.write()?,w.status.write()?,w.used_seeds.write()?,&window,&base);
         launch!(self,inflate_status,(count.div_ceil(WORKGROUP_SIZE),1,1),WORKGROUP_SIZE;
-            &w.status,&count,&mut w.error);
+            w.status.read()?,&count,w.error.write()?);
         launch!(self,inflate_seed,(8,count,1),WORKGROUP_SIZE;
-            &descriptors,&w.symbolic,&w.raw,&w.used_seeds,&mut w.seeds,&mut w.error,&window,&base,&cursor.origin);
+            &descriptors,w.symbolic.read()?,w.raw.read()?,w.used_seeds.read()?,w.seeds.write()?,w.error.write()?,&window,&base,&cursor.origin);
         launch!(self,inflate_resolve,(32,count,1),WORKGROUP_SIZE;
-            &descriptors,&w.symbolic,&w.seeds,&mut w.raw,&w.error,&window,&base,&cursor.origin);
+            &descriptors,w.symbolic.read()?,w.seeds.read()?,w.raw.write()?,w.error.read()?,&window,&base,&cursor.origin);
         // Do not synchronize between inflate and compression. The error
         // flag is cumulative and read with the compact compression metadata.
         // On an invalid group all later resolve kernels are suppressed;
@@ -520,17 +506,17 @@ impl ResidentEncoder {
             .workspace
             .lock()
             .map_err(GpuMatchError::poisoned)?;
-        reserve(
-            &self.stream,
-            &mut w.raw,
+        w.raw.reserve(
             (window.min(options.decoded_limit as usize) + CARRY_BYTES).next_multiple_of(4),
         )?;
-        reserve(&self.stream, &mut w.carry, CARRY_BYTES)?;
+        w.carry.reserve(CARRY_BYTES)?;
         let mut cursor = Cursor {
             source_bytes_uploaded: scan.source_bytes_uploaded,
             ..Cursor::default()
         };
-        self.stream.memset_zeros(&mut w.error).map_err(failure)?;
+        self.stream
+            .memset_zeros(w.error.write()?)
+            .map_err(failure)?;
         let source_window = scan.window();
         let history = (source_window as usize).max(distance as usize - 1);
         let mut b = self.buffers.lock().map_err(GpuMatchError::poisoned)?;
@@ -570,7 +556,7 @@ impl ResidentEncoder {
             )?
             .with_index_tiles(index_tiles);
             b.prepare(&self.stream, g)?;
-            let input = DeviceInput::new(&w.raw, input_origin - origin, g.size)?;
+            let input = DeviceInput::new(w.raw.read()?, input_origin - origin, g.size)?;
             self.submit_window(&mut b, g, input)?;
             // The stream is now busy with index, parse and entropy kernels.
             // Discover the next window's token boundaries on the host before
@@ -581,7 +567,7 @@ impl ResidentEncoder {
                 scan.fill_to(end.saturating_add(window))
             };
             self.stream
-                .memcpy_dtod(&w.error, &mut b.meta.slice_mut(4..5))
+                .memcpy_dtod(w.error.read()?, &mut b.meta.write()?.slice_mut(4..5))
                 .map_err(failure)?;
             let piece = self.read_window(&b, g, limit - output.len(), true)?;
             scan.processed = end;

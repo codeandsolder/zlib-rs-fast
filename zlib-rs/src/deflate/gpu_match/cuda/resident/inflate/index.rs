@@ -2,11 +2,9 @@
 //! exact block-chain walk before any segment is exposed to the inflater.
 use super::{
     GpuMatchError, MAX_BATCH_SEGMENTS, MAX_SEGMENT, WORDS_PER_SEGMENT, WORKGROUP_SIZE,
-    allocation_capacity, failure, reserve,
+    allocation_capacity, failure,
 };
-use cudarc::driver::{
-    CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaFunction, CudaModule, CudaStream, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
 pub(super) const MAX_SOURCE: usize = 8 * 1024 * 1024;
@@ -50,57 +48,24 @@ pub(super) struct DeviceIndex {
     pub(super) tokens: u32,
 }
 
-pub(super) struct Workspace {
-    pub(super) source: CudaSlice<u8>,
-    pub(super) segments: CudaSlice<u64>,
-    pub(super) ranges: CudaSlice<u32>,
-    pub(super) tokens: CudaSlice<u32>,
-    preliminary: CudaSlice<u64>,
-    bitmap: CudaSlice<u32>,
-    offsets: CudaSlice<u32>,
-    headers: CudaSlice<u64>,
-    blocks: CudaSlice<u64>,
-    tasks: CudaSlice<u64>,
-    trees: CudaSlice<u8>,
-    paths: CudaSlice<u64>,
-    extents: CudaSlice<u64>,
-    relative: CudaSlice<u64>,
-    relative_ranges: CudaSlice<u32>,
-    selected: CudaSlice<u32>,
-    counts: CudaSlice<u32>,
-    placements: CudaSlice<u32>,
-    count: CudaSlice<u32>,
-    info: CudaSlice<u32>,
-    groups: CudaSlice<u32>,
+scratch_set! {
+    pub(super) struct Workspace {
+        buffers {
+            pub(super) source: u8 = 1,
+            pub(super) segments: u64 = 1,
+            pub(super) ranges: u32 = 1,
+            pub(super) tokens: u32 = 1,
+            preliminary: u64 = 1, bitmap: u32 = 1, offsets: u32 = 1,
+            headers: u64 = 1, blocks: u64 = 1, tasks: u64 = 1,
+            trees: u8 = 1, paths: u64 = 1, extents: u64 = 1,
+            relative: u64 = 1, relative_ranges: u32 = 1,
+            selected: u32 = 1, counts: u32 = 1, placements: u32 = 1,
+            count: u32 = 1, info: u32 = 8, groups: u32 = 1,
+        }
+    }
 }
 
 impl Workspace {
-    pub(super) fn new(stream: &Arc<CudaStream>) -> Result<Self, GpuMatchError> {
-        Ok(Self {
-            source: stream.alloc_zeros(1).map_err(failure)?,
-            segments: stream.alloc_zeros(1).map_err(failure)?,
-            ranges: stream.alloc_zeros(1).map_err(failure)?,
-            tokens: stream.alloc_zeros(1).map_err(failure)?,
-            preliminary: stream.alloc_zeros(1).map_err(failure)?,
-            bitmap: stream.alloc_zeros(1).map_err(failure)?,
-            offsets: stream.alloc_zeros(1).map_err(failure)?,
-            headers: stream.alloc_zeros(1).map_err(failure)?,
-            blocks: stream.alloc_zeros(1).map_err(failure)?,
-            tasks: stream.alloc_zeros(1).map_err(failure)?,
-            trees: stream.alloc_zeros(1).map_err(failure)?,
-            paths: stream.alloc_zeros(1).map_err(failure)?,
-            extents: stream.alloc_zeros(1).map_err(failure)?,
-            relative: stream.alloc_zeros(1).map_err(failure)?,
-            relative_ranges: stream.alloc_zeros(1).map_err(failure)?,
-            selected: stream.alloc_zeros(1).map_err(failure)?,
-            counts: stream.alloc_zeros(1).map_err(failure)?,
-            placements: stream.alloc_zeros(1).map_err(failure)?,
-            count: stream.alloc_zeros(1).map_err(failure)?,
-            info: stream.alloc_zeros(8).map_err(failure)?,
-            groups: stream.alloc_zeros(1).map_err(failure)?,
-        })
-    }
-
     pub(super) fn upper_bound(source: usize) -> usize {
         if source == 0 {
             return 4096;
@@ -172,18 +137,20 @@ impl Indexer {
         source: &[u8],
         end: u64,
     ) -> Result<Option<u32>, GpuMatchError> {
-        reserve(&self.stream, &mut w.source, source.len() + 16)?;
+        w.source.reserve(source.len() + 16)?;
         self.stream
-            .memcpy_htod(source, &mut w.source)
+            .memcpy_htod(source, w.source.write()?)
             .map_err(failure)?;
         let capacity =
             u32::try_from(source.len().div_ceil(2).clamp(256, MAX_PRELIMINARY)).map_err(failure)?;
-        reserve(&self.stream, &mut w.preliminary, capacity as usize)?;
-        self.stream.memset_zeros(&mut w.count).map_err(failure)?;
+        w.preliminary.reserve(capacity as usize)?;
+        self.stream
+            .memset_zeros(w.count.write()?)
+            .map_err(failure)?;
         let grid = u32::try_from(end.div_ceil(u64::from(WORKGROUP_SIZE))).map_err(failure)?;
         launch!(self,inflate_header_candidates,(grid,1,1),WORKGROUP_SIZE;
-            &w.source,&end,&mut w.preliminary,&capacity,&mut w.count);
-        let count = self.stream.clone_dtoh(&w.count).map_err(failure)?[0];
+            w.source.read()?,&end,w.preliminary.write()?,&capacity,w.count.write()?);
+        let count = self.stream.clone_dtoh(w.count.read()?).map_err(failure)?[0];
         if count > capacity {
             return Ok(None);
         }
@@ -192,27 +159,27 @@ impl Indexer {
         }
         let words = u32::try_from(end.div_ceil(32)).map_err(failure)?;
         let chunks = words.div_ceil(HEADER_CHUNK_WORDS);
-        reserve(&self.stream, &mut w.bitmap, words as usize)?;
-        reserve(&self.stream, &mut w.offsets, chunks as usize + 1)?;
+        w.bitmap.reserve(words as usize)?;
+        w.offsets.reserve(chunks as usize + 1)?;
         self.stream
-            .memset_zeros(&mut w.bitmap.slice_mut(..words as usize))
+            .memset_zeros(&mut w.bitmap.write()?.slice_mut(..words as usize))
             .map_err(failure)?;
         launch!(self,inflate_validate_bitmap,(count.div_ceil(WORKGROUP_SIZE),1,1),WORKGROUP_SIZE;
-            &w.source,&end,&w.preliminary,&count,&mut w.bitmap);
+            w.source.read()?,&end,w.preliminary.read()?,&count,w.bitmap.write()?);
         launch!(self,inflate_count_header_chunks,(chunks,1,1),HEADER_CHUNK_WORDS;
-            &w.bitmap,&words,&mut w.offsets);
-        launch!(self,inflate_header_offsets,(1,1,1),1;&mut w.offsets,&chunks);
+            w.bitmap.read()?,&words,w.offsets.write()?);
+        launch!(self,inflate_header_offsets,(1,1,1),1;w.offsets.write()?,&chunks);
         let valid = self
             .stream
-            .clone_dtoh(&w.offsets.slice(chunks as usize..=chunks as usize))
+            .clone_dtoh(&w.offsets.read()?.slice(chunks as usize..=chunks as usize))
             .map_err(failure)?[0];
         if valid as usize > MAX_HEADERS {
             return Ok(None);
         }
         if valid != 0 {
-            reserve(&self.stream, &mut w.headers, valid as usize)?;
+            w.headers.reserve(valid as usize)?;
             launch!(self,inflate_scatter_headers,(chunks,1,1),HEADER_CHUNK_WORDS;
-                &w.bitmap,&words,&w.offsets,&mut w.headers);
+                w.bitmap.read()?,&words,w.offsets.read()?,w.headers.write()?);
         }
         Ok(Some(valid))
     }
@@ -233,33 +200,33 @@ impl Indexer {
             return Ok(Some(0));
         }
         let n = count as usize;
-        reserve(&self.stream, &mut w.blocks, n * BLOCK_WORDS)?;
+        w.blocks.reserve(n * BLOCK_WORDS)?;
         launch!(self,inflate_make_tile_specs,(1,1,1),1;
-            &w.headers,&count,&end,&mut w.blocks,&mut w.count);
-        let tiles = self.stream.clone_dtoh(&w.count).map_err(failure)?[0];
+            w.headers.read()?,&count,&end,w.blocks.write()?,w.count.write()?);
+        let tiles = self.stream.clone_dtoh(w.count.read()?).map_err(failure)?[0];
         let t = tiles as usize;
         if t == 0 || t > MAX_TILES {
             return Ok(None);
         }
-        reserve(&self.stream, &mut w.tasks, t)?;
-        reserve(&self.stream, &mut w.trees, n * TREE_BYTES)?;
-        reserve(&self.stream, &mut w.paths, t * PATH_WORDS)?;
-        reserve(&self.stream, &mut w.extents, n * EXTENT_WORDS)?;
-        reserve(&self.stream, &mut w.relative, t * WORDS_PER_SEGMENT)?;
-        reserve(&self.stream, &mut w.counts, n)?;
-        reserve(&self.stream, &mut w.relative_ranges, t * 2)?;
-        reserve(&self.stream, &mut w.selected, t * 4)?;
+        w.tasks.reserve(t)?;
+        w.trees.reserve(n * TREE_BYTES)?;
+        w.paths.reserve(t * PATH_WORDS)?;
+        w.extents.reserve(n * EXTENT_WORDS)?;
+        w.relative.reserve(t * WORDS_PER_SEGMENT)?;
+        w.counts.reserve(n)?;
+        w.relative_ranges.reserve(t * 2)?;
+        w.selected.reserve(t * 4)?;
         self.stream
-            .memset_zeros(&mut w.selected.slice_mut(..t * 4))
+            .memset_zeros(&mut w.selected.write()?.slice_mut(..t * 4))
             .map_err(failure)?;
 
-        launch!(self,inflate_make_tile_tasks,(count,1,1),WORKGROUP_SIZE;&w.blocks,&mut w.tasks);
+        launch!(self,inflate_make_tile_tasks,(count,1,1),WORKGROUP_SIZE;w.blocks.read()?,w.tasks.write()?);
         launch!(self,inflate_prepare_tiles,(count.div_ceil(WORKGROUP_SIZE),1,1),WORKGROUP_SIZE;
-            &w.source,&w.blocks,&count,&mut w.trees);
+            w.source.read()?,w.blocks.read()?,&count,w.trees.write()?);
         launch!(self,inflate_tile_paths,(tiles,1,1),WORKGROUP_SIZE;
-            &w.source,&w.blocks,&w.trees,&w.tasks,&window,&mut w.paths);
+            w.source.read()?,w.blocks.read()?,w.trees.read()?,w.tasks.read()?,&window,w.paths.write()?);
         launch!(self,inflate_compose_segments,(count.div_ceil(WORKGROUP_SIZE),1,1),WORKGROUP_SIZE;
-            &w.blocks,&w.trees,&w.paths,&count,&limit,&mut w.extents,&mut w.relative,&mut w.counts,&mut w.relative_ranges,&mut w.selected);
+            w.blocks.read()?,w.trees.read()?,w.paths.read()?,&count,&limit,w.extents.write()?,w.relative.write()?,w.counts.write()?,w.relative_ranges.write()?,w.selected.write()?);
         Ok(Some(tiles))
     }
 
@@ -287,37 +254,35 @@ impl Indexer {
         let Some(tiles) = self.extents(w, count, end, window, limit)? else {
             return Ok(None);
         };
-        reserve(
-            &self.stream,
-            &mut w.segments,
-            MAX_SEGMENTS * WORDS_PER_SEGMENT,
-        )?;
+        w.segments.reserve(MAX_SEGMENTS * WORDS_PER_SEGMENT)?;
         let capacity = u32::try_from(MAX_SEGMENTS).map_err(failure)?;
         let token_capacity = u32::try_from((source.len() * 8).min(MAX_TOKENS)).map_err(failure)?;
-        reserve(&self.stream, &mut w.ranges, MAX_SEGMENTS * 2)?;
-        self.stream.memset_zeros(&mut w.ranges).map_err(failure)?;
+        w.ranges.reserve(MAX_SEGMENTS * 2)?;
+        self.stream
+            .memset_zeros(w.ranges.write()?)
+            .map_err(failure)?;
         if count != 0 {
-            reserve(&self.stream, &mut w.tokens, token_capacity as usize)?;
-            reserve(&self.stream, &mut w.placements, count as usize * 4)?;
+            w.tokens.reserve(token_capacity as usize)?;
+            w.placements.reserve(count as usize * 4)?;
             self.stream
-                .memset_zeros(&mut w.placements.slice_mut(..count as usize * 4))
+                .memset_zeros(&mut w.placements.write()?.slice_mut(..count as usize * 4))
                 .map_err(failure)?;
         }
         launch!(self,inflate_assemble_index,(1,1,1),1;
-            &w.source,&size,&w.blocks,&w.extents,&w.counts,&count,&limit,
-            &mut w.segments,&capacity,&mut w.placements,&mut w.info);
+            w.source.read()?,&size,w.blocks.read()?,w.extents.read()?,w.counts.read()?,&count,&limit,
+            w.segments.write()?,&capacity,w.placements.write()?,w.info.write()?);
         if count != 0 {
             launch!(self,inflate_place_segments,(count,1,1),WORKGROUP_SIZE;
-                &w.blocks,&w.relative,&w.placements,&mut w.segments,&w.info,&w.relative_ranges,&mut w.ranges);
+                w.blocks.read()?,w.relative.read()?,w.placements.read()?,w.segments.write()?,w.info.read()?,w.relative_ranges.read()?,w.ranges.write()?);
             launch!(self,inflate_emit_tokens,(tiles.div_ceil(WORKGROUP_SIZE),1,1),WORKGROUP_SIZE;
-                &w.source,&w.blocks,&w.trees,&w.tasks,&w.selected,&w.placements,
-                &tiles,&token_capacity,&mut w.tokens,&mut w.info,&window);
+                w.source.read()?,w.blocks.read()?,w.trees.read()?,w.tasks.read()?,w.selected.read()?,w.placements.read()?,
+                &tiles,&token_capacity,w.tokens.write()?,w.info.write()?,&window);
         }
-        reserve(&self.stream, &mut w.groups, MAX_SEGMENTS * 4)?;
+        w.groups.reserve(MAX_SEGMENTS * 4)?;
         let max_group = u32::try_from(MAX_BATCH_SEGMENTS).map_err(failure)?;
         launch!(self,inflate_schedule_groups,(1,1,1),1;
-            &w.segments,&mut w.info,&compression_window,&max_group,&mut w.groups);
-        let info = self.stream.clone_dtoh(&w.info).map_err(failure)?;
+            w.segments.read()?,w.info.write()?,&compression_window,&max_group,w.groups.write()?);
+        let info = self.stream.clone_dtoh(w.info.read()?).map_err(failure)?;
         if info[0] != 0 {
             return Ok(None);
         }
@@ -331,7 +296,7 @@ impl Indexer {
             Vec::new()
         } else {
             self.stream
-                .clone_dtoh(&w.groups.slice(..group_count * 4))
+                .clone_dtoh(&w.groups.read()?.slice(..group_count * 4))
                 .map_err(failure)?
         };
         let groups = validate_groups(&words, n, decoded, compression_window)?;

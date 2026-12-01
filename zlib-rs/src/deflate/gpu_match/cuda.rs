@@ -1,5 +1,3 @@
-mod resident;
-
 use super::{
     GpuBatch, GpuMatchError, GpuMatchTable, GpuTranscodeOptions, GpuTranscodeResult, InputLayout,
     MAX_MATCH, PreparedGpuInput, ResidentSchedule, WORKGROUP_SIZE,
@@ -23,21 +21,42 @@ pub(super) struct CudaBackend {
     resident: Option<Box<resident::ResidentPool>>,
 }
 
-struct Workspace {
-    input: CudaSlice<u32>,
-    aligned_input: CudaSlice<u32>,
-    predecessors: CudaSlice<u32>,
-    results: CudaSlice<u32>,
+macro_rules! scratch_set {
+    ($vis:vis struct $name:ident {
+        $(nested { $($nested:ident : $nested_ty:ty),+ $(,)? })?
+        buffers { $($field_vis:vis $field:ident : $ty:ty = $initial:expr),+ $(,)? }
+    }) => {
+        $vis struct $name {
+            $($($nested: $nested_ty,)+)?
+            $($field_vis $field: $crate::deflate::gpu_match::cuda::Scratch<$ty>),+
+        }
+        impl $name {
+            $vis fn new(stream: &Arc<CudaStream>) -> Result<Self, GpuMatchError> {
+                Ok(Self {
+                    $($($nested: <$nested_ty>::new(stream)?,)+)?
+                    $($field: $crate::deflate::gpu_match::cuda::Scratch::new(stream, $initial)?),+
+                })
+            }
+            $vis fn discard_all(&mut self) -> Result<(), GpuMatchError> {
+                let mut retirement = $crate::deflate::gpu_match::cuda::Retirement::default();
+                $($(retirement.record(self.$nested.discard_all());)+)?
+                $(retirement.record(self.$field.discard());)+
+                retirement.check()
+            }
+        }
+    };
 }
 
-impl Workspace {
-    fn new(stream: &Arc<CudaStream>) -> Result<Self, GpuMatchError> {
-        Ok(Self {
-            input: stream.alloc_zeros(1).map_err(failure)?,
-            aligned_input: stream.alloc_zeros(1).map_err(failure)?,
-            predecessors: stream.alloc_zeros(1).map_err(failure)?,
-            results: stream.alloc_zeros(1).map_err(failure)?,
-        })
+mod resident;
+
+scratch_set! {
+    struct Workspace {
+        buffers {
+            input: u32 = 1,
+            aligned_input: u32 = 1,
+            predecessors: u32 = 1,
+            results: u32 = 1,
+        }
     }
 }
 
@@ -121,12 +140,15 @@ impl<T> WorkspaceSlot<T> {
 
 /// Bind the owning context on the retirement thread, drop the allocation(s),
 /// and wait for queued frees. No extra synchronization on the success path.
-fn retire_workspace<T>(stream: &CudaStream, workspace: T) -> Result<(), GpuMatchError> {
+fn retire_workspace(
+    stream: &CudaStream,
+    discard: impl FnOnce() -> Result<(), GpuMatchError>,
+) -> Result<(), GpuMatchError> {
     let deferred = stream.context().check_err().map_err(failure);
     let bind = stream.context().bind_to_thread().map_err(failure);
-    drop(workspace);
+    let retired = discard();
     let completion = stream.synchronize().map_err(failure);
-    deferred.and(bind).and(completion)
+    deferred.and(bind).and(retired).and(completion)
 }
 
 impl Drop for CudaBackend {
@@ -137,7 +159,7 @@ impl Drop for CudaBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(workspace) = slot.idle.take() {
             slot.retirement
-                .record(retire_workspace(&self.stream, workspace));
+                .record(retire_dense_workspace(&self.stream, Some(workspace)));
         }
     }
 }
@@ -154,17 +176,99 @@ fn allocation_capacity(len: usize) -> usize {
     len.next_multiple_of((power / 8).max(1))
 }
 
-fn reserve<T: DeviceRepr + ValidAsZeroBits>(
-    stream: &Arc<CudaStream>,
-    buffer: &mut CudaSlice<T>,
-    len: usize,
-) -> Result<(), GpuMatchError> {
-    if buffer.len() < len {
-        *buffer = stream
-            .alloc_zeros(allocation_capacity(len))
-            .map_err(failure)?;
+// Every scratch allocation belongs to exactly one stream. Growth discards
+// contents: all subsequent reads are preceded by a complete write or zeroing.
+// Retire the old allocation before requesting its replacement, so queued
+// frees and allocations are ordered on the same stream. A failed growth
+// leaves the slot empty and the enclosing operation retires the workspace.
+struct Scratch<T> {
+    allocation: Option<CudaSlice<T>>,
+    retirement: Retirement,
+}
+
+impl<T: DeviceRepr + ValidAsZeroBits> Scratch<T> {
+    fn new(stream: &Arc<CudaStream>, len: usize) -> Result<Self, GpuMatchError> {
+        Ok(Self {
+            allocation: Some(stream.alloc_zeros(len).map_err(failure)?),
+            retirement: Retirement::default(),
+        })
     }
-    Ok(())
+
+    fn read(&self) -> Result<&CudaSlice<T>, GpuMatchError> {
+        self.allocation.as_ref().ok_or_else(missing_scratch)
+    }
+
+    fn write(&mut self) -> Result<&mut CudaSlice<T>, GpuMatchError> {
+        self.allocation.as_mut().ok_or_else(missing_scratch)
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "the scratch owner retains an uninitialized allocation until zeroing succeeds"
+    )]
+    fn reserve(&mut self, len: usize) -> Result<(), GpuMatchError> {
+        let buffer = self.read()?;
+        if buffer.len() >= len {
+            return Ok(());
+        }
+        let capacity = allocation_capacity(len.max(1));
+        let stream = Arc::clone(buffer.stream());
+        self.discard()?;
+        // SAFETY: this new allocation is immediately installed in the
+        // exclusive owner, then zeroed on its own stream before any use.
+        // If zeroing fails, the enclosing lease retires the allocation.
+        self.allocation = Some(unsafe { stream.alloc(capacity) }.map_err(failure)?);
+        stream.memset_zeros(self.write()?).map_err(failure)
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "fallible retirement of exclusively stream-owned CUDA allocations"
+    )]
+    fn discard(&mut self) -> Result<(), GpuMatchError> {
+        self.retirement.check()?;
+        let Some(buffer) = self.allocation.as_ref() else {
+            return Ok(());
+        };
+        let stream = Arc::clone(buffer.stream());
+        stream.context().bind_to_thread().map_err(failure)?;
+        let asynchronous = stream.context().has_async_alloc();
+        if !asynchronous {
+            stream.synchronize().map_err(failure)?;
+        }
+        let Some(buffer) = self.allocation.take() else {
+            return Ok(());
+        };
+        let pointer = buffer.leak();
+        // SAFETY: leak transfers sole ownership of the original allocation.
+        // Event tracking is disabled in this private backend; all uses and
+        // allocation/free commands are on its original stream. Synchronous
+        // allocations were synchronized above. Neither path retries a failed
+        // free, whose completion cannot be inferred from its error.
+        let result = unsafe {
+            if asynchronous {
+                cudarc::driver::result::free_async(pointer, stream.cu_stream())
+            } else {
+                cudarc::driver::result::free_sync(pointer)
+            }
+        }
+        .map_err(failure);
+        self.retirement.record(result);
+        self.retirement.check()
+    }
+}
+
+fn missing_scratch() -> GpuMatchError {
+    GpuMatchError::Message("CUDA scratch allocation is absent".into())
+}
+
+fn retire_dense_workspace(
+    stream: &CudaStream,
+    workspace: Option<Workspace>,
+) -> Result<(), GpuMatchError> {
+    retire_workspace(stream, move || {
+        workspace.map_or(Ok(()), |mut workspace| workspace.discard_all())
+    })
 }
 
 impl CudaBackend {
@@ -286,7 +390,7 @@ impl CudaBackend {
                 }
                 Ok(())
             },
-            |workspace| retire_workspace(&self.stream, workspace),
+            |workspace| retire_dense_workspace(&self.stream, workspace),
         )
     }
 
@@ -300,18 +404,14 @@ impl CudaBackend {
         input: &PreparedGpuInput,
     ) -> Result<GpuMatchTable, GpuMatchError> {
         let len = input.input_len as usize;
-        reserve(&self.stream, &mut workspace.input, input.input_words.len())?;
-        reserve(
-            &self.stream,
-            &mut workspace.predecessors,
-            input.predecessors.len(),
-        )?;
-        reserve(&self.stream, &mut workspace.results, len)?;
+        workspace.input.reserve(input.input_words.len())?;
+        workspace.predecessors.reserve(input.predecessors.len())?;
+        workspace.results.reserve(len)?;
         self.stream
-            .memcpy_htod(&input.input_words, &mut workspace.input)
+            .memcpy_htod(&input.input_words, workspace.input.write()?)
             .map_err(failure)?;
         self.stream
-            .memcpy_htod(&input.predecessors, &mut workspace.predecessors)
+            .memcpy_htod(&input.predecessors, workspace.predecessors.write()?)
             .map_err(failure)?;
         let [size, distance, cooperative, budget] = input.params;
         let geometry = LaunchConfig {
@@ -320,23 +420,23 @@ impl CudaBackend {
             shared_mem_bytes: 0,
         };
         let (function, input_buffer) = match input.input_layout {
-            InputLayout::Packed => (&self.packed, &workspace.input),
+            InputLayout::Packed => (&self.packed, workspace.input.read()?),
             InputLayout::Aligned => {
-                reserve(&self.stream, &mut workspace.aligned_input, len)?;
+                workspace.aligned_input.reserve(len)?;
                 let mut expand = self.stream.launch_builder(&self.expand);
-                expand.arg(&workspace.input);
-                expand.arg(&mut workspace.aligned_input);
+                expand.arg(workspace.input.read()?);
+                expand.arg(workspace.aligned_input.write()?);
                 expand.arg(&size);
                 // SAFETY: packed input has ceil(size/4) words; the expansion
                 // writes one aligned word for each position, padding its tail.
                 unsafe { expand.launch(geometry) }.map_err(failure)?;
-                (&self.aligned, &workspace.aligned_input)
+                (&self.aligned, workspace.aligned_input.read()?)
             }
         };
         let mut launch = self.stream.launch_builder(function);
         launch.arg(input_buffer);
-        launch.arg(&workspace.predecessors);
-        launch.arg(&mut workspace.results);
+        launch.arg(workspace.predecessors.read()?);
+        launch.arg(workspace.results.write()?);
         launch.arg(&size);
         launch.arg(&distance);
         launch.arg(&cooperative);
@@ -350,7 +450,7 @@ impl CudaBackend {
         unsafe { launch.launch(geometry) }.map_err(failure)?;
         let entries = self
             .stream
-            .clone_dtoh(&workspace.results.slice(..len))
+            .clone_dtoh(&workspace.results.read()?.slice(..len))
             .map_err(failure)?;
         GpuMatchTable::from_device_entries(entries, size, distance)
     }
@@ -423,12 +523,12 @@ mod tests {
             |workspace| {
                 // A real allocation and zeroing are queued before the injected
                 // host error. Retirement must complete the queued frees.
-                reserve(&backend.stream, &mut workspace.results, 1 << 20)?;
+                workspace.results.reserve(1 << 20)?;
                 Err::<(), _>(GpuMatchError::Message(
                     "injected device operation failure".into(),
                 ))
             },
-            |workspace| retire_workspace(&backend.stream, workspace),
+            |workspace| retire_dense_workspace(&backend.stream, workspace),
         );
         assert!(result.is_err());
         assert!(slot.idle.is_none());
