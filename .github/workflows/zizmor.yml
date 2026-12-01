@@ -27,3 +27,15 @@ jobs:
 
       - name: Run zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+
+  merge-gate:
+    name: Zlib workflow security merge gate
+    needs: [zizmor]
+    if: ${{ always() }}
+    permissions:
+      contents: read
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
+    with:
+      needs-json: ${{ toJSON(needs) }}
+      expected-results: |
+        [["zizmor","success"]]
