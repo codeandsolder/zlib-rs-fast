@@ -6983,7 +6983,7 @@ mod test {
     }
 
     #[test]
-    fn from_stream_mut() -> Result<(), ReturnCode> {
+    fn from_stream_mut() {
         // SAFETY: the accessor explicitly checks for null before reading the stream.
         assert!(unsafe { DeflateStream::from_stream_mut(core::ptr::null_mut()) }.is_none());
 
@@ -7002,7 +7002,6 @@ mod test {
         assert!(unsafe { DeflateStream::from_stream_mut(&raw mut raw) }.is_some());
         // SAFETY: the fixture owns the live raw shell; its typed borrow has ended.
         assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::Ok);
-        Ok(())
     }
 
     #[cfg(feature = "c-allocator")]
@@ -7592,7 +7591,7 @@ mod test {
     }
 
     #[test]
-    fn end_leaves_null_abi_state_pointer() -> Result<(), ReturnCode> {
+    fn end_leaves_null_abi_state_pointer() {
         let mut raw = z_stream::default();
         assert_eq!(
             // SAFETY: this fresh stream uses live allocator callbacks.
@@ -7606,8 +7605,6 @@ mod test {
             assert_eq!(end_abi(&raw mut raw), ReturnCode::StreamError);
             assert!(raw.state.is_null());
         }
-
-        Ok(())
     }
 
     #[test]

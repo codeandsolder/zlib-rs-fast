@@ -7,7 +7,7 @@ use core::{
 /// can store null; a typed stream can only be constructed after validation.
 /// References to the separately allocated state are confined to each borrow.
 #[repr(transparent)]
-pub(crate) struct StatePtr<T>(NonNull<T>);
+pub struct StatePtr<T>(NonNull<T>);
 
 impl<T> StatePtr<T> {
     /// # Safety

@@ -124,10 +124,10 @@ pub(crate) unsafe fn checked_state(stream: *const z_stream, expected: CodecKind)
 /// destructor or allocator callback runs. The shell's caller fields remain
 /// unchanged; only the raw state pointer becomes null.
 /// # Safety
-/// The pointer must satisfy checked_state's contract and be exclusively
+/// The pointer must satisfy `checked_state`'s contract and be exclusively
 /// accessible C shell storage, not a Rust-owned typed stream. S must be the
 /// matching typed stream representation for expected, with the proven ABI
-/// layout and MaybeUninit caller cursors. All library-owned fields must be
+/// layout and `MaybeUninit` caller cursors. All library-owned fields must be
 /// initialized. No typed view may remain live across this ownership transfer.
 pub(crate) unsafe fn take_abi_stream<S>(raw: *mut z_stream, expected: CodecKind) -> Option<S> {
     // SAFETY: the caller guarantees the raw shell and live state contract.

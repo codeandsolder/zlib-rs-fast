@@ -3514,7 +3514,7 @@ pub unsafe fn end_abi(raw: *mut z_stream) -> ReturnCode {
 
 /// End a raw callback inflater without releasing the caller's history window.
 /// # Safety
-/// Same raw C shell contract as [end_abi]; a live callback window must remain
+/// Same raw C shell contract as [`end_abi`]; a live callback window must remain
 /// valid until the operation completes.
 #[cfg(any(test, feature = "__internal-api"))]
 pub unsafe fn back_end_abi(raw: *mut z_stream) -> ReturnCode {
@@ -3523,7 +3523,7 @@ pub unsafe fn back_end_abi(raw: *mut z_stream) -> ReturnCode {
 }
 
 /// # Safety
-/// The caller must uphold end_abi's raw shell contract and pass an inflate kind.
+/// The caller must uphold `end_abi`'s raw shell contract and pass an inflate kind.
 unsafe fn end_abi_kind(raw: *mut z_stream, kind: CodecKind) -> ReturnCode {
     // SAFETY: both inflate kinds use the verified InflateStream ABI layout.
     let Some(owner) = (unsafe { crate::c_api::take_abi_stream::<InflateStream<'_>>(raw, kind) })
@@ -4751,7 +4751,7 @@ mod tests {
     }
 
     #[test]
-    fn end_leaves_null_abi_state_pointer() -> Result<(), ReturnCode> {
+    fn end_leaves_null_abi_state_pointer() {
         let mut raw = z_stream::default();
         assert_eq!(
             // SAFETY: this fresh stream uses live allocator callbacks.
@@ -4761,8 +4761,6 @@ mod tests {
         end_and_assert_detached(&mut raw);
         // SAFETY: the raw shell remains initialized, with its state detached.
         assert_eq!(unsafe { end_abi(&raw mut raw) }, ReturnCode::StreamError);
-
-        Ok(())
     }
 
     #[test]
