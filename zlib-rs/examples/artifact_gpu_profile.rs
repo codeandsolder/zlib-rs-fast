@@ -5,7 +5,7 @@
 mod anchor;
 #[cfg(all(feature = "cuda", feature = "parallel"))]
 mod experiment {
-    use super::anchor::AnchorIndex;
+    use super::anchor::{AnchorIndex, BatchAnchors};
     use std::{collections::HashMap, error::Error, fs, num::NonZeroUsize, time::Instant};
     use zlib_rs::{
         BatchCodec, BatchJob, DeflateConfig, GpuMatchSearcher, InflateConfig, ReturnCode,
@@ -121,8 +121,41 @@ mod experiment {
                 .count()
     }
 
+    fn aligned_delta(base: &[u8], target: &[u8]) -> Result<(Vec<u8>, usize)> {
+        let limit = base.len().min(target.len());
+        let mut pos = 0;
+        let mut literal = 0;
+        let mut copied = 0;
+        let mut output = Vec::new();
+        while pos < limit {
+            let n = common_prefix(&base[pos..limit], &target[pos..limit]);
+            if n >= 32 {
+                emit_add(&mut output, &target[literal..pos])?;
+                emit_copy(&mut output, pos, n)?;
+                copied += n;
+                pos += n;
+                literal = pos;
+            } else {
+                pos += n.max(1);
+            }
+        }
+        emit_add(&mut output, &target[literal..])?;
+        Ok((output, copied))
+    }
+
     fn anchor_delta(base: &[u8], target: &[u8], index: &AnchorIndex) -> Result<(Vec<u8>, usize)> {
         let candidates = index.candidates(target)?;
+        delta_from_candidates(base, target, &candidates)
+    }
+
+    fn delta_from_candidates(
+        base: &[u8],
+        target: &[u8],
+        candidates: &[u32],
+    ) -> Result<(Vec<u8>, usize)> {
+        if candidates.len() != 2 * target.len().div_ceil(32) {
+            return Err("candidate count mismatch".into());
+        }
         let mut output = Vec::new();
         let mut pos = 0;
         let mut copied = 0;
@@ -210,14 +243,20 @@ mod experiment {
             .collect()
     }
 
-    fn measure(
+    struct Measurement {
+        parts: Vec<Vec<u8>>,
+        stored: Vec<usize>,
+        encode_ms: f64,
+        decode_ms: f64,
+    }
+
+    fn measure_parts(
         pool: &BatchCodec,
         gpu: Option<&GpuMatchSearcher>,
-        payload: &[u8],
+        parts: &[&[u8]],
         level: i32,
         budget: u32,
-    ) -> Result<(Vec<u8>, usize, f64, f64)> {
-        let parts: Vec<_> = payload.chunks(MEMBER).collect();
+    ) -> Result<Measurement> {
         let mut encoded = vec![Vec::new(); parts.len()];
         let start = Instant::now();
         let mut jobs = parts
@@ -241,13 +280,13 @@ mod experiment {
             return Err("encode failed".into());
         }
         // Per-member framing: compressed and decoded lengths (u32 each).
-        let stored = encoded.iter().map(|p| p.len() + 8).sum();
+        let stored = encoded.iter().map(|p| p.len() + 8).collect();
         let start = Instant::now();
         let mut decoded = vec![Vec::new(); parts.len()];
         if let Some(gpu) = gpu {
             let mut tasks: Vec<_> = encoded
                 .iter()
-                .zip(&parts)
+                .zip(parts)
                 .zip(&mut decoded)
                 .map(|((source, part), out)| (source, part.len(), out, None))
                 .collect();
@@ -265,7 +304,7 @@ mod experiment {
         } else {
             let mut jobs = encoded
                 .iter()
-                .zip(&parts)
+                .zip(parts)
                 .zip(&mut decoded)
                 .map(|((source, p), out)| BatchJob::with_vec(source, out, p.len()))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -279,7 +318,7 @@ mod experiment {
         }
         let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
         if gpu.is_some() {
-            for (source, part) in encoded.iter().zip(&parts) {
+            for (source, part) in encoded.iter().zip(parts) {
                 let mut reference = vec![0; part.len()];
                 let (written, code) =
                     zlib_rs::decompress_slice(&mut reference, source, InflateConfig::default());
@@ -288,14 +327,211 @@ mod experiment {
                 }
             }
         }
-        let restored = decoded.concat();
-        if restored != payload {
+        if decoded
+            .iter()
+            .zip(parts)
+            .any(|(actual, expected)| actual != expected)
+        {
             return Err("codec roundtrip mismatch".into());
         }
-        Ok((restored, stored, encode_ms, decode_ms))
+        Ok(Measurement {
+            parts: decoded,
+            stored,
+            encode_ms,
+            decode_ms,
+        })
+    }
+
+    fn measure(
+        pool: &BatchCodec,
+        gpu: Option<&GpuMatchSearcher>,
+        payload: &[u8],
+        level: i32,
+        budget: u32,
+    ) -> Result<(Vec<u8>, usize, f64, f64)> {
+        let parts: Vec<_> = payload.chunks(MEMBER).collect();
+        let m = measure_parts(pool, gpu, &parts, level, budget)?;
+        Ok((
+            m.parts.concat(),
+            m.stored.iter().sum(),
+            m.encode_ms,
+            m.decode_ms,
+        ))
+    }
+
+    struct Pair {
+        base: Vec<u8>,
+        target: Vec<u8>,
+        existing: usize,
+    }
+
+    #[derive(Default)]
+    struct Totals {
+        raw: usize,
+        copied: usize,
+        stored: usize,
+        existing: usize,
+        chosen: usize,
+        prepare: f64,
+        encode: f64,
+        decode: f64,
+        restore: f64,
+        wins: usize,
+        jobs: usize,
+    }
+
+    fn run_corpus() -> Result<()> {
+        let mut args = std::env::args().skip(2);
+        let manifest = fs::read_to_string(args.next().ok_or("manifest")?)?;
+        let workers: NonZeroUsize = args.next().ok_or("workers")?.parse()?;
+        let level: i32 = args.next().ok_or("level")?.parse()?;
+        let budget: u32 = args.next().ok_or("budget")?.parse()?;
+        let backend = args.next().ok_or("cpu+cuda:0 or cuda:0")?;
+        let rounds: usize = args.next().ok_or("rounds")?.parse()?;
+        let profiles = args
+            .next()
+            .unwrap_or_else(|| "full,cdc-small,gpu-hash8".into());
+        let pool = BatchCodec::new(workers)?;
+        let mut pairs = Vec::new();
+        for row in manifest.lines() {
+            let mut fields = row.split('\t');
+            let base = fs::read(fields.next().ok_or("base")?)?;
+            let target = fs::read(fields.next().ok_or("target")?)?;
+            let existing = fields.next().ok_or("existing size")?.parse()?;
+            pairs.push(Pair {
+                base,
+                target,
+                existing,
+            });
+        }
+        let init = Instant::now();
+        let gpu = if backend.starts_with("cpu+") {
+            None
+        } else {
+            Some(GpuMatchSearcher::new(Some(&backend))?)
+        };
+        let ordinal = backend
+            .strip_prefix("cpu+")
+            .unwrap_or(&backend)
+            .strip_prefix("cuda:")
+            .ok_or("CUDA backend required")?
+            .parse::<usize>()?;
+        i32::try_from(ordinal)?;
+        let anchors = BatchAnchors::new(ordinal)?;
+        eprintln!(
+            "corpus pairs={} init_ms={:.3}",
+            pairs.len(),
+            init.elapsed().as_secs_f64() * 1000.0
+        );
+        // Keep the entire batch's base+target arena below 24 MiB. The
+        // sampled corpus is small enough to hold raw inputs in host memory.
+        let mut batches = Vec::new();
+        let mut start = 0;
+        while start < pairs.len() {
+            let mut end = start;
+            let mut bytes = 0;
+            while end < pairs.len() {
+                let p = &pairs[end];
+                let size = p.base.len() + p.target.len();
+                if end > start && bytes + size > 24 * 1024 * 1024 {
+                    break;
+                }
+                bytes += size;
+                end += 1;
+            }
+            batches.push(start..end);
+            start = end;
+        }
+        println!(
+            "backend,level,budget,workers,profile,round,pairs,batches,raw_bytes,existing_zstd_bytes,exact_copy_bytes,stored_bytes,choose_smaller_bytes,wins_vs_zstd,prepare_ms,encode_ms,decode_ms,restore_ms"
+        );
+        for round in 0..rounds {
+            for profile in profiles.split(',') {
+                let mut total = Totals::default();
+                for range in &batches {
+                    let group = &pairs[range.clone()];
+                    let t = Instant::now();
+                    let inputs: Vec<_> = group
+                        .iter()
+                        .map(|p| (p.base.as_slice(), p.target.as_slice()))
+                        .collect();
+                    let candidates = match profile {
+                        "gpu-hash8" => Some(anchors.candidates(&inputs, 3)?),
+                        "gpu-hash4" => Some(anchors.candidates(&inputs, 2)?),
+                        "full" | "cdc-small" => None,
+                        _ => return Err("unknown batch profile".into()),
+                    };
+                    let payloads = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (base, target))| {
+                            if let Some(ref candidates) = candidates {
+                                delta_from_candidates(base, target, &candidates[i])
+                            } else if profile == "cdc-small" {
+                                delta(base, target, 256, 4096, 1023)
+                            } else {
+                                Ok((target.to_vec(), 0))
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut parts = Vec::new();
+                    let mut spans = Vec::new();
+                    for (payload, _) in &payloads {
+                        let start = parts.len();
+                        parts.extend(payload.chunks(MEMBER));
+                        spans.push(start..parts.len());
+                    }
+                    total.prepare += t.elapsed().as_secs_f64() * 1000.0;
+                    let m = measure_parts(&pool, gpu.as_ref(), &parts, level, budget)?;
+                    total.encode += m.encode_ms;
+                    total.decode += m.decode_ms;
+                    let t = Instant::now();
+                    for ((pair, (_, copied)), span) in group.iter().zip(&payloads).zip(spans) {
+                        let payload = m.parts[span.clone()].concat();
+                        let actual = if profile == "full" {
+                            payload
+                        } else {
+                            restore(&pair.base, &payload, pair.target.len())?
+                        };
+                        if actual != pair.target {
+                            return Err("corpus restore mismatch".into());
+                        }
+                        let stored = m.stored[span].iter().sum::<usize>()
+                            + if profile == "full" { 8 } else { 40 };
+                        total.raw += pair.target.len();
+                        total.existing += pair.existing;
+                        total.copied += copied;
+                        total.stored += stored;
+                        total.chosen += stored.min(pair.existing);
+                        total.wins += usize::from(stored < pair.existing);
+                        total.jobs += 1;
+                    }
+                    total.restore += t.elapsed().as_secs_f64() * 1000.0;
+                }
+                println!(
+                    "{backend},{level},{budget},{workers},{profile},{round},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3}",
+                    total.jobs,
+                    batches.len(),
+                    total.raw,
+                    total.existing,
+                    total.copied,
+                    total.stored,
+                    total.chosen,
+                    total.wins,
+                    total.prepare,
+                    total.encode,
+                    total.decode,
+                    total.restore
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn run() -> Result<()> {
+        if std::env::args().nth(1).as_deref() == Some("--batch") {
+            return run_corpus();
+        }
         let mut args = std::env::args().skip(1);
         let base = fs::read(args.next().ok_or("base path")?)?;
         let target = fs::read(args.next().ok_or("target path")?)?;
@@ -320,17 +556,23 @@ mod experiment {
             base.len(),
             target.len()
         );
-        let anchor = if profiles.split(',').any(|p| p == "gpu-anchor") {
+        let mut anchors = HashMap::new();
+        for profile in profiles.split(',') {
+            let bits = match profile {
+                "gpu-anchor" => 0,
+                "gpu-hash8" => 3,
+                "gpu-hash4" => 2,
+                _ => continue,
+            };
             let ordinal = backend
                 .strip_prefix("cpu+")
                 .unwrap_or(&backend)
                 .strip_prefix("cuda:")
-                .ok_or("gpu-anchor requires CUDA")?
-                .parse()?;
-            Some(AnchorIndex::new(&base, ordinal)?)
-        } else {
-            None
-        };
+                .ok_or("gpu anchor requires CUDA")?
+                .parse::<usize>()?;
+            i32::try_from(ordinal)?;
+            anchors.insert(profile, AnchorIndex::new(&base, ordinal, bits)?);
+        }
         println!(
             "backend,level,budget,workers,profile,round,raw_bytes,payload_bytes,exact_copy_bytes,stored_bytes,prepare_ms,encode_ms,decode_ms,restore_ms"
         );
@@ -341,9 +583,10 @@ mod experiment {
                     "xor" => (xor(&base, &target), 0),
                     "cdc" => delta(&base, &target, 4096, 65536, 16383)?,
                     "cdc-small" => delta(&base, &target, 256, 4096, 1023)?,
-                    "gpu-anchor" => {
-                        anchor_delta(&base, &target, anchor.as_ref().ok_or("missing index")?)?
+                    "gpu-anchor" | "gpu-hash8" | "gpu-hash4" => {
+                        anchor_delta(&base, &target, anchors.get(profile).ok_or("missing index")?)?
                     }
+                    "aligned" => aligned_delta(&base, &target)?,
                     "full" => (target.clone(), 0),
                     _ => return Err("unknown profile".into()),
                 };
@@ -353,7 +596,9 @@ mod experiment {
                 let start = Instant::now();
                 let restored = match profile {
                     "xor" => xor(&base, &decoded),
-                    "cdc" | "cdc-small" | "gpu-anchor" => restore(&base, &decoded, target.len())?,
+                    "cdc" | "cdc-small" | "gpu-anchor" | "gpu-hash8" | "gpu-hash4" | "aligned" => {
+                        restore(&base, &decoded, target.len())?
+                    }
                     _ => decoded,
                 };
                 let restore = start.elapsed().as_secs_f64() * 1000.0;

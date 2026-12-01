@@ -1,0 +1,9 @@
+backend=cpu+cuda:0 init_ms=0.000 base=28684872 target=28824504
+anchor_init bits=3 compile_ms=319.049 base_upload_alloc_ms=19.023 index_ms=21.919 table_bytes=67108864
+anchor_init bits=2 compile_ms=18.714 base_upload_alloc_ms=13.475 index_ms=42.763 table_bytes=134217728
+anchor_query bits=3 target_upload_alloc_ms=9.553 kernel_ms=15.586 readback_ms=3.269 result_bytes=7206128
+anchor_query bits=2 target_upload_alloc_ms=9.104 kernel_ms=27.384 readback_ms=3.553 result_bytes=7206128
+anchor_query bits=3 target_upload_alloc_ms=9.075 kernel_ms=16.859 readback_ms=2.337 result_bytes=7206128
+anchor_query bits=2 target_upload_alloc_ms=9.092 kernel_ms=27.518 readback_ms=3.172 result_bytes=7206128
+anchor_query bits=3 target_upload_alloc_ms=9.094 kernel_ms=17.478 readback_ms=2.337 result_bytes=7206128
+anchor_query bits=2 target_upload_alloc_ms=9.387 kernel_ms=29.423 readback_ms=3.189 result_bytes=7206128

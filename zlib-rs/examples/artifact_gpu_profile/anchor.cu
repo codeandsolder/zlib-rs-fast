@@ -26,24 +26,25 @@ __device__ __forceinline__ u32 length(const unsigned char* a, const unsigned cha
     while (n < max && a[n] == b[n]) ++n;
     return n;
 }
-extern "C" __global__ void index_base(const unsigned char* base, u32 size, u64* table, u32 mask) {
-    u32 pos = (blockIdx.x * blockDim.x + threadIdx.x) * STRIDE;
+__device__ __forceinline__ void index_position(const unsigned char* base, u32 size, u64* table, u32 mask, u32 bits, u32 position) {
+    u32 pos = position * (bits ? 1 : STRIDE);
     if (pos >= size || size-pos < 16) return;
     u32 h = fingerprint(base + pos);
+    if (bits && (h & ((1u << bits)-1))) return;
+    u32 bucket = h >> bits;
     u64 entry = (u64(h) << 32) | (pos + 1);
     u32 duplicates = 0;
     for (u32 probe=0; probe<PROBES; ++probe) {
-        u64 old = atomicCAS(table + ((h+probe)&mask), 0ull, entry);
+        u64 old = atomicCAS(table + ((bucket+probe)&mask), 0ull, entry);
         if (!old) return;
         if (u32(old >> 32) == h && equal16(base+pos, base+u32(old)-1)) {
             if (++duplicates == 2) return;
         }
     }
 }
-extern "C" __global__ void query_base(const unsigned char* base, u32 base_size,
+__device__ __forceinline__ void query_position(const unsigned char* base, u32 base_size,
                                       const unsigned char* target, u32 target_size,
-                                      const u64* table, u32 mask, u32* output) {
-    u32 pos = blockIdx.x * blockDim.x + threadIdx.x;
+                                      const u64* table, u32 mask, u32 bits, u32* output, u32 pos) {
     u32 lane = threadIdx.x & 31;
     u32 tile = pos / 32;
     // All threads in a warp participate, including the final partial tile.
@@ -69,8 +70,9 @@ extern "C" __global__ void query_base(const unsigned char* base, u32 base_size,
         }
         if (best < SPAN) {
             u32 h = fingerprint(target+pos);
-            for (u32 probe=0; probe<PROBES; ++probe) {
-                u64 entry = table[(h+probe)&mask];
+            u32 bucket = h >> bits;
+            for (u32 probe=0; probe<PROBES && !(h & ((1u << bits)-1)); ++probe) {
+                u64 entry = table[(bucket+probe)&mask];
                 if (!entry) break;
                 if (u32(entry >> 32) != h) continue;
                 u32 offset = u32(entry)-1;
@@ -93,4 +95,28 @@ extern "C" __global__ void query_base(const unsigned char* base, u32 base_size,
         output[2*tile] = source;
         output[2*tile+1] = rank ? ((rank >> 5) << 5) | (31-(rank&31)) : 0;
     }
+}
+
+// A batch descriptor holds the four disjoint arena ranges:
+// base byte offset/length, target byte offset/length, table word
+// offset/mask, candidate word offset. Each block task is (job, position).
+extern "C" __global__ void index_base(const unsigned char* base, u32 size, u64* table, u32 mask, u32 bits) {
+    index_position(base,size,table,mask,bits,blockIdx.x*blockDim.x+threadIdx.x);
+}
+extern "C" __global__ void query_base(const unsigned char* base, u32 base_size,
+                                      const unsigned char* target, u32 target_size,
+                                      const u64* table, u32 mask, u32 bits, u32* output) {
+    query_position(base,base_size,target,target_size,table,mask,bits,output,blockIdx.x*blockDim.x+threadIdx.x);
+}
+extern "C" __global__ void index_batch(const unsigned char* base, u64* table, const u32* jobs,
+                                     const u32* tasks, u32 bits) {
+    const u32* job = jobs + 7* tasks[2*blockIdx.x];
+    index_position(base+job[0],job[1],table+job[4],job[5],bits,tasks[2*blockIdx.x+1]+threadIdx.x);
+}
+extern "C" __global__ void query_batch(const unsigned char* base, const unsigned char* target,
+                                     const u64* table, const u32* jobs, const u32* tasks,
+                                     u32 bits, u32* output) {
+    const u32* job = jobs + 7*tasks[2*blockIdx.x];
+    query_position(base+job[0],job[1],target+job[2],job[3],table+job[4],job[5],bits,
+                   output+job[6],tasks[2*blockIdx.x+1]+threadIdx.x);
 }

@@ -1,0 +1,7 @@
+backend,level,budget,workers,profile,round,raw_bytes,payload_bytes,exact_copy_bytes,stored_bytes,prepare_ms,encode_ms,decode_ms,restore_ms
+cuda:0,6,32,4,full,0,2464,2464,0,1140,0.001,7.320,1.965,0.000
+cuda:0,6,32,4,gpu-hash8,0,2464,2028,584,1061,0.188,2.383,1.134,0.001
+cuda:0,6,32,4,full,1,2464,2464,0,1140,0.001,2.360,1.056,0.000
+cuda:0,6,32,4,gpu-hash8,1,2464,2028,584,1061,0.186,2.291,1.032,0.002
+cuda:0,6,32,4,full,2,2464,2464,0,1140,0.001,2.290,1.009,0.000
+cuda:0,6,32,4,gpu-hash8,2,2464,2028,584,1061,0.344,1.683,0.966,0.001

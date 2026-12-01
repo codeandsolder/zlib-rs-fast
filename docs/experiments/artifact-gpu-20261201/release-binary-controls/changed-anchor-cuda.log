@@ -1,0 +1,5 @@
+backend=cuda:0 init_ms=420.732 base=24209864 target=23872568
+anchor_init compile_ms=27.522 base_upload_alloc_ms=19.723 index_ms=9.521 table_bytes=33554432
+anchor_query target_upload_alloc_ms=8.126 kernel_ms=71.444 readback_ms=3.180 result_bytes=5968144
+anchor_query target_upload_alloc_ms=7.589 kernel_ms=71.450 readback_ms=1.905 result_bytes=5968144
+anchor_query target_upload_alloc_ms=7.607 kernel_ms=71.368 readback_ms=1.904 result_bytes=5968144

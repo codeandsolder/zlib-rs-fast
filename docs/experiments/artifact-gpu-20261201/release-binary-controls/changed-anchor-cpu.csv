@@ -1,0 +1,4 @@
+backend,level,budget,workers,profile,round,raw_bytes,payload_bytes,exact_copy_bytes,stored_bytes,prepare_ms,encode_ms,decode_ms,restore_ms
+cpu+cuda:0,6,32,4,gpu-anchor,0,23872568,8202666,17483778,4114983,114.720,65.986,9.896,11.279
+cpu+cuda:0,6,32,4,gpu-anchor,1,23872568,8202666,17483778,4114983,108.924,68.628,9.659,11.639
+cpu+cuda:0,6,32,4,gpu-anchor,2,23872568,8202666,17483778,4114983,114.985,75.951,10.152,11.316
