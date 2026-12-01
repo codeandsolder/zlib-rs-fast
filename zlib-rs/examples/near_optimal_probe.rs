@@ -1,7 +1,8 @@
 use std::{env, fs, path::Path};
 
-use zlib_rs::deflate::compress_slice_near_optimal;
-use zlib_rs::{compress_bound, compress_slice, DeflateConfig, ReturnCode};
+use zlib_rs::{
+    compress_bound, compress_slice, compress_slice_near_optimal, DeflateConfig, ReturnCode,
+};
 
 /// Produce the exact signed byte delta and a percentage rounded to five
 /// decimal places. Integer arithmetic avoids losing precision above 2^53.

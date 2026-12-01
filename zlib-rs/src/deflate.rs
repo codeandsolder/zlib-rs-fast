@@ -28,11 +28,7 @@ mod gpu_match;
 mod hash_calc;
 mod longest_match;
 mod match_compare;
-#[cfg(any(
-    test,
-    feature = "near-optimal",
-    all(feature = "__internal-api", feature = "rust-allocator")
-))]
+#[cfg(any(test, feature = "near-optimal"))]
 mod near_optimal;
 mod pending;
 mod slide_hash;
@@ -1255,6 +1251,7 @@ enum HashHistoryReset {
     Full,
     /// Only a private fixed-config complete-stream batch owner may use
     /// this mode; no dictionary, caller flush or parameter changes.
+    #[cfg(feature = "std")]
     Independent(usize),
 }
 
@@ -1333,50 +1330,16 @@ fn lm_init(state: &mut State, config: algorithm::LevelConfig, history: HashHisto
     state.ins_h = 0;
 }
 
-/// Reconstruct every bucket that could have been populated by a short
-/// complete-stream batch job. With no window slide, all inserted probes
-/// remain in the initialized window. Clearing a superset of touched buckets
-/// is equivalent to clearing the whole head array.
+/// Clear hash history according to the stream owner’s provenance.
 fn clear_hash_history(state: &mut State<'_>, history: HashHistoryReset) {
-    const MAX_SPARSE_RESET_BYTES: usize = 512;
     match history {
         HashHistoryReset::Fresh => {
             debug_assert!(state.head.as_slice().iter().all(|&head| head == 0));
-            return;
         }
-        // Stored jobs never populate hash heads. The fixed-config owner
-        // cannot switch to a compressed level.
-        HashHistoryReset::Independent(_) if state.level == 0 => return,
-        HashHistoryReset::Independent(len)
-            if len <= MAX_SPARSE_RESET_BYTES && len < state.w_size + state.max_dist() => {}
-        HashHistoryReset::Full | HashHistoryReset::Independent(_) => {
-            state.head.as_mut_slice().fill(0);
-            return;
-        }
+        HashHistoryReset::Full => state.head.as_mut_slice().fill(0),
+        #[cfg(feature = "std")]
+        HashHistoryReset::Independent(len) => batch::clear_independent_hash_history(state, len),
     }
-    let window = state.window.filled();
-    let head = state.head.as_mut_slice();
-    match state.hash_calc_variant {
-        HashCalcVariant::Standard => {
-            for bytes in window.windows(4) {
-                let value = hash_calc::StandardHashCalc::first_four_bytes(bytes);
-                let hash = hash_calc::StandardHashCalc::update_hash(0, value) as usize;
-                head[hash] = 0;
-            }
-        }
-        HashCalcVariant::Roll => {
-            // The 15-bit recurrence shifts by five each byte, so three
-            // bytes determine a rolling bucket regardless of older bytes.
-            for bytes in window.windows(3) {
-                let prefix =
-                    hash_calc::RollHashCalc::update_hash(u32::from(bytes[0]), u32::from(bytes[1]));
-                let hash =
-                    hash_calc::RollHashCalc::update_hash(prefix, u32::from(bytes[2])) as usize;
-                head[hash] = 0;
-            }
-        }
-    }
-    debug_assert!(head.iter().all(|&entry| entry == 0));
 }
 
 const fn lm_set_level(state: &mut State, level: i8, config: algorithm::LevelConfig) {
@@ -2248,6 +2211,7 @@ impl<'a> State<'a> {
 
     /// Tally a match found by a complete-buffer matcher that can safely use the entire configured
     /// DEFLATE history window rather than the streaming matchfinder's lookahead-reserved limit.
+    #[cfg(any(test, feature = "near-optimal"))]
     #[inline]
     pub(crate) fn tally_dist_full_window(&mut self, dist: usize, len: usize) -> bool {
         let max_distance = self.w_mask() + 1;
@@ -3715,11 +3679,7 @@ pub fn drain_pending_output(state: &mut State<'_>, output: &mut OutputCursor) ->
 
 /// Drain all complete bytes currently produced by the complete-buffer near-optimal path while
 /// preserving any sub-byte DEFLATE prefix for the next block.
-#[cfg(any(
-    test,
-    feature = "near-optimal",
-    all(feature = "__internal-api", feature = "rust-allocator")
-))]
+#[cfg(any(test, feature = "near-optimal"))]
 fn drain_near_optimal_pending(
     state: &mut State<'_>,
     output: &mut [u8],
@@ -3738,11 +3698,7 @@ fn drain_near_optimal_pending(
     true
 }
 
-#[cfg(any(
-    test,
-    feature = "near-optimal",
-    all(feature = "__internal-api", feature = "rust-allocator")
-))]
+#[cfg(any(test, feature = "near-optimal"))]
 fn emit_planned_near_optimal_block(
     state: &mut State<'_>,
     input: &[u8],
@@ -3786,11 +3742,7 @@ fn emit_planned_near_optimal_block(
 
 /// Encode the planned blocks, wrapper and checksum using a live compressor state.
 /// Allocation and unconditional cleanup belong to the owned API wrapper.
-#[cfg(any(
-    test,
-    feature = "near-optimal",
-    all(feature = "__internal-api", feature = "rust-allocator")
-))]
+#[cfg(any(test, feature = "near-optimal"))]
 fn encode_near_optimal_with_state(
     state: &mut State<'_>,
     output: &mut [u8],
@@ -3910,11 +3862,7 @@ fn encode_near_optimal_with_state(
 /// the output buffer is too small, it returns an empty slice and
 /// `ReturnCode::BufError` (the buffer itself may contain an incomplete prefix).
 /// `compress_bound(input.len())` guarantees enough output capacity.
-#[cfg(any(
-    test,
-    feature = "near-optimal",
-    all(feature = "__internal-api", feature = "rust-allocator")
-))]
+#[cfg(any(test, feature = "near-optimal"))]
 pub fn compress_slice_near_optimal<'a>(
     output: &'a mut [u8],
     input: &[u8],

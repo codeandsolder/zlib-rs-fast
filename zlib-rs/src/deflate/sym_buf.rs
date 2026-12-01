@@ -31,6 +31,7 @@ impl SymBuf<'_> {
     /// Maximum tokens that fit before reaching the reserved flush slot.
     /// Near-optimal complete-buffer emission cannot auto-flush halfway
     /// through a caller-supplied planned block.
+    #[cfg(any(test, feature = "near-optimal"))]
     #[inline]
     pub const fn block_capacity(&self) -> usize {
         (self.buf.len() / 3).saturating_sub(1)
