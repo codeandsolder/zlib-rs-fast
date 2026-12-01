@@ -213,6 +213,84 @@ mod partial_abi {
         storage
     }
 
+    struct TeardownContext {
+        raw: z_streamp,
+        codec: Codec,
+        base: zlib_rs::allocate::Allocator<'static>,
+        allocations: usize,
+        frees: usize,
+        detached: bool,
+        repeated_end: c_int,
+    }
+
+    unsafe extern "C" fn teardown_alloc(
+        opaque: *mut c_void,
+        items: uInt,
+        size: uInt,
+    ) -> *mut c_void {
+        // SAFETY: the fixture supplies this live exclusive context through all callbacks.
+        let context = unsafe { &mut *opaque.cast::<TeardownContext>() };
+        context.allocations += 1;
+        // SAFETY: the built-in allocator accepts the same allocation request.
+        unsafe { (context.base.zalloc())(context.base.opaque(), items, size) }
+    }
+
+    unsafe extern "C" fn teardown_free(opaque: *mut c_void, pointer: *mut c_void) {
+        // SAFETY: the fixture context is live and no other access overlaps the callback.
+        let context = unsafe { &mut *opaque.cast::<TeardownContext>() };
+        context.frees += 1;
+        // SAFETY: this is the original live C shell, whose state field is initialized.
+        context.detached = unsafe { (&raw const (*context.raw).state).read().is_null() };
+        if context.detached {
+            // SAFETY: the original shell is detached and no typed borrow survives;
+            // the repeated end must reject it without another callback.
+            context.repeated_end = unsafe { context.codec.end(context.raw) };
+        }
+        // SAFETY: the matching allocation callback returned this exact pointer.
+        unsafe { (context.base.zfree())(context.base.opaque(), pointer) };
+    }
+
+    #[test]
+    fn partial_abi_detaches_before_custom_free_and_repeated_end() {
+        #[cfg(feature = "rust-allocator")]
+        let base = zlib_rs::allocate::RUST;
+        #[cfg(all(feature = "c-allocator", not(feature = "rust-allocator")))]
+        let base = zlib_rs::allocate::C;
+        for codec in CODECS {
+            let mut storage = fresh_storage();
+            let raw = storage.as_mut_ptr();
+            let mut context = TeardownContext {
+                raw,
+                codec,
+                base,
+                allocations: 0,
+                frees: 0,
+                detached: false,
+                repeated_end: Z_OK,
+            };
+            let mut window = [0; 256];
+            // SAFETY: the context, shell and callback history remain live and
+            // exclusive. Only the required fields are initialized before init.
+            unsafe {
+                (&raw mut (*raw).zalloc).write(Some(teardown_alloc));
+                (&raw mut (*raw).zfree).write(Some(teardown_free));
+                (&raw mut (*raw).opaque).write((&raw mut context).cast());
+                if codec == Codec::Inflate {
+                    (&raw mut (*raw).next_in).write(null());
+                    (&raw mut (*raw).avail_in).write(0);
+                }
+                assert_eq!(codec.init(raw, &mut window), Z_OK);
+                assert_eq!(codec.end(raw), Z_OK);
+                assert!((*raw).state.is_null());
+                assert_eq!(codec.end(raw), Z_STREAM_ERROR);
+            }
+            assert_eq!(context.allocations, 1);
+            assert_eq!(context.frees, 1);
+            assert!(context.detached);
+            assert_eq!(context.repeated_end, Z_STREAM_ERROR);
+        }
+    }
+
     #[test]
     fn partial_abi_state_only_operations() {
         for codec in CODECS {

@@ -492,12 +492,6 @@ pub(super) fn decode_back(
     ret
 }
 
-pub fn back_end<'a>(strm: &'a mut InflateStream<'a>) {
-    // With infback the window is user-supplied, so we mustn't try to free it.
-    let _ = core::mem::replace(&mut strm.state.back_window, BackWindow::empty());
-    crate::inflate::end(strm);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

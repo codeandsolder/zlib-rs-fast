@@ -803,12 +803,9 @@ pub unsafe extern "C" fn inflate(strm: *mut z_stream, flush: i32) -> i32 {
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateEnd)))]
 pub unsafe extern "C" fn inflateEnd(strm: *mut z_stream) -> i32 {
-    // SAFETY: the `inflateEnd` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
-    let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
-        return ReturnCode::StreamError as _;
-    };
-    zlib_rs::inflate::end(stream);
-    ReturnCode::Ok as _
+    // SAFETY: the caller supplies exclusive C shell storage or null; the
+    // raw teardown validates the codec kind and detaches before release.
+    unsafe { zlib_rs::inflate::end_abi(strm) as c_int }
 }
 
 /// Initializes the state for decompression
@@ -937,14 +934,9 @@ pub unsafe extern "C" fn inflateBack(
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateBackEnd)))]
 pub unsafe extern "C" fn inflateBackEnd(strm: z_streamp) -> c_int {
-    // SAFETY: Non-null stream storage has initialized library-owned fields and is exclusive; the converter checks the callback codec kind.
-    let Some(stream) = (unsafe { InflateStream::from_back_stream_mut(strm) }) else {
-        return ReturnCode::StreamError as _;
-    };
-
-    zlib_rs::inflate::back_end(stream);
-
-    ReturnCode::Ok as _
+    // SAFETY: the caller supplies exclusive C shell storage or null; the
+    // raw teardown validates the codec kind and detaches before release.
+    unsafe { zlib_rs::inflate::back_end_abi(strm) as c_int }
 }
 
 /// Sets the destination stream as a complete copy of the source stream.
@@ -1823,14 +1815,9 @@ pub const extern "C" fn compressBound(sourceLen: c_ulong) -> c_ulong {
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateEnd)))]
 pub unsafe extern "C" fn deflateEnd(strm: *mut z_stream) -> i32 {
-    // SAFETY: the `deflateEnd` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
-    let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
-        return ReturnCode::StreamError as _;
-    };
-    match zlib_rs::deflate::end(stream) {
-        Ok(()) => ReturnCode::Ok as _,
-        Err(code) => code as _,
-    }
+    // SAFETY: the caller supplies exclusive C shell storage or null; the
+    // raw teardown validates the codec kind and detaches before release.
+    unsafe { zlib_rs::deflate::end_abi(strm) as c_int }
 }
 
 /// This function is equivalent to [`deflateEnd`] followed by [`deflateInit_`], but does not free and reallocate the internal compression state.

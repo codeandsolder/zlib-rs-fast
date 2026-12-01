@@ -120,6 +120,28 @@ pub(crate) unsafe fn checked_state(stream: *const z_stream, expected: CodecKind)
     (unsafe { state.cast::<u8>().read() } == expected as u8).then_some(())
 }
 
+/// Take ownership of a live codec from its C shell, detaching before any
+/// destructor or allocator callback runs. The shell's caller fields remain
+/// unchanged; only the raw state pointer becomes null.
+/// # Safety
+/// The pointer must satisfy checked_state's contract and be exclusively
+/// accessible C shell storage, not a Rust-owned typed stream. S must be the
+/// matching typed stream representation for expected, with the proven ABI
+/// layout and MaybeUninit caller cursors. All library-owned fields must be
+/// initialized. No typed view may remain live across this ownership transfer.
+pub(crate) unsafe fn take_abi_stream<S>(raw: *mut z_stream, expected: CodecKind) -> Option<S> {
+    // SAFETY: the caller guarantees the raw shell and live state contract.
+    unsafe { checked_state(raw.cast_const(), expected)? };
+    // SAFETY: the caller establishes the matching type/layout and exclusive
+    // ownership of the C shell. Its cursor fields allow uninitialized bytes.
+    // Moving the typed value out does not leave a typed object in the shell.
+    unsafe {
+        let owner = raw.cast::<S>().read();
+        (&raw mut (*raw).state).write(core::ptr::null_mut());
+        Some(owner)
+    }
+}
+
 impl z_stream {
     /// Install a validated allocator configuration before initializing a stream.
     pub fn configure_allocator(&mut self, alloc: Allocator<'_>) {
