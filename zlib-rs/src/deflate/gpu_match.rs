@@ -9,16 +9,16 @@ use std::{
     fmt,
     num::NonZeroU64,
     ops::Range,
-    sync::{Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
 };
 
 use bytemuck::cast_slice;
 use wgpu::{
     Adapter, Backends, BindGroupDescriptor, BindGroupEntry, BindingResource, Buffer, BufferBinding,
-    BufferUsages, CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline,
-    ComputePipelineDescriptor, Device, DeviceDescriptor, DeviceType, ExperimentalFeatures,
-    Features, Instance, InstanceDescriptor, Limits, MemoryHints, PipelineCompilationOptions, Queue,
-    ShaderModuleDescriptor, Trace,
+    BufferUsages, CommandBuffer, CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline,
+    ComputePipelineDescriptor, Device, DeviceDescriptor, DeviceLostReason, DeviceType, ErrorFilter,
+    ExperimentalFeatures, Features, Instance, InstanceDescriptor, Limits, MemoryHints,
+    PipelineCompilationOptions, Queue, ShaderModuleDescriptor, Trace,
 };
 
 #[cfg(feature = "cuda")]
@@ -525,6 +525,124 @@ const fn decode_match(position: u32, entry: u32) -> GpuMatch {
     }
 }
 
+/// A native device loss is reported separately from wgpu's error scopes.
+#[derive(Clone, Debug)]
+struct VulkanDeviceLost {
+    reason: DeviceLostReason,
+    message: String,
+}
+
+impl fmt::Display for VulkanDeviceLost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Vulkan device lost ({:?}): {}",
+            self.reason, self.message
+        )
+    }
+}
+
+impl core::error::Error for VulkanDeviceLost {}
+
+struct VulkanDevice {
+    raw: Device,
+    lost: Arc<OnceLock<VulkanDeviceLost>>,
+}
+
+impl VulkanDevice {
+    fn new(raw: Device) -> Self {
+        let lost = Arc::new(OnceLock::new());
+        let notification = Arc::clone(&lost);
+        raw.set_device_lost_callback(move |reason, message| {
+            let _ = notification.set(VulkanDeviceLost { reason, message });
+        });
+        Self { raw, lost }
+    }
+
+    fn check_alive(&self) -> Result<(), GpuMatchError> {
+        if let Some(error) = self.lost.get() {
+            return Err(GpuMatchError::caused_by(
+                "Vulkan device unavailable",
+                error.clone(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Native wgpu scopes are thread-local and their pop futures are ready
+    /// immediately. Check each phase before using any returned GPU handles.
+    /// Drain all three scopes in reverse order, even after an error; prefer
+    /// resource/driver errors over secondary invalid-resource validation.
+    fn checked<T>(
+        &self,
+        context: &'static str,
+        operation: impl FnOnce(&Device) -> T,
+    ) -> Result<T, GpuMatchError> {
+        self.check_alive()?;
+        let validation = self.raw.push_error_scope(ErrorFilter::Validation);
+        let internal = self.raw.push_error_scope(ErrorFilter::Internal);
+        let memory = self.raw.push_error_scope(ErrorFilter::OutOfMemory);
+        let value = operation(&self.raw);
+        let memory = pollster::block_on(memory.pop());
+        let internal = pollster::block_on(internal.pop());
+        let validation = pollster::block_on(validation.pop());
+        if let Some(error) = memory.or(internal).or(validation) {
+            return Err(GpuMatchError::caused_by(context, error));
+        }
+        self.check_alive()?;
+        Ok(value)
+    }
+
+    fn create_buffer(
+        &self,
+        label: &'static str,
+        usage: BufferUsages,
+        capacity: u64,
+    ) -> Result<Buffer, GpuMatchError> {
+        self.checked("Vulkan buffer allocation failed", |device| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: capacity,
+                usage,
+                mapped_at_creation: false,
+            })
+        })
+    }
+
+    fn poll(&self) -> Result<(), GpuMatchError> {
+        self.check_alive()?;
+        let result = self.raw.poll(wgpu::PollType::wait_indefinitely());
+        self.check_alive()?;
+        result.map_err(|error| GpuMatchError::caused_by("GPU poll failed", error))?;
+        Ok(())
+    }
+}
+
+/// If staging writes succeeded before an upload failed, drain those writes
+/// without dispatching a shader on partial input. Preserve the first failure
+/// as the source, including a failure to drain in the diagnostic.
+#[derive(Debug)]
+struct VulkanUploadCleanupError {
+    upload: GpuMatchError,
+    cleanup: GpuMatchError,
+}
+
+impl fmt::Display for VulkanUploadCleanupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}; flushing staged writes also failed: {}",
+            self.upload, self.cleanup
+        )
+    }
+}
+
+impl core::error::Error for VulkanUploadCleanupError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.upload)
+    }
+}
+
 struct ReusableBuffer {
     buffer: Buffer,
     capacity: u64,
@@ -533,25 +651,24 @@ struct ReusableBuffer {
 }
 
 impl ReusableBuffer {
-    fn new(device: &Device, label: &'static str, usage: BufferUsages) -> Self {
+    fn new(
+        device: &VulkanDevice,
+        label: &'static str,
+        usage: BufferUsages,
+    ) -> Result<Self, GpuMatchError> {
         let capacity = 4;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: capacity,
-            usage,
-            mapped_at_creation: false,
-        });
-        Self {
+        let buffer = device.create_buffer(label, usage, capacity)?;
+        Ok(Self {
             buffer,
             capacity,
             usage,
             label,
-        }
+        })
     }
 
     fn ensure_capacity(
         &mut self,
-        device: &Device,
+        device: &VulkanDevice,
         required: u64,
         max_buffer_size: u64,
     ) -> Result<(), GpuMatchError> {
@@ -569,12 +686,7 @@ impl ReusableBuffer {
             .unwrap_or(required)
             .min(max_buffer_size);
         let capacity = grown.max(required);
-        self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(self.label),
-            size: capacity,
-            usage: self.usage,
-            mapped_at_creation: false,
-        });
+        self.buffer = device.create_buffer(self.label, self.usage, capacity)?;
         self.capacity = capacity;
         Ok(())
     }
@@ -589,39 +701,39 @@ struct GpuWorkspace {
 }
 
 impl GpuWorkspace {
-    fn new(device: &Device) -> Self {
-        Self {
+    fn new(device: &VulkanDevice) -> Result<Self, GpuMatchError> {
+        Ok(Self {
             input: ReusableBuffer::new(
                 device,
                 "match input workspace",
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            ),
+            )?,
             predecessors: ReusableBuffer::new(
                 device,
                 "match predecessor workspace",
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            ),
+            )?,
             results: ReusableBuffer::new(
                 device,
                 "match result workspace",
                 BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            ),
+            )?,
             params: ReusableBuffer::new(
                 device,
                 "match parameter workspace",
                 BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            ),
+            )?,
             download: ReusableBuffer::new(
                 device,
                 "match download workspace",
                 BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            ),
-        }
+            )?,
+        })
     }
 
     fn ensure_batch(
         &mut self,
-        device: &Device,
+        device: &VulkanDevice,
         layout: &BatchLayout,
         max_buffer_size: u64,
     ) -> Result<(), GpuMatchError> {
@@ -657,19 +769,23 @@ impl GpuWorkspace {
         }
     }
 
-    fn readback(&self, device: &Device, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
+    fn readback(&self, device: &VulkanDevice, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
         let download = &self.download.buffer;
         let slice = download.slice(0..batch.layout.download);
         let (sender, receiver) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| GpuMatchError::caused_by("GPU poll failed", error))?;
+        device.checked("Vulkan map request failed", |_| {
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        })?;
+        device.poll()?;
+        // The native wait invokes callbacks before returning. Do not block
+        // forever if a backend unexpectedly failed to deliver the callback.
         receiver
-            .recv()
-            .map_err(|error| GpuMatchError::caused_by("GPU download callback was dropped", error))?
+            .try_recv()
+            .map_err(|error| {
+                GpuMatchError::caused_by("GPU download callback did not complete", error)
+            })?
             .map_err(|error| GpuMatchError::caused_by("GPU result download failed", error))?;
         let mapped = slice
             .get_mapped_range()
@@ -683,8 +799,7 @@ impl GpuWorkspace {
             )?;
         }
         drop(mapped);
-        download.unmap();
-        Ok(())
+        device.checked("Vulkan unmap failed", |_| download.unmap())
     }
 }
 
@@ -1149,7 +1264,7 @@ enum GpuBackend {
 }
 
 struct VulkanBackend {
-    device: Device,
+    device: VulkanDevice,
     queue: Queue,
     packed_pipeline: ComputePipeline,
     aligned_pipeline: ComputePipeline,
@@ -1195,7 +1310,7 @@ impl GpuMatchSearcher {
             }
         }
         let (backend, adapter_name) = VulkanBackend::new(adapter_filter)?;
-        let limits = backend.device.limits();
+        let limits = backend.device.raw.limits();
         Ok(Self {
             backend: GpuBackend::Vulkan(backend),
             limits,
@@ -1538,28 +1653,31 @@ impl VulkanBackend {
         }))
         .map_err(|error| GpuMatchError::caused_by("failed to create GPU device", error))?;
 
-        let create_pipeline = |aligned: bool| {
+        let device = VulkanDevice::new(device);
+        let create_pipeline = |aligned: bool| -> Result<ComputePipeline, GpuMatchError> {
             // Generate a constant-specialized module, rather than leaving
             // per-candidate layout branches or driver override resolution.
-            let module = device.create_shader_module(ShaderModuleDescriptor {
+            let module = device.checked("Vulkan shader creation failed", |device| device.create_shader_module(ShaderModuleDescriptor {
                 label: Some("zlib whole-input match search"),
                 source: wgpu::ShaderSource::Wgsl(
                     format!("const aligned_input: bool = {aligned};\nconst max_match: u32 = {MAX_MATCH}u;\nconst group_size: u32 = {WORKGROUP_SIZE}u;\nconst cooperative_span: u32 = {COOPERATIVE_SPAN}u;\n{SHADER}").into(),
                 ),
-            });
-            device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some("whole-input match search"),
-                layout: None,
-                module: &module,
-                entry_point: Some("search"),
-                compilation_options: PipelineCompilationOptions::default(),
-                cache: None,
+            }))?;
+            device.checked("Vulkan pipeline creation failed", |device| {
+                device.create_compute_pipeline(&ComputePipelineDescriptor {
+                    label: Some("whole-input match search"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("search"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    cache: None,
+                })
             })
         };
-        let packed_pipeline = create_pipeline(false);
-        let aligned_pipeline = create_pipeline(true);
+        let packed_pipeline = create_pipeline(false)?;
+        let aligned_pipeline = create_pipeline(true)?;
 
-        let workspace = Mutex::new(Some(GpuWorkspace::new(&device)));
+        let workspace = Mutex::new(Some(GpuWorkspace::new(&device)?));
         Ok((
             Self {
                 device,
@@ -1574,28 +1692,58 @@ impl VulkanBackend {
 
     fn execute(&self, batch: &mut GpuBatch, max_buffer_size: u64) -> Result<(), GpuMatchError> {
         let mut reusable = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
-        let mut workspace = reusable
-            .take()
-            .unwrap_or_else(|| GpuWorkspace::new(&self.device));
+        let mut workspace = match reusable.take() {
+            Some(workspace) => workspace,
+            None => GpuWorkspace::new(&self.device)?,
+        };
+        self.device.check_alive()?;
         workspace.ensure_batch(&self.device, &batch.layout, max_buffer_size)?;
-        workspace.upload(&self.queue, &batch.dispatches);
-        self.dispatch_batch(&workspace, &batch.dispatches);
-        // A failed poll, map, or readback leaves the buffer mapping state
-        // uncertain. Drop the workspace in that case: wgpu cancels/unmaps
-        // mappings on buffer drop, even if the buffer is already idle. Only
-        // publish resources for reuse after readback and unmap both complete.
+        // Record commands before staging writes so an encoding failure
+        // cannot strand pending writes in the queue.
+        let commands = self
+            .device
+            .checked("Vulkan command encoding failed", |device| {
+                self.encode_batch(device, &workspace, &batch.dispatches)
+            })?;
+        let uploaded = self.device.checked("Vulkan upload failed", |_| {
+            workspace.upload(&self.queue, &batch.dispatches)
+        });
+        if let Err(upload) = uploaded {
+            // Flush any successfully queued prefix, but never execute the
+            // compute commands on incompletely uploaded input.
+            return match self
+                .device
+                .checked("Vulkan staged-write cleanup failed", |_| {
+                    self.queue.submit([])
+                }) {
+                Ok(_) => Err(upload),
+                Err(cleanup) => Err(GpuMatchError::caused_by(
+                    "Vulkan upload and cleanup failed",
+                    VulkanUploadCleanupError { upload, cleanup },
+                )),
+            };
+        }
+        self.device.checked("Vulkan queue submission failed", |_| {
+            self.queue.submit(Some(commands))
+        })?;
+        // Do not republish a workspace after any failure. A failed poll or
+        // map leaves the mapping state uncertain; wgpu cancels mappings on
+        // drop. Only a successful readback and unmap permit reuse.
         workspace.readback(&self.device, batch)?;
         *reusable = Some(workspace);
         drop(reusable);
         Ok(())
     }
 
-    fn dispatch_batch(&self, workspace: &GpuWorkspace, dispatches: &[GpuDispatch]) {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("whole-input match batch command encoder"),
-            });
+    fn encode_batch(
+        &self,
+        device: &Device,
+        workspace: &GpuWorkspace,
+        dispatches: &[GpuDispatch],
+    ) -> CommandBuffer {
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("whole-input match batch command encoder"),
+        });
         let packed_layout = self.packed_pipeline.get_bind_group_layout(0);
         let aligned_layout = self.aligned_pipeline.get_bind_group_layout(0);
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
@@ -1608,7 +1756,7 @@ impl VulkanBackend {
                 InputLayout::Packed => (&self.packed_pipeline, &packed_layout),
                 InputLayout::Aligned => (&self.aligned_pipeline, &aligned_layout),
             };
-            let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
+            let bind_group = device.create_bind_group(&BindGroupDescriptor {
                 label: Some("whole-input packed match buffers"),
                 layout,
                 entries: &[
@@ -1660,7 +1808,7 @@ impl VulkanBackend {
                 dispatch.input.result_size(),
             );
         }
-        self.queue.submit(Some(encoder.finish()));
+        encoder.finish()
     }
 }
 
@@ -2117,6 +2265,117 @@ fn hash3(bytes: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_vulkan_validation_error(error: &GpuMatchError, operation: &'static str) {
+        use core::error::Error;
+        assert!(matches!(error, GpuMatchError::Operation { context, .. } if *context == operation));
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<wgpu::Error>()),
+            Some(wgpu::Error::Validation { .. })
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan compute adapter"]
+    fn vulkan_resource_errors_preserve_sources_and_scope_balance() -> Result<(), GpuMatchError> {
+        let (backend, _) = VulkanBackend::new(None)?;
+        let device = &backend.device;
+        // Storage plus MAP_READ requires an optional feature not enabled by
+        // this backend. Exercise a real backend validation error, not a
+        // mocked result or an allocation that might exhaust physical VRAM.
+        let invalid = device.create_buffer(
+            "invalid mapped storage",
+            BufferUsages::STORAGE | BufferUsages::MAP_READ,
+            4,
+        );
+        let error = invalid
+            .err()
+            .ok_or_else(|| GpuMatchError::Message("invalid buffer unexpectedly accepted".into()))?;
+        assert_vulkan_validation_error(&error, "Vulkan buffer allocation failed");
+        let shader = device.checked("Vulkan shader creation failed", |raw| {
+            raw.create_shader_module(ShaderModuleDescriptor {
+                label: Some("invalid shader fixture"),
+                source: wgpu::ShaderSource::Wgsl("not a shader".into()),
+            })
+        });
+        let error = shader
+            .err()
+            .ok_or_else(|| GpuMatchError::Message("invalid shader unexpectedly accepted".into()))?;
+        assert_vulkan_validation_error(&error, "Vulkan shader creation failed");
+        let valid = device.create_buffer("valid storage", BufferUsages::STORAGE, 4)?;
+        assert_eq!(valid.size(), 4);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan compute adapter"]
+    fn vulkan_failed_batch_retires_workspace_and_recovers() -> Result<(), GpuMatchError> {
+        let (backend, _) = VulkanBackend::new(None)?;
+        let limits = backend.device.raw.limits();
+        let input = b"Vulkan workspace failure recovery".repeat(128);
+        let make_batch = || {
+            GpuBatch::plan(
+                prepare_serial(
+                    &[&input],
+                    7,
+                    DEFAULT_MAX_DIST,
+                    limits.max_compute_workgroups_per_dimension,
+                    InputPreparation::Forced(InputLayout::Packed),
+                )?,
+                &limits,
+            )
+        };
+        let mut invalid = make_batch()?;
+        invalid.dispatches[0].input_offset = 1;
+        let result = backend.execute(&mut invalid, limits.max_buffer_size);
+        let error = result.err().ok_or_else(|| {
+            GpuMatchError::Message("invalid bind group unexpectedly accepted".into())
+        })?;
+        assert_vulkan_validation_error(&error, "Vulkan command encoding failed");
+        assert!(
+            backend
+                .workspace
+                .lock()
+                .map_err(GpuMatchError::poisoned)?
+                .is_none()
+        );
+        let mut valid = make_batch()?;
+        backend.execute(&mut valid, limits.max_buffer_size)?;
+        let expected = valid.tables[0].entries.clone();
+        {
+            let mut slot = backend.workspace.lock().map_err(GpuMatchError::poisoned)?;
+            let workspace = slot.as_mut().ok_or_else(|| {
+                GpuMatchError::Message("expected reusable Vulkan workspace".into())
+            })?;
+            // The copy succeeds, but requesting a map on this buffer must
+            // fail before the host waits on the callback.
+            let capacity = workspace.download.capacity;
+            workspace.download.buffer = backend.device.create_buffer(
+                "unmappable download fixture",
+                BufferUsages::COPY_DST,
+                capacity,
+            )?;
+        }
+        let mut invalid = make_batch()?;
+        let result = backend.execute(&mut invalid, limits.max_buffer_size);
+        let error = result
+            .err()
+            .ok_or_else(|| GpuMatchError::Message("invalid map unexpectedly accepted".into()))?;
+        assert_vulkan_validation_error(&error, "Vulkan map request failed");
+        assert!(
+            backend
+                .workspace
+                .lock()
+                .map_err(GpuMatchError::poisoned)?
+                .is_none()
+        );
+        let mut valid = make_batch()?;
+        backend.execute(&mut valid, limits.max_buffer_size)?;
+        assert_eq!(valid.tables[0].entries, expected);
+        Ok(())
+    }
 
     #[test]
     fn gpu_error_sources_survive_context() {
