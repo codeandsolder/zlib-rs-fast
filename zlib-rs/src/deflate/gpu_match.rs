@@ -611,7 +611,9 @@ impl GpuMatchSearcher {
         }) {
             #[cfg(feature = "cuda")]
             {
-                let ordinal = ordinal.parse::<usize>().map_err(|error| {
+                // CUDA device ordinals are signed C integers. Parse in
+                // their native width before cudarc can narrow a usize.
+                let ordinal = ordinal.parse::<i32>().map_err(|error| {
                     GpuMatchError::caused_by("invalid CUDA device ordinal", error)
                 })?;
                 let (backend, adapter_name) = cuda::CudaBackend::new(ordinal, use_resident)?;
@@ -1441,14 +1443,25 @@ mod tests {
     #[test]
     fn invalid_cuda_ordinal_preserves_parse_error_without_device_access() {
         use core::error::Error;
-
-        let Some(error) = GpuMatchSearcher::new(Some("cuda:invalid")).err() else {
-            unreachable!("invalid ordinal must be rejected");
+        for selector in ["cuda:invalid", "cuda:4294967296", "cuda-match:2147483648"] {
+            let Some(error) = GpuMatchSearcher::new(Some(selector)).err() else {
+                unreachable!("invalid ordinal must be rejected");
+            };
+            assert!(
+                error
+                    .source()
+                    .and_then(|source| source.downcast_ref::<core::num::ParseIntError>())
+                    .is_some(),
+                "{selector}: {error}"
+            );
+        }
+        let Some(error) = GpuMatchSearcher::new(Some("cuda:-1")).err() else {
+            unreachable!("negative ordinal must be rejected");
         };
         assert!(
             error
                 .source()
-                .and_then(|source| source.downcast_ref::<core::num::ParseIntError>())
+                .and_then(|source| source.downcast_ref::<core::num::TryFromIntError>())
                 .is_some()
         );
     }
