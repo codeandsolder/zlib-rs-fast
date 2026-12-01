@@ -66,26 +66,6 @@ pub use deflate::{
 pub use deflate::{GpuResidentStats, GpuTranscodeOptions, GpuTranscodeResult};
 pub use inflate::decompress_slice;
 
-macro_rules! traceln {
-    ($($arg:tt)*) => {
-        #[cfg(feature = "zlib-debug")]
-        {
-            eprintln!($($arg)*)
-        }
-    };
-}
-pub(crate) use traceln;
-
-macro_rules! trace {
-    ($($arg:tt)*) => {
-        #[cfg(feature = "zlib-debug")]
-        {
-            eprint!($($arg)*)
-        }
-    };
-}
-pub(crate) use trace;
-
 /// Maximum size of the dynamic table.  The maximum number of code structures is
 /// 1924, which is the sum of 1332 for literal/length codes and 592 for distance
 /// codes.  These values were found by exhaustive searches using the program

@@ -316,16 +316,57 @@ pub struct GpuMatch {
     pub start: u32,
 }
 
+/// GPU search or transcode failed. Backend and host errors retain their
+/// original causes for inspection through [`core::error::Error::source`].
 #[derive(Debug)]
-pub struct GpuMatchError(pub(super) String);
+pub enum GpuMatchError {
+    /// An invalid request, resource limit, or violated codec invariant.
+    Message(String),
+    /// An operation failed in the host or device backend.
+    Operation {
+        /// The operation being attempted.
+        context: &'static str,
+        /// Original backend, allocation, or conversion error.
+        source: Box<dyn core::error::Error + Send + Sync>,
+    },
+    /// A worker panicked while owning a reusable GPU workspace.
+    WorkspacePoisoned,
+}
 
-impl fmt::Display for GpuMatchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+impl GpuMatchError {
+    fn poisoned<T>(_: std::sync::PoisonError<T>) -> Self {
+        Self::WorkspacePoisoned
+    }
+
+    fn caused_by(
+        context: &'static str,
+        source: impl core::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::Operation {
+            context,
+            source: Box::new(source),
+        }
     }
 }
 
-impl std::error::Error for GpuMatchError {}
+impl fmt::Display for GpuMatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(message) => f.write_str(message),
+            Self::Operation { context, source } => write!(f, "{context}: {source}"),
+            Self::WorkspacePoisoned => f.write_str("GPU match workspace lock was poisoned"),
+        }
+    }
+}
+
+impl core::error::Error for GpuMatchError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Operation { source, .. } => Some(source.as_ref()),
+            Self::Message(_) | Self::WorkspacePoisoned => None,
+        }
+    }
+}
 
 /// Match table with one 32-bit word per input byte: length in the low
 /// half-word and backward distance in the high half-word.
@@ -419,7 +460,7 @@ impl ReusableBuffer {
             return Ok(());
         }
         if required > max_buffer_size {
-            return Err(GpuMatchError(format!(
+            return Err(GpuMatchError::Message(format!(
                 "GPU {} buffer requires {required} bytes, device limit is {max_buffer_size}",
                 self.label
             )));
@@ -526,15 +567,14 @@ impl GpuWorkspace {
         });
         device
             .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| GpuMatchError(format!("GPU poll failed: {error}")))?;
+            .map_err(|error| GpuMatchError::caused_by("GPU poll failed", error))?;
         receiver
             .recv()
-            .map_err(|_| GpuMatchError("GPU download callback was dropped".into()))?
-            .map_err(|error| GpuMatchError(format!("GPU result download failed: {error}")))?;
-        let mapped = slice.get_mapped_range().map_err(|error| {
-            download.unmap();
-            GpuMatchError(format!("GPU mapped range failed: {error}"))
-        })?;
+            .map_err(|error| GpuMatchError::caused_by("GPU download callback was dropped", error))?
+            .map_err(|error| GpuMatchError::caused_by("GPU result download failed", error))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| GpuMatchError::caused_by("GPU mapped range failed", error))?;
         for dispatch in &batch.dispatches {
             let entries = mapped[dispatch.download.clone()]
                 .as_chunks::<4>()
@@ -632,8 +672,9 @@ fn prepare_indexed_input(
     preparation: InputPreparation,
     build_index: impl FnOnce(&[u8], u32) -> Result<Vec<u32>, GpuMatchError>,
 ) -> Result<PreparedSearch, GpuMatchError> {
-    let input_len = u32::try_from(input.len())
-        .map_err(|_| GpuMatchError("GPU match search input exceeds u32::MAX bytes".into()))?;
+    let input_len = u32::try_from(input.len()).map_err(|error| {
+        GpuMatchError::caused_by("GPU match search input exceeds u32::MAX bytes", error)
+    })?;
     // No match can start before position one and still have three bytes
     // available in an input shorter than four bytes.
     if input.len() < 4 || max_dist == 1 {
@@ -784,7 +825,7 @@ impl BatchLayout {
             ("results", input.result_size()),
         ] {
             if size > limits.max_storage_buffer_binding_size {
-                return Err(GpuMatchError(format!(
+                return Err(GpuMatchError::Message(format!(
                     "GPU {name} binding for input {} requires {size} bytes, device limit is {}",
                     input.input_index, limits.max_storage_buffer_binding_size
                 )));
@@ -792,7 +833,7 @@ impl BatchLayout {
         }
         let params_size = size_of_val(&input.params) as u64;
         if params_size > limits.max_uniform_buffer_binding_size {
-            return Err(GpuMatchError(format!(
+            return Err(GpuMatchError::Message(format!(
                 "GPU parameter binding requires {params_size} bytes, device limit is {}",
                 limits.max_uniform_buffer_binding_size
             )));
@@ -808,13 +849,14 @@ impl BatchLayout {
             allocate_aligned(&mut self.results, input.result_size(), storage_alignment)?;
         let params_offset = allocate_aligned(&mut self.params, params_size, uniform_alignment)?;
         let start = self.download;
-        self.download = start
-            .checked_add(input.result_size())
-            .ok_or_else(|| GpuMatchError("GPU download buffer layout overflowed".into()))?;
+        self.download = start.checked_add(input.result_size()).ok_or_else(|| {
+            GpuMatchError::Message("GPU download buffer layout overflowed".into())
+        })?;
         // Reject host-address-space overflow before mapping a GPU buffer.
         let host_index = |offset| {
-            usize::try_from(offset)
-                .map_err(|_| GpuMatchError("GPU readback exceeds host address space".into()))
+            usize::try_from(offset).map_err(|error| {
+                GpuMatchError::caused_by("GPU readback exceeds host address space", error)
+            })
         };
         let download = host_index(start)?..host_index(self.download)?;
         Ok(GpuDispatch {
@@ -864,7 +906,7 @@ impl GpuBatch {
         .into_iter()
         .any(|size| size > limits.max_buffer_size)
         {
-            return Err(GpuMatchError(
+            return Err(GpuMatchError::Message(
                 "GPU batch layout exceeds device buffer size".into(),
             ));
         }
@@ -885,10 +927,10 @@ fn allocate_aligned(cursor: &mut u64, size: u64, alignment: u64) -> Result<u64, 
     };
     let offset = cursor
         .checked_add(padding)
-        .ok_or_else(|| GpuMatchError("GPU batch buffer layout overflowed".into()))?;
+        .ok_or_else(|| GpuMatchError::Message("GPU batch buffer layout overflowed".into()))?;
     *cursor = offset
         .checked_add(size)
-        .ok_or_else(|| GpuMatchError("GPU batch buffer layout overflowed".into()))?;
+        .ok_or_else(|| GpuMatchError::Message("GPU batch buffer layout overflowed".into()))?;
     Ok(offset)
 }
 
@@ -899,13 +941,13 @@ fn dispatch_grid(input_len: u32, max_dimension: u32) -> Result<(u32, u32), GpuMa
     let groups = input_len.div_ceil(WORKGROUP_SIZE);
     let columns = groups.min(max_dimension);
     if columns == 0 {
-        return Err(GpuMatchError(
+        return Err(GpuMatchError::Message(
             "GPU dispatch requires a nonempty input and grid".into(),
         ));
     }
     let rows = groups.div_ceil(columns);
     if rows > max_dimension {
-        return Err(GpuMatchError(format!(
+        return Err(GpuMatchError::Message(format!(
             "GPU match dispatch requires {groups} workgroups, device grid is limited to {max_dimension} per axis"
         )));
     }
@@ -944,7 +986,7 @@ impl SearchGeometry {
             || limits.max_buffer_size < params_bytes
             || limits.max_uniform_buffer_binding_size < params_bytes
         {
-            return Err(GpuMatchError(
+            return Err(GpuMatchError::Message(
                 "GPU limits cannot represent a match-search dispatch".into(),
             ));
         }
@@ -982,7 +1024,7 @@ impl SearchGeometry {
             .checked_sub((max_dist - 1 + MAX_MATCH - 1) as usize)
             .filter(|&length| length != 0)
             .ok_or_else(|| {
-                GpuMatchError(
+                GpuMatchError::Message(
                     "GPU binding cannot hold one position and its full DEFLATE history/lookahead"
                         .into(),
                 )
@@ -1015,7 +1057,7 @@ struct VulkanBackend {
     queue: Queue,
     packed_pipeline: ComputePipeline,
     aligned_pipeline: ComputePipeline,
-    workspace: Mutex<GpuWorkspace>,
+    workspace: Mutex<Option<GpuWorkspace>>,
 }
 
 impl GpuMatchSearcher {
@@ -1039,7 +1081,7 @@ impl GpuMatchSearcher {
             #[cfg(feature = "cuda")]
             {
                 let ordinal = ordinal.parse::<usize>().map_err(|error| {
-                    GpuMatchError(format!("invalid CUDA device ordinal: {error}"))
+                    GpuMatchError::caused_by("invalid CUDA device ordinal", error)
                 })?;
                 let (backend, adapter_name) = cuda::CudaBackend::new(ordinal, use_resident)?;
                 return Ok(Self {
@@ -1051,7 +1093,9 @@ impl GpuMatchSearcher {
             #[cfg(not(feature = "cuda"))]
             {
                 let _ = (ordinal, use_resident);
-                return Err(GpuMatchError("CUDA requires the cuda feature".into()));
+                return Err(GpuMatchError::Message(
+                    "CUDA requires the cuda feature".into(),
+                ));
             }
         }
         let (backend, adapter_name) = VulkanBackend::new(adapter_filter)?;
@@ -1085,9 +1129,9 @@ impl GpuMatchSearcher {
             GpuBackend::Cuda(backend) => {
                 backend.compress_resident(input, limit, config, budget, schedule, distance)
             }
-            GpuBackend::Vulkan(_) => {
-                Err(GpuMatchError("resident CUDA backend not selected".into()))
-            }
+            GpuBackend::Vulkan(_) => Err(GpuMatchError::Message(
+                "resident CUDA backend not selected".into(),
+            )),
         }
     }
 
@@ -1121,16 +1165,18 @@ impl GpuMatchSearcher {
         options: GpuTranscodeOptions,
     ) -> Result<Option<GpuTranscodeResult>, GpuMatchError> {
         if !self.supports_zlib_transcode(options.config) {
-            return Err(GpuMatchError(
+            return Err(GpuMatchError::Message(
                 "resident CUDA zlib transcoding is unavailable".into(),
             ));
         }
         let distance = super::batch::configured_max_dist(options.config)
-            .ok_or_else(|| GpuMatchError("invalid transcode distance".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("invalid transcode distance".into()))?;
         validate_search_parameters(options.search_budget, distance)?;
         match &self.backend {
             GpuBackend::Cuda(backend) => backend.recompress_zlib(input, options, distance),
-            GpuBackend::Vulkan(_) => Err(GpuMatchError("CUDA backend not selected".into())),
+            GpuBackend::Vulkan(_) => {
+                Err(GpuMatchError::Message("CUDA backend not selected".into()))
+            }
         }
     }
 
@@ -1180,7 +1226,7 @@ impl GpuMatchSearcher {
     ) -> Result<GpuMatchTable, GpuMatchError> {
         let mut tables = self.search_batch_with_max_dist(&[input], search_budget, max_dist)?;
         tables.pop().ok_or_else(|| {
-            GpuMatchError("GPU search did not produce a result for its input".into())
+            GpuMatchError::Message("GPU search did not produce a result for its input".into())
         })
     }
 
@@ -1235,7 +1281,7 @@ impl GpuMatchSearcher {
     ) -> Result<GpuMatchTable, GpuMatchError> {
         let mut tables = self.search_batch_with_pool(&[input], search_budget, max_dist, pool)?;
         tables.pop().ok_or_else(|| {
-            GpuMatchError("GPU search did not produce a result for its input".into())
+            GpuMatchError::Message("GPU search did not produce a result for its input".into())
         })
     }
 
@@ -1266,8 +1312,8 @@ impl GpuMatchSearcher {
         prepare: &PrepareInputs<'_>,
     ) -> Result<Vec<GpuMatchTable>, GpuMatchError> {
         for input in inputs {
-            u32::try_from(input.len()).map_err(|_| {
-                GpuMatchError("GPU match search input exceeds u32::MAX bytes".into())
+            u32::try_from(input.len()).map_err(|error| {
+                GpuMatchError::caused_by("GPU match search input exceeds u32::MAX bytes", error)
             })?;
         }
         // Common case: retain the existing single-submission path, without
@@ -1295,7 +1341,7 @@ impl GpuMatchSearcher {
                     .entries
                     .try_reserve_exact(input.len())
                     .map_err(|error| {
-                        GpuMatchError(format!("could not reserve GPU match table: {error}"))
+                        GpuMatchError::caused_by("could not reserve GPU match table", error)
                     })?;
             }
             for core_start in (0..input.len()).step_by(core_capacity) {
@@ -1312,7 +1358,7 @@ impl GpuMatchSearcher {
                     used = 0;
                 }
                 used = geometry.append(used, part.input.len()).ok_or_else(|| {
-                    GpuMatchError("GPU part does not fit a single submission".into())
+                    GpuMatchError::Message("GPU part does not fit a single submission".into())
                 })?;
                 pending.push(part);
             }
@@ -1394,7 +1440,7 @@ impl VulkanBackend {
             trace: Trace::default(),
             label: Some("zlib-rs gpu match search"),
         }))
-        .map_err(|error| GpuMatchError(format!("failed to create GPU device: {error}")))?;
+        .map_err(|error| GpuMatchError::caused_by("failed to create GPU device", error))?;
 
         let create_pipeline = |aligned: bool| {
             // Generate a constant-specialized module, rather than leaving
@@ -1417,7 +1463,7 @@ impl VulkanBackend {
         let packed_pipeline = create_pipeline(false);
         let aligned_pipeline = create_pipeline(true);
 
-        let workspace = Mutex::new(GpuWorkspace::new(&device));
+        let workspace = Mutex::new(Some(GpuWorkspace::new(&device)));
         Ok((
             Self {
                 device,
@@ -1431,15 +1477,20 @@ impl VulkanBackend {
     }
 
     fn execute(&self, batch: &mut GpuBatch, max_buffer_size: u64) -> Result<(), GpuMatchError> {
-        let mut workspace = self
-            .workspace
-            .lock()
-            .map_err(|_| GpuMatchError("GPU match workspace lock was poisoned".into()))?;
+        let mut reusable = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
+        let mut workspace = reusable
+            .take()
+            .unwrap_or_else(|| GpuWorkspace::new(&self.device));
         workspace.ensure_batch(&self.device, &batch.layout, max_buffer_size)?;
         workspace.upload(&self.queue, &batch.dispatches);
         self.dispatch_batch(&workspace, &batch.dispatches);
+        // A failed poll, map, or readback leaves the buffer mapping state
+        // uncertain. Drop the workspace in that case: wgpu cancels/unmaps
+        // mappings on buffer drop, even if the buffer is already idle. Only
+        // publish resources for reuse after readback and unmap both complete.
         workspace.readback(&self.device, batch)?;
-        drop(workspace);
+        *reusable = Some(workspace);
+        drop(reusable);
         Ok(())
     }
 
@@ -1522,12 +1573,12 @@ pub(super) fn validate_search_parameters(
     max_dist: u32,
 ) -> Result<(), GpuMatchError> {
     if !(1..=PACKED_DISTANCE_LIMIT).contains(&max_dist) {
-        return Err(GpuMatchError(format!(
+        return Err(GpuMatchError::Message(format!(
             "GPU match distance must be between 1 and {PACKED_DISTANCE_LIMIT}"
         )));
     }
     if search_budget == 0 {
-        return Err(GpuMatchError(
+        return Err(GpuMatchError::Message(
             "GPU match search budget must be nonzero".into(),
         ));
     }
@@ -1551,7 +1602,7 @@ fn select_adapter(instance: &Instance, filter: Option<&str>) -> Result<Adapter, 
             .max_by_key(|adapter| device_type_rank(adapter.get_info().device_type))
     };
     adapter.ok_or_else(|| {
-        GpuMatchError(format!(
+        GpuMatchError::Message(format!(
             "no Vulkan adapter matched {}",
             filter.unwrap_or("the default selection")
         ))
@@ -1804,8 +1855,9 @@ fn pack_words(input: &[u8]) -> Vec<u32> {
 /// are necessarily outside the window as well.
 fn build_predecessors(input: &[u8], max_dist: u32) -> Result<Vec<u32>, GpuMatchError> {
     let valid_positions = input.len().saturating_sub(2);
-    let positions = u32::try_from(valid_positions)
-        .map_err(|_| GpuMatchError("GPU hash index exceeds u32::MAX positions".into()))?;
+    let positions = u32::try_from(valid_positions).map_err(|error| {
+        GpuMatchError::caused_by("GPU hash index exceeds u32::MAX positions", error)
+    })?;
     // For short inputs the dense 65,536-entry head array dominates
     // preparation. A small exact-key table retains the same bucket
     // identity (including collisions in hash3) with at most half occupancy.
@@ -1917,8 +1969,9 @@ fn build_predecessors_parallel(
 ) -> Result<Vec<u32>, GpuMatchError> {
     const MIN_SHARD_WORDS: usize = 128 * 1024;
     let positions = input.len().saturating_sub(2);
-    u32::try_from(positions)
-        .map_err(|_| GpuMatchError("GPU hash index exceeds u32::MAX positions".into()))?;
+    u32::try_from(positions).map_err(|error| {
+        GpuMatchError::caused_by("GPU hash index exceeds u32::MAX positions", error)
+    })?;
     let words = positions.div_ceil(2);
     // Bound duplicated warmup and dense head-table allocation. Divide large
     // streams among the existing pool, without splitting the GPU dispatch
@@ -1936,8 +1989,9 @@ fn build_predecessors_parallel(
             let start = index * shard_words * 2;
             let end = start.saturating_add(shard.len() * 2).min(positions);
             let to_position = |offset| {
-                u32::try_from(offset)
-                    .map_err(|_| GpuMatchError("GPU hash shard exceeds u32::MAX positions".into()))
+                u32::try_from(offset).map_err(|error| {
+                    GpuMatchError::caused_by("GPU hash shard exceeds u32::MAX positions", error)
+                })
             };
             let mut heads = vec![NO_PREDECESSOR; HASH_SIZE];
             fill_predecessor_words(
@@ -1968,6 +2022,52 @@ fn hash3(bytes: &[u8]) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gpu_error_sources_survive_context() {
+        use core::error::Error;
+
+        let result = "invalid"
+            .parse::<usize>()
+            .map_err(|error| GpuMatchError::caused_by("invalid CUDA device ordinal", error));
+        let Some(error) = result.err() else {
+            unreachable!("invalid ordinal must be rejected");
+        };
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<core::num::ParseIntError>())
+            .is_some());
+        assert!(error
+            .to_string()
+            .starts_with("invalid CUDA device ordinal:"));
+
+        let mut table = Vec::<u32>::new();
+        let result = table
+            .try_reserve_exact(usize::MAX)
+            .map_err(|error| GpuMatchError::caused_by("could not reserve GPU match table", error));
+        let Some(error) = result.err() else {
+            unreachable!("unrepresentable allocation must fail");
+        };
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<std::collections::TryReserveError>())
+            .is_some());
+        assert!(GpuMatchError::WorkspacePoisoned.source().is_none());
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn invalid_cuda_ordinal_preserves_parse_error_without_device_access() {
+        use core::error::Error;
+
+        let Some(error) = GpuMatchSearcher::new(Some("cuda:invalid")).err() else {
+            unreachable!("invalid ordinal must be rejected");
+        };
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<core::num::ParseIntError>())
+            .is_some());
+    }
+
     #[cfg(feature = "parallel")]
     #[test]
     fn parallel_predecessors_preserve_every_serial_word() -> Result<(), Box<dyn std::error::Error>>
@@ -1986,7 +2086,7 @@ mod tests {
         for workers in [1, 2, 4] {
             let pool = crate::BatchCodec::new(
                 core::num::NonZeroUsize::new(workers)
-                    .ok_or_else(|| GpuMatchError("zero workers".into()))?,
+                    .ok_or_else(|| GpuMatchError::Message("zero workers".into()))?,
             )?;
             for input in [&random, &periodic, &repetitive] {
                 for distance in [1, 17, DEFAULT_MAX_DIST, PACKED_DISTANCE_LIMIT] {
@@ -2268,7 +2368,7 @@ mod tests {
             for len in 0..=input.len() {
                 let input = &input[..len];
                 let positions = u32::try_from(input.len().saturating_sub(2))
-                    .map_err(|e| GpuMatchError(e.to_string()))?;
+                    .map_err(|e| GpuMatchError::caused_by("GPU integer conversion failed", e))?;
                 for max_dist in [1, 2, 15, 64, DEFAULT_MAX_DIST] {
                     let mut dense = vec![NO_PREDECESSOR; HASH_SIZE];
                     let expected =
@@ -2288,7 +2388,8 @@ mod tests {
         let mut heads = SmallHeads::default();
         for i in 0..128usize {
             for key in [i * 512, i * 512 + 1] {
-                let pos = u32::try_from(i).map_err(|e| GpuMatchError(e.to_string()))?;
+                let pos = u32::try_from(i)
+                    .map_err(|e| GpuMatchError::caused_by("GPU integer conversion failed", e))?;
                 assert_eq!(heads.replace(key, pos), NO_PREDECESSOR);
                 assert_eq!(heads.replace(key, 256), pos);
             }
@@ -2507,8 +2608,12 @@ mod tests {
                 .count();
             if n >= 3 && n > best.length as usize {
                 best = GpuMatch {
-                    length: u32::try_from(n).map_err(|e| GpuMatchError(e.to_string()))?,
-                    start: u32::try_from(start).map_err(|e| GpuMatchError(e.to_string()))?,
+                    length: u32::try_from(n).map_err(|e| {
+                        GpuMatchError::caused_by("GPU integer conversion failed", e)
+                    })?,
+                    start: u32::try_from(start).map_err(|e| {
+                        GpuMatchError::caused_by("GPU integer conversion failed", e)
+                    })?,
                 };
                 if n == len {
                     break;
@@ -2559,7 +2664,7 @@ mod tests {
         let position = input.len() - 26;
         let predecessors = build_predecessors(&input, DEFAULT_MAX_DIST)?;
         let table = resolve_bounded(&input, &predecessors, 4, DEFAULT_MAX_DIST)
-            .ok_or_else(|| GpuMatchError("bounded test exceeded work".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("bounded test exceeded work".into()))?;
         assert_eq!(table.get(position).map(|entry| entry.length), Some(26));
         let mut short_prefix = b"abcDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
         for byte in 0..100u8 {
@@ -2571,7 +2676,7 @@ mod tests {
         let query = short_prefix.len() - 26;
         let index = build_predecessors(&short_prefix, DEFAULT_MAX_DIST)?;
         let resolved = resolve_bounded(&short_prefix, &index, 4, DEFAULT_MAX_DIST)
-            .ok_or_else(|| GpuMatchError("bounded extension test exceeded work".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("bounded extension test exceeded work".into()))?;
         assert_eq!(resolved.get(query).map(|entry| entry.length), Some(26));
 
         let searcher = GpuMatchSearcher::new(None)?;
@@ -2600,7 +2705,7 @@ mod tests {
         )?;
         let table = tables
             .first()
-            .ok_or_else(|| GpuMatchError("missing exhaustive table".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("missing exhaustive table".into()))?;
         for (pos, actual) in table.iter().enumerate() {
             let length = (input.len() - pos).min(MAX_MATCH as usize);
             let mut best = GpuMatch::default();
@@ -2612,8 +2717,12 @@ mod tests {
                     .count();
                 if n >= 3 && n > best.length as usize {
                     best = GpuMatch {
-                        length: u32::try_from(n).map_err(|e| GpuMatchError(e.to_string()))?,
-                        start: u32::try_from(start).map_err(|e| GpuMatchError(e.to_string()))?,
+                        length: u32::try_from(n).map_err(|e| {
+                            GpuMatchError::caused_by("GPU integer conversion failed", e)
+                        })?,
+                        start: u32::try_from(start).map_err(|e| {
+                            GpuMatchError::caused_by("GPU integer conversion failed", e)
+                        })?,
                     };
                 }
             }
@@ -2684,7 +2793,9 @@ mod tests {
                 InputPreparation::Vulkan,
             )?
             else {
-                return Err(GpuMatchError("empty candidate chain dispatched".into()));
+                return Err(GpuMatchError::Message(
+                    "empty candidate chain dispatched".into(),
+                ));
             };
             assert_eq!(table.entries, vec![0; input.len()]);
         }
@@ -2891,7 +3002,7 @@ mod tests {
         let searcher = GpuMatchSearcher::new(None)?;
         let limit = searcher.limits.max_compute_workgroups_per_dimension;
         let length = usize::try_from(limit)
-            .map_err(|_| GpuMatchError("grid limit too large".into()))?
+            .map_err(|error| GpuMatchError::caused_by("grid limit too large", error))?
             * WORKGROUP_SIZE as usize
             + 17;
         verify_periodic_search(&searcher, length)
@@ -2910,10 +3021,11 @@ mod tests {
                 GpuMatch::default()
             } else {
                 GpuMatch {
-                    start: u32::try_from(position - 3)
-                        .map_err(|_| GpuMatchError("test position overflow".into()))?,
+                    start: u32::try_from(position - 3).map_err(|error| {
+                        GpuMatchError::caused_by("test position overflow", error)
+                    })?,
                     length: u32::try_from((length - position).min(MAX_MATCH as usize))
-                        .map_err(|_| GpuMatchError("test length overflow".into()))?,
+                        .map_err(|error| GpuMatchError::caused_by("test length overflow", error))?,
                 }
             };
             assert_eq!(actual, expected, "position {position}");

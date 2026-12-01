@@ -1,7 +1,7 @@
 //! Concrete adapter between the high-level I/O API and native codec state.
 use core::fmt;
 
-use crate::{DeflateFlush, InflateError, InflateFlush};
+use crate::{DeflateError, DeflateFlush, InflateError, InflateFlush};
 
 pub(super) const MZ_NO_FLUSH: isize = DeflateFlush::NoFlush as isize;
 pub(super) const MZ_PARTIAL_FLUSH: isize = DeflateFlush::PartialFlush as isize;
@@ -13,16 +13,31 @@ pub(super) const MZ_DEFAULT_WINDOW_BITS: u8 = 15;
 
 use super::mem::{CompressError, DecompressError};
 use super::{Compression, FlushCompress, FlushDecompress, Status};
-use crate::stream::mem::{compress_failed, decompress_failed};
 use core::mem::MaybeUninit;
 
-#[derive(Clone, Default)]
-pub(super) struct ErrorMessage(Option<&'static str>);
+// Both directions share the same progress and native error translation contract.
+macro_rules! codec_operations {
+    ($run:ident, $uninit:ident, $flush:ty, $error:ty, $map:ident) => {
+        pub(super) fn $run(
+            &mut self,
+            input: &[u8],
+            output: &mut [u8],
+            flush: $flush,
+        ) -> Result<Status, $error> {
+            let result = self.inner.$run(input, output, flush.into());
+            result.map_err(|source| self.$map(source))
+        }
 
-impl ErrorMessage {
-    pub(super) const fn get(&self) -> Option<&str> {
-        self.0
-    }
+        pub(super) fn $uninit(
+            &mut self,
+            input: &[u8],
+            output: &mut [MaybeUninit<u8>],
+            flush: $flush,
+        ) -> Result<Status, $error> {
+            let result = self.inner.$uninit(input, output, flush.into());
+            result.map_err(|source| self.$map(source))
+        }
+    };
 }
 
 pub(super) struct Inflate {
@@ -59,43 +74,13 @@ impl Inflate {
         }
     }
 
-    pub(super) fn decompress(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-        flush: FlushDecompress,
-    ) -> Result<Status, DecompressError> {
-        let flush = flush.into();
-
-        let result = self.inner.decompress(input, output, flush);
-
-        match result {
-            Ok(status) => Ok(status),
-            Err(InflateError::NeedDict { dict_id }) => {
-                crate::stream::mem::decompress_need_dict(dict_id)
-            }
-            Err(_) => self.decompress_error(),
-        }
-    }
-
-    pub(super) fn decompress_uninit(
-        &mut self,
-        input: &[u8],
-        output: &mut [MaybeUninit<u8>],
-        flush: FlushDecompress,
-    ) -> Result<Status, DecompressError> {
-        let flush = flush.into();
-
-        let result = self.inner.decompress_uninit(input, output, flush);
-
-        match result {
-            Ok(status) => Ok(status),
-            Err(InflateError::NeedDict { dict_id }) => {
-                crate::stream::mem::decompress_need_dict(dict_id)
-            }
-            Err(_) => self.decompress_error(),
-        }
-    }
+    codec_operations!(
+        decompress,
+        decompress_uninit,
+        FlushDecompress,
+        DecompressError,
+        decompress_error
+    );
 
     pub(super) fn reset(&mut self, zlib_header: bool) {
         if self.window_bits == MZ_DEFAULT_WINDOW_BITS {
@@ -129,14 +114,19 @@ impl Inflate {
 }
 
 impl Inflate {
-    fn decompress_error<T>(&self) -> Result<T, DecompressError> {
-        decompress_failed(ErrorMessage(self.inner.error_message()))
+    fn decompress_error(&self, source: InflateError) -> DecompressError {
+        let msg = if matches!(source, InflateError::NeedDict { .. }) {
+            None
+        } else {
+            self.inner.error_message()
+        };
+        DecompressError { source, msg }
     }
 
     pub(super) fn set_dictionary(&mut self, dictionary: &[u8]) -> Result<u32, DecompressError> {
         self.inner
             .set_dictionary(dictionary)
-            .or_else(|_| self.decompress_error())
+            .map_err(|source| self.decompress_error(source))
     }
 }
 
@@ -178,31 +168,13 @@ impl Deflate {
         }
     }
 
-    pub(super) fn compress(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-        flush: FlushCompress,
-    ) -> Result<Status, CompressError> {
-        let flush = flush.into();
-
-        let result = self.inner.compress(input, output, flush);
-
-        result.or_else(|_| self.compress_error())
-    }
-
-    pub(super) fn compress_uninit(
-        &mut self,
-        input: &[u8],
-        output: &mut [MaybeUninit<u8>],
-        flush: FlushCompress,
-    ) -> Result<Status, CompressError> {
-        let flush = flush.into();
-
-        let result = self.inner.compress_uninit(input, output, flush);
-
-        result.or_else(|_| self.compress_error())
-    }
+    codec_operations!(
+        compress,
+        compress_uninit,
+        FlushCompress,
+        CompressError,
+        compress_error
+    );
 
     pub(super) fn reset(&mut self) {
         self.inner.reset();
@@ -222,14 +194,17 @@ impl Deflate {
 }
 
 impl Deflate {
-    fn compress_error<T>(&self) -> Result<T, CompressError> {
-        compress_failed(ErrorMessage(self.inner.error_message()))
+    fn compress_error(&self, source: DeflateError) -> CompressError {
+        CompressError::Codec {
+            source,
+            message: self.inner.error_message(),
+        }
     }
 
     pub(super) fn set_dictionary(&mut self, dictionary: &[u8]) -> Result<u32, CompressError> {
         self.inner
             .set_dictionary(dictionary)
-            .or_else(|_| self.compress_error())
+            .map_err(|source| self.compress_error(source))
     }
 
     pub(super) fn set_level(&mut self, level: Compression) -> Result<(), CompressError> {
@@ -240,15 +215,9 @@ impl Deflate {
             .set_level(i32::try_from(level.level()).unwrap_or(i32::MAX));
         match result {
             Ok(Status::Ok) => Ok(()),
-            Ok(Status::BufError) => compress_failed(ErrorMessage(Some("insufficient space"))),
-            Ok(Status::StreamEnd) => compress_failed(ErrorMessage(Some("unexpected stream end"))),
-            Err(_) => self.compress_error(),
+            Ok(Status::BufError) => Err(CompressError::InsufficientSpace),
+            Ok(Status::StreamEnd) => Err(CompressError::UnexpectedStreamEnd),
+            Err(source) => Err(self.compress_error(source)),
         }
-    }
-}
-
-impl fmt::Debug for ErrorMessage {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.get().fmt(f)
     }
 }

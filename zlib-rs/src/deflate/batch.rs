@@ -103,8 +103,10 @@ impl BatchCodec {
     ) -> Result<Vec<BatchCompressResult>, GpuMatchError> {
         #[cfg(feature = "cuda")]
         if searcher.supports_resident(config) {
-            let window = NonZeroUsize::new(super::gpu_match::CUDA_DEFAULT_WINDOW)
-                .ok_or_else(|| GpuMatchError("invalid resident CUDA default window".into()))?;
+            let window =
+                NonZeroUsize::new(super::gpu_match::CUDA_DEFAULT_WINDOW).ok_or_else(|| {
+                    GpuMatchError::Message("invalid resident CUDA default window".into())
+                })?;
             return self.compress_gpu_windowed(jobs, config, searcher, search_budget, window);
         }
         let Some((algorithm, tables)) = prepare_gpu_matches(jobs, config, |inputs, max_dist| {
@@ -232,7 +234,7 @@ pub fn compress_slices_batch_gpu(
     #[cfg(feature = "cuda")]
     if searcher.supports_resident(config) {
         let window = NonZeroUsize::new(super::gpu_match::CUDA_DEFAULT_WINDOW)
-            .ok_or_else(|| GpuMatchError("invalid resident CUDA default window".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("invalid resident CUDA default window".into()))?;
         return compress_slices_batch_gpu_windowed(jobs, config, searcher, search_budget, window);
     }
     let Some((algorithm, tables)) = prepare_gpu_matches(jobs, config, |inputs, max_dist| {
@@ -330,6 +332,14 @@ fn compress_resident_job(
             ) {
                 Ok((bytes, code)) => {
                     let written = bytes.len();
+                    if written > output.len() {
+                        return (
+                            0,
+                            Err(GpuMatchError::Message(
+                                "resident CUDA output exceeds destination".into(),
+                            )),
+                        );
+                    }
                     core::ptr::copy_nonoverlapping(bytes.as_ptr(), output.byte_ptr(), written);
                     (written, Ok(BatchCompressResult { written, code }))
                 }

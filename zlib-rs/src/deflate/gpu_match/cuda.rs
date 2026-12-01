@@ -30,8 +30,8 @@ struct Workspace {
     results: CudaSlice<u32>,
 }
 
-fn failure(error: impl core::fmt::Debug) -> GpuMatchError {
-    GpuMatchError(format!("CUDA match search: {error:?}"))
+fn failure(error: impl core::error::Error + Send + Sync + 'static) -> GpuMatchError {
+    GpuMatchError::caused_by("CUDA match search", error)
 }
 
 // Small allocations still grow geometrically. Large allocations use
@@ -70,7 +70,7 @@ impl CudaBackend {
         if !unsafe {
             cudarc::driver::sys::is_culib_present() && cudarc::nvrtc::sys::is_culib_present()
         } {
-            return Err(GpuMatchError(
+            return Err(GpuMatchError::Message(
                 "CUDA driver or NVRTC runtime library not found".into(),
             ));
         }
@@ -152,7 +152,7 @@ impl CudaBackend {
     ) -> Result<(Vec<u8>, crate::ReturnCode), GpuMatchError> {
         self.resident
             .as_ref()
-            .ok_or_else(|| GpuMatchError("resident CUDA encoder not selected".into()))?
+            .ok_or_else(|| GpuMatchError::Message("resident CUDA encoder not selected".into()))?
             .compress(input, limit, config, budget, schedule, distance)
     }
 
@@ -164,12 +164,12 @@ impl CudaBackend {
     ) -> Result<Option<GpuTranscodeResult>, GpuMatchError> {
         self.resident
             .as_ref()
-            .ok_or_else(|| GpuMatchError("resident CUDA encoder not selected".into()))?
+            .ok_or_else(|| GpuMatchError::Message("resident CUDA encoder not selected".into()))?
             .recompress_zlib(input, options, distance)
     }
 
     pub(super) fn execute(&self, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
-        let mut workspace = self.workspace.lock().map_err(failure)?;
+        let mut workspace = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
         for dispatch in &batch.dispatches {
             batch.tables[dispatch.input.input_index] =
                 self.search(&mut workspace, &dispatch.input)?;

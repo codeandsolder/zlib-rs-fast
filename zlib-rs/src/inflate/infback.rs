@@ -13,7 +13,6 @@ use crate::inflate::{
     InflateStateKind, InflateStream, Mode, State, Table, Window, INFLATE_FAST_MIN_HAVE,
     INFLATE_FAST_MIN_LEFT, INFLATE_STRICT, MAX_BITS,
 };
-use crate::traceln;
 use crate::{c_api::z_stream, ReturnCode};
 use crate::{MAX_WBITS, MIN_WBITS};
 
@@ -99,14 +98,10 @@ fn decode_back_type(state: &mut State<'_>, input: &mut BackInput) -> Result<(), 
 
     match input.bits(2) {
         0b00 => {
-            traceln!("inflate:     stored block (last = {last})");
-
             input.drop_bits(2);
             state.mode = Mode::Stored;
         }
         0b01 => {
-            traceln!("inflate:     fixed codes block (last = {last})");
-
             state.len_table = Table {
                 codes: Codes::Fixed,
                 bits: 9,
@@ -121,14 +116,10 @@ fn decode_back_type(state: &mut State<'_>, input: &mut BackInput) -> Result<(), 
             state.mode = Mode::Len;
         }
         0b10 => {
-            traceln!("inflate:     dynamic codes block (last = {last})");
-
             input.drop_bits(2);
             state.mode = Mode::Table;
         }
         0b11 => {
-            traceln!("inflate:     invalid block type");
-
             input.drop_bits(2);
             state.mode = Mode::Bad;
             state.bad("invalid block type\0");
@@ -157,7 +148,6 @@ fn decode_back_stored(
     };
 
     state.length = usize::from(length);
-    traceln!("inflate:     stored length {}", state.length);
 
     input.init_bits();
 
@@ -195,7 +185,6 @@ fn decode_back_table(state: &mut State<'_>, input: &mut BackInput) -> Result<(),
         return Ok(());
     }
 
-    traceln!("inflate:       table sizes ok");
     state.have = 0;
 
     while state.have < state.ncode {
@@ -209,8 +198,6 @@ fn decode_back_table(state: &mut State<'_>, input: &mut BackInput) -> Result<(),
         state.bad(msg);
         return Ok(());
     }
-
-    traceln!("inflate:       table sizes ok");
 
     while state.have < state.nlen + state.ndist {
         let here = loop {
@@ -326,11 +313,6 @@ fn decode_back_len(
             state.bad("invalid literal/length code\0");
             return Ok(());
         };
-        if (0x20..0x7f).contains(&literal) {
-            traceln!("inflate:         literal '{}'", char::from(literal));
-        } else {
-            traceln!("inflate:         literal {literal:#04x}");
-        }
         output.flush_if_full(window)?;
         output.push(window, literal);
 
@@ -339,8 +321,6 @@ fn decode_back_len(
     }
     if here.op & 32 != 0 {
         // end of block
-
-        traceln!("inflate:         end of block");
 
         state.mode = Mode::Type;
         return Ok(());
@@ -359,7 +339,6 @@ fn decode_back_len(
         state.length += input.bits_usize(usize::from(state.extra));
         input.drop_bits(state.extra);
     }
-    traceln!("inflate:         length {}", state.length);
 
     decode_back_match(state, input, output, window)
 }
@@ -425,8 +404,6 @@ fn decode_back_match(
         state.bad("invalid distance too far back\0");
         return Ok(());
     }
-
-    traceln!("inflate:         distance {}", state.offset);
 
     loop {
         output.flush_if_full(window)?;

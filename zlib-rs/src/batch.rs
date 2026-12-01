@@ -27,7 +27,10 @@ enum Destination<'a> {
     },
 }
 
-impl WritableBytes for BatchOutput<'_> {
+// SAFETY: slices supply their exclusive extent; vector jobs reserve their
+// limit before use and clear the previous length before obtaining the spare
+// span. Only the initialized prefix is committed by BatchJob::write.
+unsafe impl WritableBytes for BatchOutput<'_> {
     #[inline]
     fn byte_ptr(&mut self) -> *mut u8 {
         match &mut self.0 {
@@ -85,9 +88,12 @@ impl<'a> BatchJob<'a> {
     /// vector. The destination follows the same bounded-output contract as
     /// [`decompress_slices_batch`], including partial output on failure.
     pub fn decompress(&mut self, config: InflateConfig) -> BatchDecompressResult {
-        decompress_job(self, |output, input| {
-            uncompress2_into(output, input, config)
-        })
+        // SAFETY: uncompress2_into returns the exact initialized output prefix.
+        unsafe {
+            decompress_job(self, |output, input| {
+                uncompress2_into(output, input, config)
+            })
+        }
     }
 
     /// Run a codec against the bounded destination and commit its reported prefix.
@@ -146,14 +152,21 @@ fn decompress_reused_job(
     job: &mut BatchJob<'_>,
     decoder: Option<&mut WholeDecoder>,
 ) -> BatchDecompressResult {
-    decompress_job(job, |output, input| {
-        decoder.map_or((0, 0, ReturnCode::StreamError), |decoder| {
-            decoder.decode(output, input)
+    // SAFETY: WholeDecoder::decode returns the exact initialized output
+    // prefix; unavailable decoder state commits an empty prefix.
+    unsafe {
+        decompress_job(job, |output, input| {
+            decoder.map_or((0, 0, ReturnCode::StreamError), |decoder| {
+                decoder.decode(output, input)
+            })
         })
-    })
+    }
 }
 
-fn decompress_job(
+/// # Safety
+/// The decode operation must report the initialized prefix exactly, bounded
+/// by the supplied destination. It must not retain its writable pointer.
+unsafe fn decompress_job(
     job: &mut BatchJob<'_>,
     decode: impl FnOnce(&mut BatchOutput<'_>, &[u8]) -> (usize, usize, ReturnCode),
 ) -> BatchDecompressResult {

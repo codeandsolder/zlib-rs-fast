@@ -7,7 +7,6 @@ use crate::{
     crc32::{crc32, Crc32Fold},
     output_buffer::{assume_init_prefix, WritableBytes},
     state_ptr::StatePtr,
-    trace,
     weak_slice::{WeakArrayMut, WeakSliceMut},
     DeflateFlush, ReturnCode, ADLER32_INITIAL_VALUE, CRC32_INITIAL_VALUE, MAX_WBITS, MIN_WBITS,
 };
@@ -1750,26 +1749,26 @@ impl<'a> BitWriter<'a> {
         self.sent_bits_align();
     }
 
-    // These counters do not exist in release builds. Keep their updates
-    // feature-gated rather than exposing release-build no-op methods.
+    // These diagnostic counters exist only with zlib-debug. Keep updates
+    // feature-gated; modular accounting cannot fail after long streams.
     #[cfg(feature = "zlib-debug")]
     fn cmpr_bits_add(&mut self, len: usize) {
-        self.compressed_len += len;
+        self.compressed_len = self.compressed_len.wrapping_add(len);
     }
 
     #[cfg(feature = "zlib-debug")]
     fn cmpr_bits_align(&mut self) {
-        self.compressed_len = self.compressed_len.next_multiple_of(8);
+        self.compressed_len = self.compressed_len.wrapping_add(7) & !7;
     }
 
     #[cfg(feature = "zlib-debug")]
     fn sent_bits_add(&mut self, len: usize) {
-        self.bits_sent += len;
+        self.bits_sent = self.bits_sent.wrapping_add(len);
     }
 
     #[cfg(feature = "zlib-debug")]
     fn sent_bits_align(&mut self) {
-        self.bits_sent = self.bits_sent.next_multiple_of(8);
+        self.bits_sent = self.bits_sent.wrapping_add(7) & !7;
     }
 
     #[inline]
@@ -1783,7 +1782,6 @@ impl<'a> BitWriter<'a> {
 
         let total_bits = len + self.bits_valid;
 
-        trace!(" l {:>2} v {:>4x} ", len, val);
         #[cfg(feature = "zlib-debug")]
         self.sent_bits_add(usize::from(len));
 
@@ -1816,45 +1814,30 @@ impl<'a> BitWriter<'a> {
     /// This takes 10 bits, of which 7 may remain in the bit buffer.
     pub fn align(&mut self) {
         self.emit_tree(BlockType::StaticTrees, false);
-        self.emit_end_block(&STATIC_LTREE, false);
+        self.emit_end_block(&STATIC_LTREE);
         self.flush_bits();
     }
 
     pub(crate) fn emit_tree(&mut self, block_type: BlockType, is_last_block: bool) {
         let header_bits = ((block_type as u64) << 1) | u64::from(is_last_block);
         self.send_bits(header_bits, 3);
-        trace!("\n--- Emit Tree: Last: {}\n", is_last_block as u8);
     }
 
     pub(crate) fn emit_end_block_and_align(&mut self, ltree: &[Value], is_last_block: bool) {
-        self.emit_end_block(ltree, is_last_block);
+        self.emit_end_block(ltree);
 
         if is_last_block {
             self.emit_align();
         }
     }
 
-    fn emit_end_block(&mut self, ltree: &[Value], _is_last_block: bool) {
+    fn emit_end_block(&mut self, ltree: &[Value]) {
         const END_BLOCK: usize = 256;
         self.send_code(END_BLOCK, ltree);
-
-        trace!(
-            "\n+++ Emit End Block: Last: {} Pending: {} Total Out: {}\n",
-            _is_last_block as u8,
-            self.pending.pending().len(),
-            "<unknown>"
-        );
     }
 
     pub(crate) fn emit_lit(&mut self, ltree: &[Value], c: u8) -> u16 {
         self.send_code(c as usize, ltree);
-
-        #[cfg(feature = "zlib-debug")]
-        if let Some(c) = char::from_u32(c as u32) {
-            if isgraph(c as u8) {
-                trace!(" '{}' ", c);
-            }
-        }
 
         ltree[c as usize].len()
     }
@@ -1887,7 +1870,7 @@ impl<'a> BitWriter<'a> {
             };
         }
 
-        self.emit_end_block(ltree, false);
+        self.emit_end_block(ltree);
     }
 
     fn compress_block_cached(&mut self, sym_buf: &SymBuf, ltree: &[Value], dtree: &[Value]) {
@@ -1902,7 +1885,7 @@ impl<'a> BitWriter<'a> {
                 self.send_bits(bits.value, bits.len);
             }
         }
-        self.emit_end_block(ltree, false);
+        self.emit_end_block(ltree);
     }
 
     fn send_tree(&mut self, tree: &[Value], bl_tree: &[Value], max_code: usize) {
@@ -2382,7 +2365,7 @@ impl<'a> State<'a> {
             };
         }
 
-        self.bit_writer.emit_end_block(ltree, false);
+        self.bit_writer.emit_end_block(ltree);
     }
 
     fn compress_block_dynamic_trees(&mut self) {
@@ -3024,12 +3007,6 @@ fn gen_bitlen<const N: usize>(
     bl_count
 }
 
-/// Checks that symbol is a printing character (excluding space)
-#[cfg(feature = "zlib-debug")]
-fn isgraph(c: u8) -> bool {
-    (c > 0x20) && (c <= 0x7E)
-}
-
 fn gen_codes(tree: &mut [Value], max_code: usize, bl_count: &[u16]) {
     /* tree: the tree to decorate */
     /* max_code: largest code with non zero frequency */
@@ -3053,33 +3030,16 @@ fn gen_codes(tree: &mut [Value], max_code: usize, bl_count: &[u16]) {
         "inconsistent bit counts"
     );
 
-    trace!("\ngen_codes: max_code {max_code} ");
-
-    for n in 0..=max_code {
-        let len = tree[n].len();
+    for entry in &mut tree[..=max_code] {
+        let len = entry.len();
         if len == 0 {
             continue;
         }
 
         /* Now reverse the bits */
         assert!((1..=15).contains(&len), "code length must be 1-15");
-        *tree[n].code_mut() = next_code[len as usize].reverse_bits() >> (16 - len);
+        *entry.code_mut() = next_code[len as usize].reverse_bits() >> (16 - len);
         next_code[len as usize] += 1;
-
-        if tree != self::trees_tbl::STATIC_LTREE.as_slice() {
-            trace!(
-                "\nn {:>3} {} l {:>2} c {:>4x} ({:x}) ",
-                n,
-                u8::try_from(n)
-                    .ok()
-                    .filter(|&symbol| isgraph(symbol))
-                    .map(char::from)
-                    .unwrap_or(' '),
-                len,
-                tree[n].code(),
-                next_code[len as usize] - 1
-            );
-        }
     }
 }
 
@@ -3213,31 +3173,26 @@ fn send_all_trees(state: &mut State, lcodes: usize, dcodes: usize, blcodes: usiz
         "too many codes"
     );
 
-    trace!("\nbl counts: ");
     state.bit_writer.send_bits(lcodes as u64 - 257, 5); /* not +255 as stated in appnote.txt */
     state.bit_writer.send_bits(dcodes as u64 - 1, 5);
     state.bit_writer.send_bits(blcodes as u64 - 4, 4); /* not -3 as stated in appnote.txt */
 
     for rank in 0..blcodes {
-        trace!("\nbl code {:>2} ", StaticTreeDesc::BL_ORDER[rank]);
         state.bit_writer.send_bits(
             u64::from(state.bl_desc.dyn_tree[usize::from(StaticTreeDesc::BL_ORDER[rank])].len()),
             3,
         );
     }
-    trace!("\nbl tree: sent {}", state.bit_writer.bits_sent);
 
     // literal tree
     state
         .bit_writer
         .send_tree(&state.l_desc.dyn_tree, &state.bl_desc.dyn_tree, lcodes - 1);
-    trace!("\nlit tree: sent {}", state.bit_writer.bits_sent);
 
     // distance tree
     state
         .bit_writer
         .send_tree(&state.d_desc.dyn_tree, &state.bl_desc.dyn_tree, dcodes - 1);
-    trace!("\ndist tree: sent {}", state.bit_writer.bits_sent);
 }
 
 /// Construct the Huffman tree for the bit lengths and return the index in
@@ -3284,11 +3239,6 @@ fn build_bl_tree(state: &mut State) -> usize {
 
     /* Update opt_len to include the bit length tree and counts */
     state.opt_len += 3 * (max_blindex + 1) + 5 + 5 + 4;
-    trace!(
-        "\ndyn trees: dyn {}, stat {}",
-        state.opt_len,
-        state.static_len
-    );
 
     max_blindex
 }
@@ -3317,18 +3267,8 @@ fn zng_tr_flush_block(
         }
 
         build_tree(&mut state.l_desc, &mut state.opt_len, &mut state.static_len);
-        trace!(
-            "\nlit data: dyn {}, stat {}",
-            state.opt_len,
-            state.static_len
-        );
 
         build_tree(&mut state.d_desc, &mut state.opt_len, &mut state.static_len);
-        trace!(
-            "\ndist data: dyn {}, stat {}",
-            state.opt_len,
-            state.static_len
-        );
 
         // Build the bit length tree for the above two trees, and get the index
         // in bl_order of the last bit length code to send.
@@ -3337,16 +3277,6 @@ fn zng_tr_flush_block(
         // Determine the best encoding. Compute the block lengths in bytes.
         opt_lenb = (state.opt_len + 3 + 7) >> 3;
         static_lenb = (state.static_len + 3 + 7) >> 3;
-
-        trace!(
-            "\nopt {}({}) stat {}({}) stored {} lit {} ",
-            opt_lenb,
-            state.opt_len,
-            static_lenb,
-            state.static_len,
-            stored_len,
-            state.sym_buf.iter().count()
-        );
 
         if static_lenb <= opt_lenb || state.strategy == Strategy::Fixed {
             opt_lenb = static_lenb;
@@ -3813,7 +3743,6 @@ pub fn drain_pending_output(state: &mut State<'_>, output: &mut OutputCursor) ->
     let len = output.write_some(pending);
 
     if len != 0 {
-        trace!("\n[FLUSH {len} bytes]");
         state.bit_writer.pending.advance(len);
     }
 

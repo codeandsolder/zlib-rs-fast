@@ -35,11 +35,13 @@ fn write_nonzero<W: Write>(writer: &mut W, buf: &[u8]) -> io::Result<usize> {
 /// use zlib_rs::stream::write::GzEncoder;
 ///
 /// // Vec<u8> implements Write to print the compressed bytes of sample string
-/// # fn main() {
+/// # fn main() -> std::io::Result<()> {
 ///
 /// let mut e = GzEncoder::new(Vec::new(), Compression::default());
-/// e.write_all(b"Hello World").unwrap();
-/// println!("{:?}", e.finish().unwrap());
+/// e.write_all(b"Hello World")?;
+/// let compressed = e.finish()?;
+/// assert!(!compressed.is_empty());
+/// # Ok(())
 /// # }
 /// ```
 #[derive(Debug)]
@@ -48,6 +50,8 @@ pub struct GzEncoder<W: Write> {
     crc: Crc,
     crc_bytes_written: usize,
     header: Vec<u8>,
+    header_pos: usize,
+    finishing: bool,
 }
 
 pub fn gz_encoder<W: Write>(header: Vec<u8>, w: W, lvl: Compression) -> GzEncoder<W> {
@@ -56,6 +60,8 @@ pub fn gz_encoder<W: Write>(header: Vec<u8>, w: W, lvl: Compression) -> GzEncode
         crc: Crc::new(),
         header,
         crc_bytes_written: 0,
+        header_pos: 0,
+        finishing: false,
     }
 }
 
@@ -96,20 +102,16 @@ impl<W: Write> GzEncoder<W> {
 
     /// Attempt to finish this output stream, writing out final chunks of data.
     ///
-    /// Note that this function can only be used once data has finished being
-    /// written to the output stream. After this function is called then further
-    /// calls to `write` may result in a panic.
-    ///
-    /// # Panics
-    ///
-    /// Attempts to write data to this stream may result in a panic after this
-    /// function is called.
+    /// Once finishing starts, nonempty writes return `BrokenPipe`.
+    /// If an underlying write fails, retry this method or `flush` to resume
+    /// emitting the same stream without duplicating its header or footer.
     ///
     /// # Errors
     ///
     /// This function will perform I/O to complete this stream, and any I/O
     /// errors which occur will be returned from this function.
     pub fn try_finish(&mut self) -> io::Result<()> {
+        self.finishing = true;
         self.write_header()?;
         self.inner.finish()?;
 
@@ -141,17 +143,25 @@ impl<W: Write> GzEncoder<W> {
     }
 
     fn write_header(&mut self) -> io::Result<()> {
-        while !self.header.is_empty() {
-            let n = write_nonzero(self.inner.get_mut(), &self.header)?;
-            self.header.drain(..n);
+        while self.header_pos < self.header.len() {
+            let n = write_nonzero(self.inner.get_mut(), &self.header[self.header_pos..])?;
+            self.header_pos += n;
         }
+        self.header.clear();
+        self.header_pos = 0;
         Ok(())
     }
 }
 
 impl<W: Write> Write for GzEncoder<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        assert_eq!(self.crc_bytes_written, 0);
+        if self.finishing {
+            return if buf.is_empty() {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::BrokenPipe.into())
+            };
+        }
         self.write_header()?;
         let n = self.inner.write(buf)?;
         self.crc.update(&buf[..n]);
@@ -159,7 +169,10 @@ impl<W: Write> Write for GzEncoder<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        assert_eq!(self.crc_bytes_written, 0);
+        if self.finishing {
+            self.try_finish()?;
+            return self.inner.get_mut().flush();
+        }
         self.write_header()?;
         self.inner.flush()
     }
@@ -198,27 +211,19 @@ impl<W: Write> Drop for GzEncoder<W> {
 /// # Examples
 ///
 /// ```
-/// use std::io::prelude::*;
-/// use std::io;
-/// use zlib_rs::stream::Compression;
-/// use zlib_rs::stream::write::{GzEncoder, GzDecoder};
+/// use std::io::{self, Write};
+/// use zlib_rs::stream::{Compression, write::{GzEncoder, GzDecoder}};
 ///
-/// # fn main() {
-/// #    let mut e = GzEncoder::new(Vec::new(), Compression::default());
-/// #    e.write(b"Hello World").unwrap();
-/// #    let bytes = e.finish().unwrap();
-/// #    assert_eq!("Hello World", decode_writer(bytes).unwrap());
+/// # fn main() -> io::Result<()> {
+/// let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+/// encoder.write_all(b"Hello World")?;
+/// let bytes = encoder.finish()?;
+///
+/// let mut decoder = GzDecoder::new(Vec::new());
+/// decoder.write_all(&bytes)?;
+/// assert_eq!(decoder.finish()?, b"Hello World");
+/// # Ok(())
 /// # }
-/// // Uncompresses a gzip encoded vector of bytes and returns a string or error
-/// // Here Vec<u8> implements Write
-/// fn decode_writer(bytes: Vec<u8>) -> io::Result<String> {
-///    let mut writer = Vec::new();
-///    let mut decoder = GzDecoder::new(writer);
-///    decoder.write_all(&bytes[..])?;
-///    writer = decoder.finish()?;
-///    let return_string = String::from_utf8(writer).expect("String parsing error");
-///    Ok(return_string)
-/// }
 /// ```
 #[derive(Debug)]
 pub struct GzDecoder<W: Write> {

@@ -90,7 +90,7 @@ const fn c_ulong_to_usize_wrapping(value: c_ulong) -> usize {
 }
 
 #[cfg(feature = "custom-prefix")]
-#[cfg(any(feature = "export-symbols", feature = "gz"))]
+#[cfg(feature = "export-symbols")]
 macro_rules! prefix {
     ($name:expr) => {
         concat!(env!("LIBZ_RS_SYS_PREFIX"), stringify!($name))
@@ -102,7 +102,7 @@ macro_rules! prefix {
 const _PRE_ONE_DOT_O: () = assert!(env!("CARGO_PKG_VERSION_MAJOR").as_bytes()[0] == b'0');
 
 #[cfg(feature = "semver-prefix")]
-#[cfg(any(feature = "export-symbols", feature = "gz"))]
+#[cfg(feature = "export-symbols")]
 macro_rules! prefix {
     ($name:expr) => {
         concat!(
@@ -121,7 +121,7 @@ macro_rules! prefix {
     not(feature = "semver-prefix"),
     not(any(test, feature = "testing-prefix"))
 ))]
-#[cfg(any(feature = "export-symbols", feature = "gz"))]
+#[cfg(feature = "export-symbols")]
 macro_rules! prefix {
     ($name:expr) => {
         stringify!($name)
@@ -133,14 +133,14 @@ macro_rules! prefix {
     not(feature = "semver-prefix"),
     any(test, feature = "testing-prefix")
 ))]
-#[cfg(any(feature = "export-symbols", feature = "gz"))]
+#[cfg(feature = "export-symbols")]
 macro_rules! prefix {
     ($name:expr) => {
         concat!("LIBZ_RS_SYS_TEST_", stringify!($name))
     };
 }
 
-#[cfg(feature = "gz")]
+#[cfg(all(feature = "gz", feature = "export-symbols"))]
 pub(crate) use prefix;
 
 #[cfg(all(feature = "rust-allocator", feature = "c-allocator"))]
