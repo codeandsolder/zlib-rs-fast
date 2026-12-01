@@ -2,8 +2,8 @@
 //! compressed source bytes are uploaded. Decoded windows never leave CUDA.
 use super::super::{failure, sum_allocation_bytes};
 use super::{
-    Checksum, DeviceInput, Geometry, LaneCapacity, MAX_WINDOW, ResidentEncoder, ResidentPool,
-    WORKGROUP_SIZE, Wrapper, append, stream_header,
+    Checksum, DeviceInput, Geometry, LaneCapacity, MAX_WINDOW, ResidentConfig, ResidentEncoder,
+    ResidentPool, WORKGROUP_SIZE, Wrapper, append, stream_header,
 };
 use crate::{
     ReturnCode,
@@ -507,15 +507,13 @@ impl ResidentEncoder {
         source: &[u8],
         mut scan: ScanAhead<'_>,
         options: GpuTranscodeOptions,
-        distance: u32,
+        settings: ResidentConfig,
         index_tiles: u32,
     ) -> Result<GpuTranscodeResult, GpuMatchError> {
-        let config = options.config;
-        let wrapper = Wrapper::from_bits(config.window_bits)
-            .ok_or_else(|| GpuMatchError::Message("invalid transcode wrapper".into()))?;
+        let wrapper = settings.wrapper;
         let limit = options.output_limit;
         let mut output = Vec::new();
-        let (header, n) = stream_header(wrapper, config.level);
+        let (header, n) = stream_header(wrapper, settings.level);
         if !append(&mut output, &header[..n], limit) {
             return Ok(scan.result(output, ReturnCode::BufError));
         }
@@ -544,7 +542,7 @@ impl ResidentEncoder {
             .memset_zeros(w.error.write()?)
             .map_err(failure)?;
         let source_window = scan.window();
-        let history = (source_window as usize).max(distance as usize - 1);
+        let history = (source_window as usize).max(settings.history());
         let mut b = self.buffers.lock().map_err(GpuMatchError::poisoned)?;
         let mut start = 0;
         while start < scan.decoded() {
@@ -569,21 +567,17 @@ impl ResidentEncoder {
             scan.descriptor_bytes_uploaded = cursor.descriptor_bytes_uploaded;
             scan.pending.drain(..cursor.segment);
             cursor.segment = 0;
-            let input_origin = start.saturating_sub(distance as usize - 1);
+            let input_origin = start.saturating_sub(settings.history());
             let final_window = scan.adler().is_some() && end == scan.decoded();
             let g = Geometry::new(
                 end - input_origin,
                 start - input_origin,
-                distance,
-                options.search_budget,
                 final_window,
-                config,
-                wrapper,
+                settings,
             )?
             .with_index_tiles(index_tiles);
-            b.prepare(g)?;
-            let input = DeviceInput::new(w.raw.read()?, input_origin - origin, g.size)?;
-            self.submit_window(&mut b, g, input)?;
+            let input = DeviceInput::new(w.raw.read()?, input_origin - origin, g)?;
+            self.submit_window(&mut b, input)?;
             // The stream is now busy with index, parse and entropy kernels.
             // Discover the next window's token boundaries on the host before
             // synchronizing for the compact result. No extra thread pool.
@@ -649,6 +643,12 @@ impl ResidentPool {
         options: GpuTranscodeOptions,
         distance: u32,
     ) -> Result<Option<GpuTranscodeResult>, GpuMatchError> {
+        let settings = ResidentConfig::new(options.config, options.search_budget, distance)?;
+        if !matches!(settings.wrapper, Wrapper::Zlib(_)) {
+            return Err(GpuMatchError::Message(
+                "CUDA zlib transcode requires a zlib output wrapper".into(),
+            ));
+        }
         if options.minimum_decoded_len > options.decoded_limit {
             return Ok(None);
         }
@@ -691,7 +691,7 @@ impl ResidentPool {
                         source,
                         ScanAhead::device(index, uploaded),
                         options,
-                        distance,
+                        settings,
                         self.index_tiles,
                     )
                     .map(|result| DeviceAttempt::Complete(Some(result)))
@@ -729,7 +729,7 @@ impl ResidentPool {
             }
         }
         self.acquire(capacity)?
-            .run(|encoder| encoder.transcode(source, scan, options, distance, self.index_tiles))
+            .run(|encoder| encoder.transcode(source, scan, options, settings, self.index_tiles))
             .map(Some)
     }
 }

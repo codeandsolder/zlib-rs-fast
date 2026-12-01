@@ -290,9 +290,11 @@ extern "C" __global__ void inflate_resolve(const Segment* segments,const u16* sy
     if(*error)return;
     const u32 index=blockIdx.y,start=segments[index].start,end=segments[index].end;
     const u8* dictionary=seeds+static_cast<u64>(index)*window;
-    for(u32 pos=start+blockIdx.x*blockDim.x+threadIdx.x;pos<end;pos+=gridDim.x*blockDim.x){
-        const u16 value=symbolic[pos-base];
-        raw[pos-raw_origin]=value<256?static_cast<u8>(value):dictionary[value-256];
+    // Absolute decoded positions can approach UINT32_MAX even though each
+    // allocation is a small window. Iterate in segment-relative coordinates.
+    for(u32 i=blockIdx.x*blockDim.x+threadIdx.x;i<end-start;i+=gridDim.x*blockDim.x){
+        const u16 value=symbolic[start-base+i];
+        raw[start-raw_origin+i]=value<256?static_cast<u8>(value):dictionary[value-256];
     }
 }
 
