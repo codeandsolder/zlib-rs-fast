@@ -122,6 +122,10 @@ impl<T> Pool<T> {
         self.budget
     }
 
+    pub(super) fn can_fit(&self, capacity: Capacity) -> Result<bool, GpuMatchError> {
+        Ok(capacity.bytes()? <= self.hard_limit)
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, State<T>>, GpuMatchError> {
         self.state.lock().map_err(GpuMatchError::poisoned)
     }

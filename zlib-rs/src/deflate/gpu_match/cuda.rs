@@ -286,11 +286,9 @@ fn missing_scratch() -> GpuMatchError {
 
 fn retire_dense_workspace(
     stream: &CudaStream,
-    workspace: Option<Workspace>,
+    mut workspace: Workspace,
 ) -> Result<(), GpuMatchError> {
-    retire_workspace(stream, move || {
-        workspace.map_or(Ok(()), |mut workspace| workspace.discard_all())
-    })
+    retire_workspace(stream, move || workspace.discard_all())
 }
 
 impl DenseBounds {
@@ -301,8 +299,8 @@ impl DenseBounds {
             && self.results >= requested.results
     }
 
-    fn for_batch(batch: &GpuBatch) -> Self {
-        batch
+    fn for_batch(batch: &GpuBatch) -> Result<Self, GpuMatchError> {
+        let bounds = batch
             .inputs
             .iter()
             .fold(Self::INITIAL, |mut bounds, input| {
@@ -314,7 +312,24 @@ impl DenseBounds {
                     bounds.aligned_input = bounds.aligned_input.max(len);
                 }
                 bounds
-            })
+            });
+        // Cache identity is the actual rounded capacity, not the last input
+        // length. Nearby requests reuse buffers within the same size class.
+        Ok(Self {
+            input: allocation_capacity(bounds.input)?,
+            aligned_input: allocation_capacity(bounds.aligned_input)?,
+            predecessors: allocation_capacity(bounds.predecessors)?,
+            results: allocation_capacity(bounds.results)?,
+        })
+    }
+
+    const fn worst_case(len: usize) -> Self {
+        Self {
+            input: len.div_ceil(4),
+            aligned_input: len,
+            predecessors: len.saturating_sub(2).div_ceil(2),
+            results: len,
+        }
     }
 }
 
@@ -331,7 +346,7 @@ enum Resource {
 impl Resource {
     fn retire(self) -> Result<(), GpuMatchError> {
         match self {
-            Self::Dense { stream, workspace } => retire_dense_workspace(&stream, Some(*workspace)),
+            Self::Dense { stream, workspace } => retire_dense_workspace(&stream, *workspace),
             Self::Resident(encoder) => encoder.retire(),
         }
     }
@@ -339,7 +354,7 @@ impl Resource {
     fn dense(stream: &Arc<CudaStream>) -> Result<Self, CreationFailure> {
         let mut workspace = Workspace::empty();
         if let Err(primary) = workspace.initialize(stream) {
-            let cleanup = retire_dense_workspace(stream, Some(workspace));
+            let cleanup = retire_dense_workspace(stream, workspace);
             return Err(CreationFailure { primary, cleanup });
         }
         Ok(Self::Dense {
@@ -361,14 +376,9 @@ fn dense_geometry(total_bytes: usize, max_grid_x: u32) -> Result<SearchGeometry,
     let grid_positions = u64::from(max_grid_x) * u64::from(WORKGROUP_SIZE);
     let limit = usize::try_from(grid_positions.min(u64::from(u32::MAX))).unwrap_or(usize::MAX);
     let fits = |len: usize| {
-        DenseBounds {
-            input: len.div_ceil(4),
-            aligned_input: len,
-            predecessors: len.saturating_sub(2).div_ceil(2),
-            results: len,
-        }
-        .bytes()
-        .is_ok_and(|bytes| bytes <= total_bytes)
+        DenseBounds::worst_case(len)
+            .bytes()
+            .is_ok_and(|bytes| bytes <= total_bytes)
     };
     let mut low = 0;
     let mut high = limit;
@@ -528,7 +538,7 @@ impl CudaBackend {
     }
 
     pub(super) fn execute(&self, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
-        let capacity = Capacity::Dense(DenseBounds::for_batch(batch));
+        let capacity = Capacity::Dense(DenseBounds::for_batch(batch)?);
         self.pool
             .acquire(capacity, || Resource::dense(&self.stream))?
             .run(|resource| {
@@ -616,19 +626,44 @@ mod tests {
         assert_eq!(small_grid.max_part_len, 7 * WORKGROUP_SIZE as usize);
         let bounded = dense_geometry(1024 * 1024, u32::MAX)?;
         let len = bounded.max_part_len;
-        let bytes = |len: usize| {
-            DenseBounds {
-                input: len.div_ceil(4),
-                aligned_input: len,
-                predecessors: len.saturating_sub(2).div_ceil(2),
-                results: len,
-            }
-            .bytes()
-        };
+        let bytes = |len: usize| DenseBounds::worst_case(len).bytes();
         assert!(bytes(len)? <= 1024 * 1024);
         assert!(bytes(len + 1)? > 1024 * 1024);
         assert!(dense_geometry(1, 7).is_err());
         assert!(dense_geometry(1024, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dense_batch_bounds_cover_every_layout_and_round_once() -> Result<(), GpuMatchError> {
+        let input = b"abc".repeat(344);
+        let packed = super::super::prepare_input(
+            0,
+            &input,
+            7,
+            super::super::DEFAULT_MAX_DIST,
+            super::super::InputPreparation::ForcedCuda(InputLayout::Packed),
+        )?;
+        let aligned = super::super::prepare_input(
+            1,
+            &input[..1025],
+            7,
+            super::super::DEFAULT_MAX_DIST,
+            super::super::InputPreparation::ForcedCuda(InputLayout::Aligned),
+        )?;
+        let batch = GpuBatch::new(vec![packed, aligned])?;
+        let bounds = DenseBounds::for_batch(&batch)?;
+        assert_eq!(bounds.results, allocation_capacity(input.len())?);
+        assert_eq!(bounds.aligned_input, allocation_capacity(1025)?);
+        for input in &batch.inputs {
+            assert!(bounds.input >= input.input_words.len());
+            assert!(bounds.predecessors >= input.predecessors.len());
+        }
+        assert_eq!(
+            bounds.bytes()?,
+            (bounds.input + bounds.aligned_input + bounds.predecessors + bounds.results)
+                * size_of::<u32>()
+        );
         Ok(())
     }
 

@@ -109,7 +109,9 @@ workspace state, and the initial free-memory ceiling. The normal budget
 is 75% of free memory at backend initialization; an oversized request may
 run exclusively if it fits that ceiling. Requests exceeding it return a
 typed `CudaMemoryLimit` error. Admission is FIFO, and idle resources of
-either kind can be reclaimed to admit the next request. Growth retires the previous scratch allocation on its owning
-stream before requesting the replacement. Reservations bound the retained
-logical allocation sizes, not driver memory-pool retention, allocation
-granularity, or VRAM used by other CUDA contexts.
+either kind can be reclaimed to admit the next request. Growth retires the
+previous scratch allocation on its owning stream before requesting the
+replacement. If the optional whole-source entropy index cannot fit, use the
+bounded streaming index instead. Reservations bound the retained logical
+allocation sizes, not driver memory-pool retention, allocation granularity,
+or VRAM used by other searchers or processes.

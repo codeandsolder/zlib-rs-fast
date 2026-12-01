@@ -51,10 +51,14 @@ pub struct GpuCudaStats {
     pub memory_ceiling_bytes: usize,
     pub reserved_bytes: usize,
     pub peak_reserved_bytes: usize,
+    /// Number of active dense and resident leases combined.
     pub active_lanes: usize,
+    /// Number of retained idle dense and resident workspaces combined.
     pub idle_lanes: usize,
     pub peak_active_lanes: usize,
+    /// The single dense stream has an active lease.
     pub dense_active: bool,
+    /// The dense stream retains an idle workspace.
     pub dense_idle: bool,
 }
 

@@ -763,41 +763,36 @@ impl ResidentPool {
             .min(MAX_WINDOW)
             .min(options.decoded_limit as usize)
             .max(1);
-        let capacity = LaneCapacity::transcode(
-            window,
-            if index::eligible(source) {
-                source.len()
-            } else {
-                0
-            },
-        );
         let mut uploaded = 0;
         if options.output_limit > 2 && index::eligible(source) {
-            uploaded = source.len();
-            let result = self.acquire(capacity)?.run(|encoder| {
-                let Some(index) = encoder.decoder.device_index(
-                    source,
-                    options.decoded_limit,
-                    u32::try_from(options.window.get().min(MAX_WINDOW)).map_err(failure)?,
-                )?
-                else {
-                    return Ok(DeviceAttempt::Unavailable);
-                };
-                if index.decoded < options.minimum_decoded_len {
-                    return Ok(DeviceAttempt::Complete(None));
-                }
-                encoder
-                    .transcode(
+            let capacity = LaneCapacity::transcode(window, source.len());
+            if self.pool.can_fit(super::Capacity::Resident(capacity))? {
+                uploaded = source.len();
+                let result = self.acquire(capacity)?.run(|encoder| {
+                    let Some(index) = encoder.decoder.device_index(
                         source,
-                        ScanAhead::device(index, uploaded),
-                        options,
-                        settings,
-                        self.index_tiles,
-                    )
-                    .map(|result| DeviceAttempt::Complete(Some(result)))
-            })?;
-            if let DeviceAttempt::Complete(result) = result {
-                return Ok(result);
+                        options.decoded_limit,
+                        u32::try_from(options.window.get().min(MAX_WINDOW)).map_err(failure)?,
+                    )?
+                    else {
+                        return Ok(DeviceAttempt::Unavailable);
+                    };
+                    if index.decoded < options.minimum_decoded_len {
+                        return Ok(DeviceAttempt::Complete(None));
+                    }
+                    encoder
+                        .transcode(
+                            source,
+                            ScanAhead::device(index, uploaded),
+                            options,
+                            settings,
+                            self.index_tiles,
+                        )
+                        .map(|result| DeviceAttempt::Complete(Some(result)))
+                })?;
+                if let DeviceAttempt::Complete(result) = result {
+                    return Ok(result);
+                }
             }
         }
         // Resource-bounded speculation is optional. Preserve the complete
@@ -828,7 +823,7 @@ impl ResidentPool {
                 return Ok(None);
             }
         }
-        self.acquire(capacity)?
+        self.acquire(LaneCapacity::transcode(window, 0))?
             .run(|encoder| encoder.transcode(source, scan, options, settings, self.index_tiles))
             .map(Some)
     }
