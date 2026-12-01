@@ -216,11 +216,7 @@ fn gz_error_access() -> Result<(), ()> {
 fn gz_direct_write() -> Result<(), ()> {
     // Create a temporary directory that will be automatically removed when
     // temp_dir goes out of scope.
-    let temp_dir_path = if cfg!(target_os = "wasi") {
-        std::path::PathBuf::from("/tmp/")
-    } else {
-        std::env::temp_dir()
-    };
+    let temp_dir_path = temp_base();
     let temp_dir = tempfile::TempDir::new_in(temp_dir_path).map_err(|_| ())?;
     let temp_path = temp_dir.path();
 

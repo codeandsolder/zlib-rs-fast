@@ -3787,6 +3787,15 @@ mod tests {
     // Cargo runs unit tests from the package root; fixture paths must not embed
     // the build machine's checkout directory.
 
+    // WASI has no ambient temporary directory; the runner preopens /tmp.
+    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+        if cfg!(target_os = "wasi") {
+            tempfile::tempdir_in("/tmp")
+        } else {
+            tempfile::tempdir()
+        }
+    }
+
     fn test_seek(state: &mut GzState, offset: i64, whence: c_int) -> i64 {
         // SAFETY: the state remains live, initialized and uniquely borrowed
         // for the duration of this C ABI call.
@@ -5052,7 +5061,7 @@ mod tests {
         ];
         // One collision-free directory owns every case and is cleaned up on
         // normal return or assertion unwinding.
-        let temp = tempfile::tempdir().map_err(|_| "failed to create test directory")?;
+        let temp = tempdir().map_err(|_| "failed to create test directory")?;
         for (index, (operation, direct)) in cases.into_iter().enumerate() {
             let path = temp.path().join(format!("case-{index}.gz"));
             let path_c =
@@ -5527,7 +5536,7 @@ mod tests {
 
     #[test]
     fn large_gzip_read_keeps_abi_cursor_in_owned_output() -> Result<(), ()> {
-        let temp = tempfile::tempdir().map_err(|_| ())?;
+        let temp = tempdir().map_err(|_| ())?;
         let path = temp.path().join("read-cursor.gz");
         let path_c = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| ())?;
         let input = vec![b'A'; 8192];
