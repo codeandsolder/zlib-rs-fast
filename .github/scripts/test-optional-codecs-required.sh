@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-classifier="$(cd "$(dirname "$0")" && pwd)/optional-codecs-required.sh"
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
+mkdir -p "$fixture/.github/scripts"
+cp .github/scripts/optional-codecs-required.sh "$fixture/.github/scripts/optional-codecs-required.sh"
 cd "$fixture"
 git init -q -b main
 git config user.name 'Codec classifier test'
@@ -18,7 +19,7 @@ check() {
   local expected="$1"
   shift
   local actual
-  actual=$(bash "$classifier" "$@")
+  actual=$(bash .github/scripts/optional-codecs-required.sh "$@")
   [[ "$actual" == "$expected" ]] || {
     printf 'Expected %s, got %s: %s\n' "$expected" "$actual" "$*" >&2
     exit 1
