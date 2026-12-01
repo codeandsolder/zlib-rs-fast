@@ -1403,6 +1403,22 @@ mod tests {
         assert!(GpuMatchError::WorkspacePoisoned.source().is_none());
     }
 
+    #[cfg(not(feature = "vulkan"))]
+    #[test]
+    fn cuda_only_rejects_vulkan_selection_before_device_access() {
+        assert!(
+            matches!(GpuMatchSearcher::new(None), Err(GpuMatchError::Message(message)) if message.contains("Vulkan requires"))
+        );
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn vulkan_only_rejects_cuda_selection_before_device_access() {
+        assert!(
+            matches!(GpuMatchSearcher::new(Some("cuda:0")), Err(GpuMatchError::Message(message)) if message.contains("CUDA requires"))
+        );
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     fn invalid_cuda_ordinal_preserves_parse_error_without_device_access() {
