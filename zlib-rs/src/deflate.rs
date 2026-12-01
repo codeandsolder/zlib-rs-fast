@@ -48,15 +48,16 @@ pub use gpu_match::{GpuResidentStats, GpuTranscodeOptions, GpuTranscodeResult};
 
 pub type Pos = u16;
 
-// SAFETY: This struct must have the same layout as [`z_stream`], so that casts and transmutations
-// between the two can work without UB.
+// ABI layout is checked below. Caller-owned cursor fields may be uninitialized
+// until the operation that actually consumes them; copying their storage does
+// not read their values. All library-owned fields are initialized by init.
 #[repr(C)]
 pub struct DeflateStream<'a> {
-    pub(crate) next_in: *mut crate::c_api::Bytef,
-    pub(crate) avail_in: crate::c_api::uInt,
+    pub(crate) next_in: MaybeUninit<*mut crate::c_api::Bytef>,
+    pub(crate) avail_in: MaybeUninit<crate::c_api::uInt>,
     pub(crate) total_in: crate::c_api::z_size,
-    pub(crate) next_out: *mut crate::c_api::Bytef,
-    pub(crate) avail_out: crate::c_api::uInt,
+    pub(crate) next_out: MaybeUninit<*mut crate::c_api::Bytef>,
+    pub(crate) avail_out: MaybeUninit<crate::c_api::uInt>,
     pub(crate) total_out: crate::c_api::z_size,
     pub(crate) msg: *const core::ffi::c_char,
     pub(crate) state: StatePtr<State<'a>>,
@@ -84,18 +85,21 @@ impl<'io> InputCursor<'io> {
     /// the cursor lifetime, including any contiguous bytes offered by a slice budget.
     /// Only zero-length input may use a null pointer.
     const unsafe fn from_stream(stream: &DeflateStream<'_>) -> Self {
+        // SAFETY: the caller guarantees initialized input cursor fields.
+        let (next_in, avail_in) =
+            unsafe { (stream.next_in.assume_init(), stream.avail_in.assume_init()) };
         Self {
-            next_in: stream.next_in,
-            avail_in: stream.avail_in,
+            next_in,
+            avail_in,
             total_in: stream.total_in,
-            start_in: stream.next_in,
+            start_in: next_in,
             _input: PhantomData,
         }
     }
 
     const fn apply(self, stream: &mut DeflateStream<'_>) {
-        stream.next_in = self.next_in;
-        stream.avail_in = self.avail_in;
+        stream.next_in.write(self.next_in);
+        stream.avail_in.write(self.avail_in);
         stream.total_in = self.total_in;
     }
 
@@ -334,17 +338,24 @@ impl OutputCursor<'_> {
     /// the cursor lifetime, including contiguous bytes offered by budget refills.
     /// Only zero-length output may use a null pointer.
     const unsafe fn from_stream(stream: &DeflateStream<'_>) -> Self {
+        // SAFETY: the caller guarantees initialized output cursor fields.
+        let (cursor, remaining) = unsafe {
+            (
+                stream.next_out.assume_init(),
+                stream.avail_out.assume_init(),
+            )
+        };
         Self {
-            cursor: stream.next_out,
-            remaining: stream.avail_out,
+            cursor,
+            remaining,
             total: stream.total_out,
             _output: PhantomData,
         }
     }
 
     const fn apply(self, stream: &mut DeflateStream<'_>) {
-        stream.next_out = self.cursor;
-        stream.avail_out = self.remaining;
+        stream.next_out.write(self.cursor);
+        stream.avail_out.write(self.remaining);
         stream.total_out = self.total;
     }
 
@@ -553,26 +564,15 @@ impl<'a> DeflateStream<'a> {
     ///
     /// Behavior is undefined if any of the following conditions are violated:
     ///
-    /// - `strm` satisfies the conditions of [`pointer::as_mut`]
-    /// - if not `NULL`, `strm` as initialized using [`init`] or similar
-    ///
-    /// [`pointer::as_mut`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_mut
+    /// - A non-null `strm` denotes aligned, writable stream storage for the returned lifetime.
+    /// - if not `NULL`, `strm` was initialized using [`init`] or the C ABI initializer;
+    ///   the caller cursor fields need not be initialized.
     #[inline]
     pub unsafe fn from_stream_mut(strm: *mut z_stream) -> Option<&'a mut Self> {
-        {
-            // Safety: ptr points to a valid value of type z_stream (if non-null)
-            let stream = unsafe { strm.as_ref() }?;
+        // SAFETY: the caller guarantees the initialized allocator and state fields.
+        unsafe { crate::c_api::checked_state(strm.cast_const())? };
 
-            if stream.zalloc.is_none() || stream.zfree.is_none() {
-                return None;
-            }
-
-            if stream.state.is_null() {
-                return None;
-            }
-        }
-
-        // SAFETY: DeflateStream has an equivalent layout as z_stream
+        // SAFETY: layout is verified; the caller cursor fields permit uninitialized storage.
         unsafe { strm.cast::<DeflateStream>().as_mut() }
     }
 
@@ -580,27 +580,15 @@ impl<'a> DeflateStream<'a> {
     ///
     /// Behavior is undefined if any of the following conditions are violated:
     ///
-    /// - `strm` satisfies the conditions of [`pointer::as_ref`]
+    /// - A non-null `strm` denotes aligned, readable stream storage for the returned lifetime.
     /// - if not `NULL`, `strm` as initialized using [`init`] or similar
-    ///
-    /// [`pointer::as_ref`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_ref
     #[must_use = "The returned option indicates whether the stream has the requested state."]
     #[inline]
     pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
-        {
-            // Safety: ptr points to a valid value of type z_stream (if non-null)
-            let stream = unsafe { strm.as_ref() }?;
+        // SAFETY: the caller guarantees the initialized allocator and state fields.
+        unsafe { crate::c_api::checked_state(strm)? };
 
-            if stream.zalloc.is_none() || stream.zfree.is_none() {
-                return None;
-            }
-
-            if stream.state.is_null() {
-                return None;
-            }
-        }
-
-        // SAFETY: DeflateStream has an equivalent layout as z_stream
+        // SAFETY: DeflateStream has an equivalent layout as z_stream; its caller cursor fields allow uninitialized storage.
         unsafe { strm.cast::<DeflateStream>().as_ref() }
     }
 
@@ -650,11 +638,11 @@ impl<'a> DeflateStream<'a> {
 
         let state = inner.state.cast::<State<'a>>();
         Ok(Self {
-            next_in: inner.next_in.cast_mut(),
-            avail_in: inner.avail_in,
+            next_in: MaybeUninit::new(inner.next_in.cast_mut()),
+            avail_in: MaybeUninit::new(inner.avail_in),
             total_in: inner.total_in,
-            next_out: inner.next_out,
-            avail_out: inner.avail_out,
+            next_out: MaybeUninit::new(inner.next_out),
+            avail_out: MaybeUninit::new(inner.avail_out),
             total_out: inner.total_out,
             msg: inner.msg.cast_const(),
             // SAFETY: successful initialization created the exclusively owned State.
@@ -993,7 +981,9 @@ pub unsafe fn params(stream: &mut DeflateStream, level: i32, strategy: Strategy)
 
         let state = &mut *stream.state;
 
-        if stream.avail_in != 0
+        // SAFETY: the flush above required initialized input fields and preserved them.
+        let avail_in = unsafe { stream.avail_in.assume_init() };
+        if avail_in != 0
             || unflushed_block_span(state.strstart, state.block_start).1 != 0
             || state.lookahead != 0
         {
@@ -3354,7 +3344,8 @@ fn flush_bytes(
 /// may be uninitialized. Both spans must remain live for the complete call
 /// and must not overlap one another, the codec state, or registered header
 /// storage. A zero-length input may be null; null output is rejected.
-/// The stream must contain a live initialized compression state.
+/// The stream must contain a live initialized compression state. All four
+/// caller-owned cursor fields must be initialized before this call.
 #[cfg_attr(
     feature = "__internal-api",
     doc = r"
@@ -3367,12 +3358,21 @@ fn raw_step(stream: &mut DeflateStream<'_>) {
 "
 )]
 pub unsafe fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
-    let result = if stream.next_out.is_null()
-        || (stream.avail_in != 0 && stream.next_in.is_null())
+    // SAFETY: this entry point requires initialized input and output cursor fields.
+    let (next_in, avail_in, next_out, avail_out) = unsafe {
+        (
+            stream.next_in.assume_init(),
+            stream.avail_in.assume_init(),
+            stream.next_out.assume_init(),
+            stream.avail_out.assume_init(),
+        )
+    };
+    let result = if next_out.is_null()
+        || (avail_in != 0 && next_in.is_null())
         || (stream.state.status == Status::Finish && flush != DeflateFlush::Finish)
     {
         ReturnCode::StreamError
-    } else if stream.avail_out == 0 {
+    } else if avail_out == 0 {
         ReturnCode::BufError
     } else {
         // SAFETY: the raw deflate caller supplies the complete I/O contract.
@@ -4050,17 +4050,20 @@ fn compress_into_stream<O: WritableBytes + ?Sized>(
     final_flush: DeflateFlush,
 ) -> (usize, ReturnCode) {
     let output_len = output.len();
-    stream.next_in = input.as_ptr().cast_mut();
-    stream.avail_in = 0; // let SliceBudget issue the first chunk
-    stream.next_out = output.byte_ptr();
-    stream.avail_out = 0; // let SliceBudget issue the first chunk
+    stream.next_in.write(input.as_ptr().cast_mut());
+    stream.avail_in.write(0); // let SliceBudget issue the first chunk
+    stream.next_out.write(output.byte_ptr());
+    stream.avail_out.write(0); // let SliceBudget issue the first chunk
 
     let mut output_budget = SliceBudget::new(output_len);
     let mut input_budget = SliceBudget::new(input.len());
 
     let return_code = loop {
-        output_budget.refill(&mut stream.avail_out);
-        input_budget.refill(&mut stream.avail_in);
+        // SAFETY: both avail fields were initialized above and each codec step preserves them.
+        unsafe {
+            output_budget.refill(stream.avail_out.assume_init_mut());
+            input_budget.refill(stream.avail_in.assume_init_mut());
+        }
 
         let flush = if input_budget.pending() > 0 {
             DeflateFlush::NoFlush
@@ -4080,12 +4083,13 @@ fn compress_into_stream<O: WritableBytes + ?Sized>(
 
     // The public zlib total_out counter may wrap on 64-bit Windows (32-bit c_ulong).
     // Recover the exact Rust-slice length from caller output budgets instead.
-    let produced = output_budget.processed(stream.avail_out);
+    // SAFETY: the initialized output cursor was preserved through each codec step.
+    let produced = output_budget.processed(unsafe { stream.avail_out.assume_init() });
     // A reused stream must not retain pointers into either caller buffer.
-    stream.next_in = core::ptr::null_mut();
-    stream.next_out = core::ptr::null_mut();
-    stream.avail_in = 0;
-    stream.avail_out = 0;
+    stream.next_in.write(core::ptr::null_mut());
+    stream.next_out.write(core::ptr::null_mut());
+    stream.avail_in.write(0);
+    stream.avail_out.write(0);
 
     (produced, return_code)
 }
@@ -5028,9 +5032,11 @@ mod test {
             assert_eq!(header_status, ReturnCode::Ok);
             let predicted = bound(Some(stream), 0);
             let mut encoded = [0u8; 128];
-            stream.next_out = encoded.as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(encoded.len())
-                .map_err(|_| "output buffer exceeds C unsigned")?;
+            stream.next_out.write(encoded.as_mut_ptr());
+            stream.avail_out.write(
+                crate::c_api::uInt::try_from(encoded.len())
+                    .map_err(|_| "output buffer exceeds C unsigned")?,
+            );
             assert_eq!(
                 {
                     // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
@@ -5039,8 +5045,11 @@ mod test {
                 ReturnCode::StreamEnd
             );
             let written = encoded.len()
-                - usize::try_from(stream.avail_out)
-                    .map_err(|_| "output remaining count exceeds pointer width")?;
+                - usize::try_from(
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_out.assume_init() },
+                )
+                .map_err(|_| "output remaining count exceeds pointer width")?;
             assert!(written <= predicted);
             assert_eq!(&encoded[10..13], &[1, 0, 0x5a]);
             assert!(end(stream).is_ok());
@@ -5079,9 +5088,11 @@ mod test {
         stream.total_in = total;
 
         let mut encoded = [0u8; 128];
-        stream.next_out = encoded.as_mut_ptr();
-        stream.avail_out = crate::c_api::uInt::try_from(encoded.len())
-            .map_err(|_| "output fixture exceeds C unsigned")?;
+        stream.next_out.write(encoded.as_mut_ptr());
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(encoded.len())
+                .map_err(|_| "output fixture exceeds C unsigned")?,
+        );
         assert_eq!(
             {
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
@@ -5090,8 +5101,11 @@ mod test {
             ReturnCode::StreamEnd
         );
         let written = encoded.len()
-            - usize::try_from(stream.avail_out)
-                .map_err(|_| "output remaining count exceeds pointer width")?;
+            - usize::try_from(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_out.assume_init() },
+            )
+            .map_err(|_| "output remaining count exceeds pointer width")?;
         assert!(written >= 18);
         assert_eq!(&encoded[written - 8..written - 4], &[0, 0, 0, 0]);
         assert_eq!(&encoded[written - 4..written], &[19, 0, 0, 0]);
@@ -5677,12 +5691,16 @@ mod test {
             let mut stream = DeflateStream::new(DeflateConfig::new(level))
                 .map_err(|_| "valid deflate initialization failed")?;
             let mut output = vec![0u8; compress_bound(source.len()) + 64];
-            stream.next_in = source.as_ptr().cast_mut();
-            stream.avail_in = crate::c_api::uInt::try_from(source.len())
-                .map_err(|_| "test input exceeds ABI length")?;
-            stream.next_out = output.as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(output.len())
-                .map_err(|_| "test output exceeds ABI length")?;
+            stream.next_in.write(source.as_ptr().cast_mut());
+            stream.avail_in.write(
+                crate::c_api::uInt::try_from(source.len())
+                    .map_err(|_| "test input exceeds ABI length")?,
+            );
+            stream.next_out.write(output.as_mut_ptr());
+            stream.avail_out.write(
+                crate::c_api::uInt::try_from(output.len())
+                    .map_err(|_| "test output exceeds ABI length")?,
+            );
 
             assert_eq!(
                 {
@@ -5691,7 +5709,11 @@ mod test {
                 },
                 ReturnCode::Ok
             );
-            assert_eq!(stream.avail_in, 0);
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_in.assume_init() },
+                0
+            );
             assert!(
                 stream.state.block_start < 0,
                 "level {level} did not leave a block spanning a window slide"
@@ -5770,12 +5792,16 @@ mod test {
                 let mut stream = DeflateStream::new(config)
                     .map_err(|_| "valid window configuration failed to initialize")?;
                 let mut output = vec![0u8; compress_bound(source.len()) + 64];
-                stream.next_in = source.as_ptr().cast_mut();
-                stream.avail_in = crate::c_api::uInt::try_from(source.len())
-                    .map_err(|_| "test input exceeds ABI length")?;
-                stream.next_out = output.as_mut_ptr();
-                stream.avail_out = crate::c_api::uInt::try_from(output.len())
-                    .map_err(|_| "test output exceeds ABI length")?;
+                stream.next_in.write(source.as_ptr().cast_mut());
+                stream.avail_in.write(
+                    crate::c_api::uInt::try_from(source.len())
+                        .map_err(|_| "test input exceeds ABI length")?,
+                );
+                stream.next_out.write(output.as_mut_ptr());
+                stream.avail_out.write(
+                    crate::c_api::uInt::try_from(output.len())
+                        .map_err(|_| "test output exceeds ABI length")?,
+                );
 
                 assert_eq!(
                     {
@@ -5785,7 +5811,11 @@ mod test {
                     ReturnCode::StreamEnd,
                     "window bits {window_bits}, level {level}"
                 );
-                assert_eq!(stream.avail_in, 0);
+                assert_eq!(
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_in.assume_init() },
+                    0
+                );
                 let written = usize::try_from(stream.total_out)
                     .map_err(|_| "test output count exceeds host usize")?;
                 assert!(end(&mut stream).is_ok());
@@ -5831,9 +5861,10 @@ mod test {
     }
 
     fn set_test_input(stream: &mut DeflateStream<'_>, input: &[u8]) -> Result<(), ReturnCode> {
-        stream.avail_in =
-            crate::c_api::uInt::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?;
-        stream.next_in = input.as_ptr().cast_mut();
+        stream
+            .avail_in
+            .write(crate::c_api::uInt::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?);
+        stream.next_in.write(input.as_ptr().cast_mut());
         Ok(())
     }
 
@@ -5841,9 +5872,10 @@ mod test {
         stream: &mut DeflateStream<'_>,
         output: &mut [u8],
     ) -> Result<(), ReturnCode> {
-        stream.avail_out =
-            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
-        stream.next_out = output.as_mut_ptr();
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?,
+        );
+        stream.next_out.write(output.as_mut_ptr());
         Ok(())
     }
 
@@ -5863,7 +5895,11 @@ mod test {
             },
             ReturnCode::Ok
         );
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
         Ok(())
     }
 
@@ -5875,7 +5911,11 @@ mod test {
             },
             ReturnCode::StreamEnd
         );
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
         let written = usize::try_from(stream.total_out).map_err(|_| ReturnCode::StreamError)?;
         assert!(end(stream).is_ok());
         Ok(written)
@@ -5972,7 +6012,11 @@ mod test {
             },
             ReturnCode::Ok
         );
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
         assert_eq!(stream.state.strstart, 0);
         assert_eq!(stream.state.lookahead, source.len());
         assert_eq!(reset_keep(&mut stream), ReturnCode::Ok);
@@ -6018,7 +6062,11 @@ mod test {
             },
             ReturnCode::Ok
         );
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
         assert_eq!(stream.state.strstart, 0);
         assert!(stream
             .state
@@ -6244,18 +6292,24 @@ mod test {
             let mut owned = ScopedDeflateStream::new(&mut raw, config)?;
             let stream = owned.stream()?;
             let mut output = vec![0u8; compress_bound(before.len() + after.len()) + 1024];
-            stream.next_in = before.as_ptr().cast_mut();
-            stream.avail_in = before
-                .len()
-                .try_into()
-                .map_err(|_| SchedulerFixtureError::Invariant("input too long"))?;
-            stream.next_out = output.as_mut_ptr();
-            stream.avail_out = output
-                .len()
-                .try_into()
-                .map_err(|_| SchedulerFixtureError::Invariant("output too long"))?;
+            stream.next_in.write(before.as_ptr().cast_mut());
+            stream.avail_in.write(
+                before
+                    .len()
+                    .try_into()
+                    .map_err(|_| SchedulerFixtureError::Invariant("input too long"))?,
+            );
+            stream.next_out.write(output.as_mut_ptr());
+            stream.avail_out.write(
+                output
+                    .len()
+                    .try_into()
+                    .map_err(|_| SchedulerFixtureError::Invariant("output too long"))?,
+            );
 
-            while stream.avail_in > 0 {
+            while
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() } > 0 {
                 assert_eq!(
                     {
                         // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
@@ -6263,7 +6317,11 @@ mod test {
                     },
                     ReturnCode::Ok
                 );
-                assert_ne!(stream.avail_out, 0);
+                assert_ne!(
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_out.assume_init() },
+                    0
+                );
             }
             assert_eq!(
                 {
@@ -6274,22 +6332,32 @@ mod test {
             );
             assert_eq!(i32::from(stream.state.level), new_level);
 
-            stream.next_in = after.as_ptr().cast_mut();
-            stream.avail_in = after
-                .len()
-                .try_into()
-                .map_err(|_| SchedulerFixtureError::Invariant("tail too long"))?;
+            stream.next_in.write(after.as_ptr().cast_mut());
+            stream.avail_in.write(
+                after
+                    .len()
+                    .try_into()
+                    .map_err(|_| SchedulerFixtureError::Invariant("tail too long"))?,
+            );
             loop {
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
                 match unsafe { deflate(stream, DeflateFlush::Finish) } {
-                    ReturnCode::Ok => assert_ne!(stream.avail_out, 0),
+                    ReturnCode::Ok => assert_ne!(
+                        // SAFETY: this fixture initialized the cursor field before use.
+                        unsafe { stream.avail_out.assume_init() },
+                        0
+                    ),
                     ReturnCode::StreamEnd => break,
                     other => return Err(SchedulerFixtureError::Native(other)),
                 }
             }
             let written = usize::try_from(stream.total_out)
                 .map_err(|_| SchedulerFixtureError::Invariant("output size exceeds usize"))?;
-            assert_eq!(stream.avail_in, 0);
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_in.assume_init() },
+                0
+            );
             assert!(end(stream).is_ok());
             drop(owned);
 
@@ -6506,11 +6574,11 @@ mod test {
         let source = *b"cursorruntime";
         let mut destination = [0u8; 16];
         let mut stream = DeflateStream::new(DeflateConfig::new(6))?;
-        stream.next_in = source.as_ptr().cast_mut();
-        stream.avail_in = 8;
+        stream.next_in.write(source.as_ptr().cast_mut());
+        stream.avail_in.write(8);
         stream.total_in = crate::c_api::z_size::MAX - 2;
-        stream.next_out = destination.as_mut_ptr();
-        stream.avail_out = 16;
+        stream.next_out.write(destination.as_mut_ptr());
+        stream.avail_out.write(16);
         stream.total_out = crate::c_api::z_size::MAX - 1;
         stream.data_type = crate::c_api::Z_TEXT;
 
@@ -6531,12 +6599,28 @@ mod test {
             }
         };
         assert_eq!(first, 5);
-        assert_eq!(stream.avail_in, 3);
-        assert_eq!(stream.avail_out, 13);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            3
+        );
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_out.assume_init() },
+            13
+        );
         assert_eq!(stream.total_in, 2);
         assert_eq!(stream.total_out, 1);
-        assert_eq!(stream.next_in, source.as_ptr().wrapping_add(5).cast_mut());
-        assert_eq!(stream.next_out, destination.as_mut_ptr().wrapping_add(3));
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.next_in.assume_init() },
+            source.as_ptr().wrapping_add(5).cast_mut()
+        );
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.next_out.assume_init() },
+            destination.as_mut_ptr().wrapping_add(3)
+        );
         assert_eq!(&destination[..3], &source[..3]);
         assert_eq!(&stream.state.window.filled()[..5], &source[..5]);
         assert_eq!(
@@ -6563,8 +6647,16 @@ mod test {
             }
         };
         assert_eq!(second, (2, 3));
-        assert_eq!(stream.avail_in, 1);
-        assert_eq!(stream.avail_out, 11);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            1
+        );
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_out.assume_init() },
+            11
+        );
         assert_eq!(stream.total_in, 4);
         assert_eq!(stream.total_out, 3);
         assert_eq!(&destination[..3], &source[..3]);
@@ -6597,8 +6689,8 @@ mod test {
     fn input_cursor_history_survives_contiguous_budget_refills() -> Result<(), ReturnCode> {
         let source = b"0123456789abcdef";
         let mut stream = DeflateStream::new(DeflateConfig::new(0))?;
-        stream.next_in = source.as_ptr().cast_mut();
-        stream.avail_in = 3;
+        stream.next_in.write(source.as_ptr().cast_mut());
+        stream.avail_in.write(3);
         // SAFETY: the entire source remains readable across both issued chunks.
         let mut cursor = unsafe { InputCursor::from_stream(&stream) };
         cursor.consume(3);
@@ -6628,8 +6720,8 @@ mod test {
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
             .ok_or("freshly initialized deflate stream was not usable")?;
         stream.total_out = crate::c_api::z_size::MAX - 1;
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out = 128; // Fixed-size output array.
+        stream.next_out.write(output.as_mut_ptr());
+        stream.avail_out.write(128); // Fixed-size output array.
 
         assert_eq!(
             {
@@ -6638,7 +6730,9 @@ mod test {
             },
             ReturnCode::StreamEnd
         );
-        let written = output.len() - stream.avail_out as usize;
+        let written = output.len() -
+        // SAFETY: this fixture initialized the cursor field before use.
+        unsafe { stream.avail_out.assume_init() } as usize;
         assert!(written >= 8);
         assert_eq!(
             stream.total_out,
@@ -6771,12 +6865,14 @@ mod test {
 
         let input = b"plain text that is compressible plain text that is compressible";
         let mut output = [0u8; 1024];
-        stream.next_in = input.as_ptr().cast_mut();
-        stream.avail_in =
-            crate::c_api::uInt::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?;
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out =
-            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
+        stream.next_in.write(input.as_ptr().cast_mut());
+        stream
+            .avail_in
+            .write(crate::c_api::uInt::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?);
+        stream.next_out.write(output.as_mut_ptr());
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?,
+        );
 
         assert_eq!(
             {
@@ -6789,7 +6885,13 @@ mod test {
         assert_eq!(stream.state.data_type, CALLER_DATA_TYPE);
         let produced = output
             .len()
-            .checked_sub(usize::try_from(stream.avail_out).map_err(|_| ReturnCode::StreamError)?)
+            .checked_sub(
+                usize::try_from(
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_out.assume_init() },
+                )
+                .map_err(|_| ReturnCode::StreamError)?,
+            )
             .ok_or(ReturnCode::StreamError)?;
         assert!(end(stream).is_ok());
 
@@ -7180,19 +7282,33 @@ mod test {
             let stream = owned.stream()?;
 
             let caller_input = b"future caller input";
-            stream.next_in = caller_input.as_ptr().cast_mut();
-            stream.avail_in = crate::c_api::uInt::try_from(caller_input.len())
-                .map_err(|_| ReturnCode::StreamError)?;
-            let original_next = stream.next_in;
-            let original_avail = stream.avail_in;
+            stream.next_in.write(caller_input.as_ptr().cast_mut());
+            stream.avail_in.write(
+                crate::c_api::uInt::try_from(caller_input.len())
+                    .map_err(|_| ReturnCode::StreamError)?,
+            );
+            let original_next =
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.next_in.assume_init() };
+            let original_avail =
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() };
             let total_before = stream.total_in;
 
             let retained = stream.state.w_size.min(dictionary_size);
             let dictionary = vec![0x5au8; dictionary_size];
             assert_eq!(set_dictionary(stream, &dictionary), ReturnCode::Ok);
 
-            assert_eq!(stream.next_in, original_next);
-            assert_eq!(stream.avail_in, original_avail);
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.next_in.assume_init() },
+                original_next
+            );
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_in.assume_init() },
+                original_avail
+            );
             let retained =
                 crate::c_api::z_size::try_from(retained).map_err(|_| ReturnCode::StreamError)?;
             assert_eq!(
@@ -7429,13 +7545,15 @@ mod test {
 
         // next deflate into too little space
         let input = b"Hello World\n";
-        stream.next_in = input.as_ptr().cast_mut();
-        stream.avail_in =
-            crate::c_api::uInt::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?;
+        stream.next_in.write(input.as_ptr().cast_mut());
+        stream
+            .avail_in
+            .write(crate::c_api::uInt::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?);
         let output = &mut [0, 0, 0];
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out =
-            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
+        stream.next_out.write(output.as_mut_ptr());
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?,
+        );
 
         // the deflate is fine
         assert_eq!(
@@ -7466,14 +7584,16 @@ mod test {
 
         // next deflate into too little space
         let input = b"Hello World\n";
-        stream.next_in = input.as_ptr().cast_mut();
-        stream.avail_in =
-            crate::c_api::uInt::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?;
+        stream.next_in.write(input.as_ptr().cast_mut());
+        stream
+            .avail_in
+            .write(crate::c_api::uInt::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?);
 
         let output = &mut [0; 1024];
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out =
-            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
+        stream.next_out.write(output.as_mut_ptr());
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?,
+        );
         assert_eq!(
             {
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
@@ -7485,9 +7605,10 @@ mod test {
         assert_eq!(reset_keep(stream), ReturnCode::Ok);
 
         let output = &mut [0; 1024];
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out =
-            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
+        stream.next_out.write(output.as_mut_ptr());
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?,
+        );
         assert_eq!(
             {
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
@@ -7538,11 +7659,12 @@ mod test {
         assert_eq!(header_status, ReturnCode::Ok);
 
         let mut output = [0u8; 400];
-        stream.next_in = core::ptr::null_mut();
-        stream.avail_in = 0;
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out =
-            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
+        stream.next_in.write(core::ptr::null_mut());
+        stream.avail_in.write(0);
+        stream.next_out.write(output.as_mut_ptr());
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?,
+        );
         assert_eq!(
             {
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
@@ -7760,14 +7882,23 @@ mod test {
             .ok_or(ReturnCode::StreamError)?;
 
         let result = (|| -> Result<usize, ReturnCode> {
-            stream.next_out = output.as_mut_ptr();
-            stream.avail_out = avail_out;
+            stream.next_out.write(output.as_mut_ptr());
+            stream.avail_out.write(avail_out);
             for chunk in input.chunks(chunk_size) {
-                stream.next_in = chunk.as_ptr().cast_mut();
-                stream.avail_in = crate::c_api::uInt::try_from(chunk.len())
-                    .map_err(|_| ReturnCode::StreamError)?;
-                while stream.avail_in != 0 {
-                    let before = (stream.avail_in, stream.avail_out);
+                stream.next_in.write(chunk.as_ptr().cast_mut());
+                stream.avail_in.write(
+                    crate::c_api::uInt::try_from(chunk.len())
+                        .map_err(|_| ReturnCode::StreamError)?,
+                );
+                while
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_in.assume_init() } != 0 {
+                    let before = (
+                        // SAFETY: this fixture initialized the cursor field before use.
+                        unsafe { stream.avail_in.assume_init() },
+                        // SAFETY: this fixture initialized the cursor field before use.
+                        unsafe { stream.avail_out.assume_init() },
+                    );
                     let code = {
                         // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
                         unsafe { deflate(stream, DeflateFlush::NoFlush) }
@@ -7775,25 +7906,44 @@ mod test {
                     if code != ReturnCode::Ok {
                         return Err(code);
                     }
-                    if stream.avail_out == 0 || before == (stream.avail_in, stream.avail_out) {
+                    if
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_out.assume_init() } == 0
+                        || before
+                            == (
+                                // SAFETY: this fixture initialized the cursor field before use.
+                                unsafe { stream.avail_in.assume_init() },
+                                // SAFETY: this fixture initialized the cursor field before use.
+                                unsafe { stream.avail_out.assume_init() },
+                            )
+                    {
                         return Err(ReturnCode::BufError);
                     }
                 }
             }
-            stream.next_in = core::ptr::null_mut();
-            stream.avail_in = 0;
+            stream.next_in.write(core::ptr::null_mut());
+            stream.avail_in.write(0);
             loop {
-                let before = stream.avail_out;
+                let before =
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_out.assume_init() };
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
                 match unsafe { deflate(stream, DeflateFlush::Finish) } {
-                    ReturnCode::Ok if stream.avail_out != 0 && before != stream.avail_out => {}
+                    ReturnCode::Ok if
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_out.assume_init() } != 0 && before !=
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_out.assume_init() } => {}
                     ReturnCode::Ok => return Err(ReturnCode::BufError),
                     ReturnCode::StreamEnd => break,
                     code => return Err(code),
                 }
             }
-            let remaining =
-                usize::try_from(stream.avail_out).map_err(|_| ReturnCode::StreamError)?;
+            let remaining = usize::try_from(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_out.assume_init() },
+            )
+            .map_err(|_| ReturnCode::StreamError)?;
             output
                 .len()
                 .checked_sub(remaining)
@@ -7832,20 +7982,25 @@ mod test {
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
             .ok_or(ReturnCode::StreamError)?;
         let result = (|| -> Result<Vec<u8>, ReturnCode> {
-            stream.next_in = input.as_ptr().cast_mut();
-            stream.avail_in = avail_in;
+            stream.next_in.write(input.as_ptr().cast_mut());
+            stream.avail_in.write(avail_in);
             let mut output = Vec::new();
             loop {
                 let mut chunk = vec![0u8; chunk_size];
-                stream.next_out = chunk.as_mut_ptr();
-                stream.avail_out = avail_out;
-                let before = stream.avail_in;
+                stream.next_out.write(chunk.as_mut_ptr());
+                stream.avail_out.write(avail_out);
+                let before =
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_in.assume_init() };
                 let code = {
                     // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
                     unsafe { deflate(stream, DeflateFlush::Finish) }
                 };
-                let unused =
-                    usize::try_from(stream.avail_out).map_err(|_| ReturnCode::StreamError)?;
+                let unused = usize::try_from(
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_out.assume_init() },
+                )
+                .map_err(|_| ReturnCode::StreamError)?;
                 let count = chunk
                     .len()
                     .checked_sub(unused)
@@ -7853,12 +8008,17 @@ mod test {
                 output.extend_from_slice(&chunk[..count]);
                 match code {
                     ReturnCode::StreamEnd => break,
-                    ReturnCode::Ok if count != 0 || stream.avail_in != before => {}
+                    ReturnCode::Ok
+                        if count != 0 ||
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_in.assume_init() } != before => {}
                     ReturnCode::Ok => return Err(ReturnCode::BufError),
                     code => return Err(code),
                 }
             }
-            if stream.avail_in != 0 {
+            if
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() } != 0 {
                 return Err(ReturnCode::StreamError);
             }
             Ok(output)
@@ -8076,8 +8236,8 @@ mod test {
             let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }.ok_or(
                 SchedulerFixtureError::Invariant("initialized state missing"),
             )?;
-            stream.next_in = input.as_ptr().cast_mut();
-            stream.avail_in = avail_in;
+            stream.next_in.write(input.as_ptr().cast_mut());
+            stream.avail_in.write(avail_in);
             let Some(driver) = algorithm::StandardDriver::for_algorithm(algorithm, &stream.state)
             else {
                 let _ = end(stream);
@@ -8122,9 +8282,12 @@ mod test {
             }
 
             let mut chunk = [0u8; Self::OUTPUT_CHUNK];
-            stream.next_out = chunk.as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(chunk.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("output chunk exceeds C uInt"))?;
+            stream.next_out.write(chunk.as_mut_ptr());
+            stream
+                .avail_out
+                .write(crate::c_api::uInt::try_from(chunk.len()).map_err(|_| {
+                    SchedulerFixtureError::Invariant("output chunk exceeds C uInt")
+                })?);
 
             let mut input = {
                 // SAFETY: the fixture retains readable input storage for the cursor.
@@ -8146,15 +8309,18 @@ mod test {
             output.apply(stream);
             checksum.apply(stream);
 
-            let produced = usize::try_from(stream.avail_out)
-                .ok()
-                .and_then(|unused| chunk.len().checked_sub(unused))
-                .ok_or(SchedulerFixtureError::Invariant(
-                    "output exceeded current chunk",
-                ));
+            let produced = usize::try_from(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_out.assume_init() },
+            )
+            .ok()
+            .and_then(|unused| chunk.len().checked_sub(unused))
+            .ok_or(SchedulerFixtureError::Invariant(
+                "output exceeded current chunk",
+            ));
             // A scheduler turn must not retain a pointer into this stack chunk.
-            stream.next_out = core::ptr::null_mut();
-            stream.avail_out = 0;
+            stream.next_out.write(core::ptr::null_mut());
+            stream.avail_out.write(0);
 
             let produced = produced?;
             let expected_total = self
@@ -8229,7 +8395,9 @@ mod test {
                 crate::c_api::z_size::try_from(self.output.len()).map_err(|_| {
                     SchedulerFixtureError::Invariant("output length exceeds native total")
                 })?;
-            if stream.avail_in != 0
+            if
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() } != 0
                 || stream.total_in != expected_input
                 || stream.total_out != expected_output
             {
@@ -8268,8 +8436,8 @@ mod test {
             .map_err(|_| SchedulerFixtureError::Invariant("fixture output exceeds C uInt"))?;
         let mut output = vec![0u8; capacity];
         let mut stream = DeflateStream::new(config)?;
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out = output_avail;
+        stream.next_out.write(output.as_mut_ptr());
+        stream.avail_out.write(output_avail);
         let result = run(&mut stream, input_avail, capacity);
         if end(&mut stream).is_err() {
             return Err(SchedulerFixtureError::Invariant(
@@ -8285,8 +8453,8 @@ mod test {
         config: DeflateConfig,
     ) -> Result<Vec<u8>, SchedulerFixtureError> {
         with_scheduler_output(input, config, |stream, input_avail, capacity| {
-            stream.next_in = input.as_ptr().cast_mut();
-            stream.avail_in = input_avail;
+            stream.next_in.write(input.as_ptr().cast_mut());
+            stream.avail_in.write(input_avail);
 
             if !matches!(
                 {
@@ -8303,13 +8471,18 @@ mod test {
                     "direct encoder did not finish",
                 ));
             }
-            if stream.avail_in != 0 {
+            if
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() } != 0 {
                 return Err(SchedulerFixtureError::Invariant(
                     "direct encoder left unconsumed input",
                 ));
             }
-            let unused = usize::try_from(stream.avail_out)
-                .map_err(|_| SchedulerFixtureError::Invariant("native output remainder invalid"))?;
+            let unused = usize::try_from(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_out.assume_init() },
+            )
+            .map_err(|_| SchedulerFixtureError::Invariant("native output remainder invalid"))?;
             capacity
                 .checked_sub(unused)
                 .ok_or(SchedulerFixtureError::Invariant(
@@ -8331,8 +8504,8 @@ mod test {
         let mut driver = algorithm::StandardDriver::for_algorithm(algorithm, &stream.state).ok_or(
             SchedulerFixtureError::Invariant("standard driver unavailable"),
         )?;
-        stream.next_in = input.as_ptr().cast_mut();
-        stream.avail_in = input_avail;
+        stream.next_in.write(input.as_ptr().cast_mut());
+        stream.avail_in.write(input_avail);
 
         let mut complete = false;
         for _ in 0..100_000 {
@@ -8392,7 +8565,11 @@ mod test {
                 "framed driver exceeded progress bound",
             ));
         }
-        if stream.avail_in != 0 || !stream.state.bit_writer.pending.is_empty() {
+        if
+        // SAFETY: this fixture initialized the cursor field before use.
+        unsafe { stream.avail_in.assume_init() } != 0
+            || !stream.state.bit_writer.pending.is_empty()
+        {
             return Err(SchedulerFixtureError::Invariant(
                 "framed driver left input or pending output",
             ));
@@ -8408,8 +8585,8 @@ mod test {
         with_scheduler_output(input, config, |stream, input_avail, capacity| {
             // The ordinary zlib framing path emits the header first, without
             // letting the token producer see any caller input.
-            stream.next_in = core::ptr::null_mut();
-            stream.avail_in = 0;
+            stream.next_in.write(core::ptr::null_mut());
+            stream.avail_in.write(0);
             let header_code = {
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
                 unsafe { deflate(stream, DeflateFlush::NoFlush) }
@@ -8427,8 +8604,8 @@ mod test {
 
             // Only the outer wrapper remains to be emitted.
             stream.state.status = Status::Finish;
-            stream.next_in = core::ptr::null_mut();
-            stream.avail_in = 0;
+            stream.next_in.write(core::ptr::null_mut());
+            stream.avail_in.write(0);
             let trailer_code = {
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
                 unsafe { deflate(stream, DeflateFlush::Finish) }
@@ -8436,7 +8613,11 @@ mod test {
             if trailer_code != ReturnCode::StreamEnd {
                 return Err(SchedulerFixtureError::Native(trailer_code));
             }
-            let unused = usize::try_from(stream.avail_out).map_err(|_| {
+            let unused = usize::try_from(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_out.assume_init() },
+            )
+            .map_err(|_| {
                 SchedulerFixtureError::Invariant("framed output cursor exceeds host width")
             })?;
             let produced = capacity
@@ -8781,9 +8962,11 @@ mod test {
         let mut raw = z_stream::default();
         let mut owned = ScopedDeflateStream::new(&mut raw, config)?;
         let stream = owned.stream()?;
-        stream.next_in = input_bytes.as_ptr().cast_mut();
-        stream.avail_in = crate::c_api::uInt::try_from(input_bytes.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("test input exceeds C uInt"))?;
+        stream.next_in.write(input_bytes.as_ptr().cast_mut());
+        stream.avail_in.write(
+            crate::c_api::uInt::try_from(input_bytes.len())
+                .map_err(|_| SchedulerFixtureError::Invariant("test input exceeds C uInt"))?,
+        );
         let mut core =
             algorithm::StandardCore::for_algorithm(algorithm::Algorithm::Fast, &stream.state)
                 .ok_or(SchedulerFixtureError::Invariant(
@@ -8837,9 +9020,11 @@ mod test {
         );
 
         let mut output_bytes = vec![0u8; compress_bound(input_bytes.len()) + 64];
-        stream.next_out = output_bytes.as_mut_ptr();
-        stream.avail_out = crate::c_api::uInt::try_from(output_bytes.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("test output exceeds C uInt"))?;
+        stream.next_out.write(output_bytes.as_mut_ptr());
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(output_bytes.len())
+                .map_err(|_| SchedulerFixtureError::Invariant("test output exceeds C uInt"))?,
+        );
         let mut output = {
             // SAFETY: the fixture retains exclusive writable output storage for the cursor.
             unsafe { OutputCursor::from_stream(stream) }
@@ -9308,9 +9493,11 @@ mod test {
         let header_status = unsafe { set_header(&mut stream, Some(&mut header)) };
         assert_eq!(header_status, ReturnCode::Ok);
         let source = b"chunked gzip header then actual deflate payload".repeat(8);
-        stream.next_in = source.as_ptr().cast_mut();
-        stream.avail_in = crate::c_api::uInt::try_from(source.len())
-            .map_err(|_| "source fixture exceeds C length")?;
+        stream.next_in.write(source.as_ptr().cast_mut());
+        stream.avail_in.write(
+            crate::c_api::uInt::try_from(source.len())
+                .map_err(|_| "source fixture exceeds C length")?,
+        );
 
         let limit = bound(Some(&stream), source.len());
         let mut encoded = vec![0u8; limit];
@@ -9322,16 +9509,21 @@ mod test {
             if count == 0 {
                 break;
             }
-            stream.next_out = encoded[written..].as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(count)
-                .map_err(|_| "output fixture exceeds C length")?;
+            stream.next_out.write(encoded[written..].as_mut_ptr());
+            stream.avail_out.write(
+                crate::c_api::uInt::try_from(count)
+                    .map_err(|_| "output fixture exceeds C length")?,
+            );
             let status = {
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
                 unsafe { deflate(&mut stream, DeflateFlush::Finish) }
             };
             paused_header_crc |= stream.state.status == Status::Hcrc && stream.state.gzindex != 0;
-            let remaining = usize::try_from(stream.avail_out)
-                .map_err(|_| "output cursor exceeds host pointer width")?;
+            let remaining = usize::try_from(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_out.assume_init() },
+            )
+            .map_err(|_| "output cursor exceeds host pointer width")?;
             written += count - remaining;
             if status == ReturnCode::StreamEnd {
                 finished = true;
@@ -9349,10 +9541,16 @@ mod test {
         stream.state.status,
         stream.state.gzindex,
         stream.state.bit_writer.pending.pending().len(),
-        stream.avail_in,
+
+        // SAFETY: this fixture initialized the cursor field before use.
+        unsafe { stream.avail_in.assume_init() },
         stream.state.last_flush
     );
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
         if output_chunk == 1 {
             assert!(
                 paused_header_crc,
@@ -9429,13 +9627,18 @@ mod test {
         let header_status = unsafe { set_header(stream, Some(&mut header)) };
         assert_eq!(header_status, ReturnCode::Ok);
 
-        stream.next_in = input.as_ptr().cast_mut();
-        stream.avail_in = crate::c_api::uInt::try_from(input.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("gzip input exceeds C uInt"))?;
-        stream.next_out = output.as_mut_ptr();
+        stream.next_in.write(input.as_ptr().cast_mut());
+        stream.avail_in.write(
+            crate::c_api::uInt::try_from(input.len())
+                .map_err(|_| SchedulerFixtureError::Invariant("gzip input exceeds C uInt"))?,
+        );
+        stream.next_out.write(output.as_mut_ptr());
         let first_capacity = 100usize;
-        stream.avail_out = crate::c_api::uInt::try_from(first_capacity)
-            .map_err(|_| SchedulerFixtureError::Invariant("first chunk exceeds native count"))?;
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(first_capacity).map_err(|_| {
+                SchedulerFixtureError::Invariant("first chunk exceeds native count")
+            })?,
+        );
         assert_eq!(stream.state.bit_writer.pending.capacity(), 512);
 
         // Only 12 pending bytes remain; the header cannot continue until
@@ -9449,8 +9652,11 @@ mod test {
             ReturnCode::Ok
         );
 
-        let first_remaining = usize::try_from(stream.avail_out)
-            .map_err(|_| SchedulerFixtureError::Invariant("first output cursor too large"))?;
+        let first_remaining = usize::try_from(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_out.assume_init() },
+        )
+        .map_err(|_| SchedulerFixtureError::Invariant("first output cursor too large"))?;
         let first_written =
             first_capacity
                 .checked_sub(first_remaining)
@@ -9462,9 +9668,12 @@ mod test {
         // restoring avail_out=output.len() while keeping an advanced next_out
         // would advertise writable memory beyond the 1024-byte array.
         let remaining = &mut output[first_written..];
-        stream.next_out = remaining.as_mut_ptr();
-        stream.avail_out = crate::c_api::uInt::try_from(remaining.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("second chunk exceeds native count"))?;
+        stream.next_out.write(remaining.as_mut_ptr());
+        stream.avail_out.write(
+            crate::c_api::uInt::try_from(remaining.len()).map_err(|_| {
+                SchedulerFixtureError::Invariant("second chunk exceeds native count")
+            })?,
+        );
         assert_eq!(
             {
                 // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
@@ -9472,10 +9681,17 @@ mod test {
             },
             ReturnCode::StreamEnd
         );
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
 
-        let second_remaining = usize::try_from(stream.avail_out)
-            .map_err(|_| SchedulerFixtureError::Invariant("second output cursor too large"))?;
+        let second_remaining = usize::try_from(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_out.assume_init() },
+        )
+        .map_err(|_| SchedulerFixtureError::Invariant("second output cursor too large"))?;
         let second_written = remaining.len().checked_sub(second_remaining).ok_or(
             SchedulerFixtureError::Invariant("second output count exceeded capacity"),
         )?;
@@ -9569,12 +9785,18 @@ mod test {
             input: &[u8],
             output: &mut [u8],
         ) -> Result<usize, SchedulerFixtureError> {
-            stream.next_in = input.as_ptr().cast_mut();
-            stream.avail_in = crate::c_api::uInt::try_from(input.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip-copy input exceeds C uInt"))?;
-            stream.next_out = output.as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(output.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip-copy output exceeds C uInt"))?;
+            stream.next_in.write(input.as_ptr().cast_mut());
+            stream.avail_in.write(
+                crate::c_api::uInt::try_from(input.len()).map_err(|_| {
+                    SchedulerFixtureError::Invariant("gzip-copy input exceeds C uInt")
+                })?,
+            );
+            stream.next_out.write(output.as_mut_ptr());
+            stream
+                .avail_out
+                .write(crate::c_api::uInt::try_from(output.len()).map_err(|_| {
+                    SchedulerFixtureError::Invariant("gzip-copy output exceeds C uInt")
+                })?);
             assert_eq!(
                 {
                     // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
@@ -9582,10 +9804,16 @@ mod test {
                 },
                 ReturnCode::StreamEnd
             );
-            assert_eq!(stream.avail_in, 0);
-            let unused = usize::try_from(stream.avail_out).map_err(|_| {
-                SchedulerFixtureError::Invariant("gzip-copy cursor exceeds host width")
-            })?;
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_in.assume_init() },
+                0
+            );
+            let unused = usize::try_from(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_out.assume_init() },
+            )
+            .map_err(|_| SchedulerFixtureError::Invariant("gzip-copy cursor exceeds host width"))?;
             let written =
                 output
                     .len()
@@ -9770,13 +9998,17 @@ mod test {
             ScopedInflateStream::new(&mut raw_inflate, InflateConfig { window_bits: 31 })?;
         {
             let stream = decoder.stream()?;
-            stream.next_in = gzip_bytes.as_ptr().cast_mut();
-            stream.avail_in = crate::c_api::uInt::try_from(gzip_bytes.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip frame too large"))?;
-            stream.next_out = plaintext.as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(plaintext.len()).map_err(|_| {
-                SchedulerFixtureError::Invariant("gzip plaintext capacity too large")
-            })?;
+            stream.next_in.write(gzip_bytes.as_ptr().cast_mut());
+            stream.avail_in.write(
+                crate::c_api::uInt::try_from(gzip_bytes.len())
+                    .map_err(|_| SchedulerFixtureError::Invariant("gzip frame too large"))?,
+            );
+            stream.next_out.write(plaintext.as_mut_ptr());
+            stream
+                .avail_out
+                .write(crate::c_api::uInt::try_from(plaintext.len()).map_err(|_| {
+                    SchedulerFixtureError::Invariant("gzip plaintext capacity too large")
+                })?);
 
             // SAFETY: the gzip header and all nested output arrays are live,
             // disjoint from compressed input, and writable for the capacities
@@ -9788,7 +10020,11 @@ mod test {
             // advertised with checked native sizes throughout this call.
             let status = unsafe { crate::inflate::inflate(stream, InflateFlush::Finish) };
             assert_eq!(status, ReturnCode::StreamEnd);
-            assert_eq!(stream.avail_in, 0);
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_in.assume_init() },
+                0
+            );
             assert_eq!(
                 stream.total_out,
                 crate::c_api::z_size::try_from(input.len()).map_err(|_| {

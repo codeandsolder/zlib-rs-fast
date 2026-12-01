@@ -76,6 +76,24 @@ pub struct z_stream {
 }
 pub type z_streamp = *mut z_stream;
 
+/// Inspect only the initialized fields required to locate a live codec state.
+/// # Safety
+/// A non-null pointer must reference live aligned stream storage with initialized
+/// allocator callbacks and state pointer. Other fields may be uninitialized.
+pub(crate) unsafe fn checked_state(stream: *const z_stream) -> Option<*mut internal_state> {
+    if stream.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees these three fields are initialized; never
+    // create a reference to the complete, potentially uninitialized C shell.
+    let (zalloc, zfree, state) = unsafe { ((*stream).zalloc, (*stream).zfree, (*stream).state) };
+    if zalloc.is_none() || zfree.is_none() || state.is_null() {
+        None
+    } else {
+        Some(state)
+    }
+}
+
 impl z_stream {
     /// Install a validated allocator configuration before initializing a stream.
     pub fn configure_allocator(&mut self, alloc: Allocator<'_>) {

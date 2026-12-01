@@ -672,7 +672,7 @@ impl<'a> BatchRuntime<'a> {
     ) -> Result<Self, BatchCompressResult> {
         let mut stream =
             DeflateStream::new(config).map_err(|code| BatchCompressResult { written: 0, code })?;
-        stream.next_out = output.byte_ptr();
+        stream.next_out.write(output.byte_ptr());
         // The temporary Rust owner releases its State if construction of a
         // compatible token driver fails; no partially initialized C shell.
         let Some(driver) = StandardDriver::for_algorithm_with_match_source(
@@ -703,8 +703,8 @@ impl<'a> BatchRuntime<'a> {
         // attached yet, so the algorithm body cannot run in this phase.
         loop {
             let stream = &mut runtime.stream;
-            stream.next_in = core::ptr::null_mut();
-            stream.avail_in = 0;
+            stream.next_in.write(core::ptr::null_mut());
+            stream.avail_in.write(0);
             // SAFETY: the job retains exclusive output storage and no input is attached yet.
             let code = unsafe { deflate(stream, DeflateFlush::NoFlush) };
             if code != ReturnCode::Ok {
@@ -715,24 +715,29 @@ impl<'a> BatchRuntime<'a> {
                 break;
             }
 
-            if stream.avail_out == 0 && !runtime.offer_output() {
+            // SAFETY: the owned stream has initialized output cursor fields.
+            if unsafe { stream.avail_out.assume_init() } == 0 && !runtime.offer_output() {
                 return Err(runtime.finish_error(ReturnCode::BufError));
             }
         }
 
-        runtime.stream.next_in = input.as_ptr().cast_mut();
+        runtime.stream.next_in.write(input.as_ptr().cast_mut());
         runtime.offer_input();
         Ok(runtime)
     }
 
     fn offer_input(&mut self) -> bool {
-        self.input_budget.refill(&mut self.stream.avail_in);
-        self.stream.avail_in != 0
+        // SAFETY: the owned stream initializes its cursor counts and every turn preserves them.
+        let available = unsafe { self.stream.avail_in.assume_init_mut() };
+        self.input_budget.refill(available);
+        *available != 0
     }
 
     fn offer_output(&mut self) -> bool {
-        self.output_budget.refill(&mut self.stream.avail_out);
-        self.stream.avail_out != 0
+        // SAFETY: the owned stream initializes its cursor counts and every turn preserves them.
+        let available = unsafe { self.stream.avail_out.assume_init_mut() };
+        self.output_budget.refill(available);
+        *available != 0
     }
 
     /// Drive the entire externally searched body using one cursor snapshot.
@@ -817,15 +822,20 @@ impl<'a> BatchRuntime<'a> {
     fn finish_stream(&mut self) -> BatchCompressResult {
         {
             let stream = &mut self.stream;
-            debug_assert_eq!(stream.avail_in, 0);
+            debug_assert_eq!(
+                // SAFETY: the owned stream completed the input turn and retains its initialized count.
+                unsafe { stream.avail_in.assume_init() },
+                0
+            );
             debug_assert!(stream.state.bit_writer.pending.is_empty());
             stream.state.status = Status::Finish;
-            stream.next_in = core::ptr::null_mut();
-            stream.avail_in = 0;
+            stream.next_in.write(core::ptr::null_mut());
+            stream.avail_in.write(0);
         }
 
         loop {
-            if self.stream.avail_out == 0 && !self.offer_output() {
+            // SAFETY: the owned stream retains its initialized output count after each turn.
+            if unsafe { self.stream.avail_out.assume_init() } == 0 && !self.offer_output() {
                 return self.finish_error(ReturnCode::BufError);
             }
 
@@ -835,7 +845,10 @@ impl<'a> BatchRuntime<'a> {
                     return BatchCompressResult {
                         // The output slice budget remains full-width even
                         // when the C ABI's total_out counter wraps.
-                        written: self.output_budget.processed(self.stream.avail_out),
+                        // SAFETY: the owned stream has an initialized output count.
+                        written: self
+                            .output_budget
+                            .processed(unsafe { self.stream.avail_out.assume_init() }),
                         code: ReturnCode::Ok,
                     };
                 }
@@ -847,7 +860,10 @@ impl<'a> BatchRuntime<'a> {
 
     const fn finish_error(&self, code: ReturnCode) -> BatchCompressResult {
         BatchCompressResult {
-            written: self.output_budget.processed(self.stream.avail_out),
+            // SAFETY: the owned stream has an initialized output count.
+            written: self
+                .output_budget
+                .processed(unsafe { self.stream.avail_out.assume_init() }),
             code,
         }
     }
@@ -972,7 +988,10 @@ mod tests {
         let mut runtime = BatchRuntime::new(0, input, &mut output[..], config, algorithm)
             .map_err(|_| "batch runtime failed initialization")?;
 
-        let actual = runtime.output_budget.processed(runtime.stream.avail_out);
+        let actual = runtime.output_budget.processed(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { runtime.stream.avail_out.assume_init() },
+        );
         assert!(actual <= output_capacity);
         // C z_size may wrap at the ABI width; a batch job still reports the
         // exact number of bytes initialized in the caller-owned output slice.
@@ -1049,19 +1068,22 @@ mod tests {
         assert_eq!(
             absolute_match_position(
                 &runtime.input_budget,
-                runtime.stream.avail_in,
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { runtime.stream.avail_in.assume_init() },
                 runtime.stream.state.lookahead
             ),
             Some(0)
         );
 
         // Simulate 23 bytes consumed and 11 bytes retained in lookahead.
-        runtime.stream.avail_in -= 23;
+        // SAFETY: the batch fixture initialized the count and every step preserves it.
+        *unsafe { runtime.stream.avail_in.assume_init_mut() } -= 23;
         runtime.stream.state.lookahead = 11;
         assert_eq!(
             absolute_match_position(
                 &runtime.input_budget,
-                runtime.stream.avail_in,
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { runtime.stream.avail_in.assume_init() },
                 runtime.stream.state.lookahead
             ),
             Some(12)
@@ -1070,7 +1092,8 @@ mod tests {
         assert_eq!(
             absolute_match_position(
                 &runtime.input_budget,
-                runtime.stream.avail_in,
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { runtime.stream.avail_in.assume_init() },
                 runtime.stream.state.lookahead
             ),
             None

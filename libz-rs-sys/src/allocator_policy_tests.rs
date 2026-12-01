@@ -11,7 +11,7 @@ impl Codec {
     /// # Safety
     /// The stream must be fresh with valid allocator callbacks, and the window
     /// must remain live until teardown for callback inflate.
-    unsafe fn init(self, stream: &mut z_stream, window: &mut [u8; 256]) -> c_int {
+    unsafe fn init(self, stream: z_streamp, window: &mut [u8; 256]) -> c_int {
         let version = zlibVersion();
         let Ok(size) = c_int::try_from(core::mem::size_of::<z_stream>()) else {
             return Z_VERSION_ERROR;
@@ -28,7 +28,7 @@ impl Codec {
 
     /// # Safety
     /// The stream must have been successfully initialized by this codec.
-    unsafe fn end(self, stream: &mut z_stream) -> c_int {
+    unsafe fn end(self, stream: z_streamp) -> c_int {
         // SAFETY: the caller guarantees a live state of the matching kind.
         unsafe {
             match self {
@@ -68,12 +68,12 @@ fn allocator_policy_uses_abi_features_not_core_features() {
         let mut stream = z_stream::default();
         assert!(stream.zalloc.is_none() && stream.zfree.is_none());
         // SAFETY: fresh stream; callback window remains live through end.
-        let code = unsafe { codec.init(&mut stream, &mut window) };
+        let code = unsafe { codec.init(&raw mut stream, &mut window) };
         if let Some(allocator) = expected {
             assert_eq!(code, Z_OK);
             assert_callbacks(&stream, allocator);
             // SAFETY: this codec successfully initialized the fresh stream.
-            assert_eq!(unsafe { codec.end(&mut stream) }, Z_OK);
+            assert_eq!(unsafe { codec.end(&raw mut stream) }, Z_OK);
         } else {
             assert_eq!(code, Z_STREAM_ERROR);
             assert!(stream.state.is_null());
@@ -142,8 +142,11 @@ fn allocator_policy_preserves_custom_callbacks() {
         let mut stream = z_stream::default();
         let custom = failing_allocator(&mut calls);
         stream.configure_allocator(custom);
-        // SAFETY: validated custom callbacks, fresh state, live window.
-        assert_eq!(unsafe { codec.init(&mut stream, &mut window) }, Z_MEM_ERROR);
+        assert_eq!(
+            // SAFETY: validated custom callbacks, fresh state, live window.
+            unsafe { codec.init(&raw mut stream, &mut window) },
+            Z_MEM_ERROR
+        );
         assert_callbacks(&stream, custom);
         assert_eq!(calls, 1);
         assert!(stream.state.is_null());
@@ -185,4 +188,137 @@ fn allocator_policy_one_shot_inflate_is_allocation_free() {
         Z_OK
     );
     assert_eq!(size, 0);
+}
+
+#[cfg(any(feature = "c-allocator", feature = "rust-allocator"))]
+mod partial_abi {
+    use super::*;
+    use core::ptr::{null, null_mut};
+
+    fn fresh_storage() -> MaybeUninit<z_stream> {
+        let mut storage = MaybeUninit::<z_stream>::uninit();
+        let raw = storage.as_mut_ptr();
+        // SAFETY: initialize only the allocator fields of writable storage.
+        unsafe {
+            (&raw mut (*raw).zalloc).write(None);
+            (&raw mut (*raw).zfree).write(None);
+            (&raw mut (*raw).opaque).write(null_mut());
+        }
+        storage
+    }
+
+    #[test]
+    fn partial_abi_state_only_operations() {
+        for codec in CODECS {
+            let mut storage = fresh_storage();
+            let raw = storage.as_mut_ptr();
+            let mut window = [0; 256];
+            // SAFETY: the required allocator fields are initialized, and the
+            // callback window and all stream storage remain live through end.
+            unsafe {
+                if matches!(codec, Codec::Inflate) {
+                    (&raw mut (*raw).next_in).write(null());
+                    (&raw mut (*raw).avail_in).write(0);
+                }
+                assert_eq!(codec.init(raw, &mut window), Z_OK);
+                let mut copied = MaybeUninit::<z_stream>::uninit();
+                match codec {
+                    Codec::Deflate => {
+                        assert_eq!(deflateParams(raw, 9, Z_DEFAULT_STRATEGY), Z_OK);
+                        assert_eq!(deflateSetDictionary(raw, b"history".as_ptr(), 7), Z_OK);
+                        assert_eq!(deflateReset(raw), Z_OK);
+                        let mut pending = MaybeUninit::<c_uint>::uninit();
+                        let mut bits = MaybeUninit::<c_int>::uninit();
+                        assert_eq!(
+                            deflatePending(raw, pending.as_mut_ptr(), bits.as_mut_ptr()),
+                            Z_OK
+                        );
+                        assert_eq!(pending.assume_init(), 0);
+                        assert_eq!(bits.assume_init(), 0);
+                        assert_eq!(deflateCopy(copied.as_mut_ptr(), raw), Z_OK);
+                        assert_eq!(deflateEnd(copied.as_mut_ptr()), Z_OK);
+                    }
+                    Codec::Inflate => {
+                        assert_eq!(inflateMark(raw), -65536);
+                        assert_eq!(inflateReset(raw), Z_OK);
+                        assert_eq!(inflateCopy(copied.as_mut_ptr(), raw), Z_OK);
+                        assert_eq!(inflateEnd(copied.as_mut_ptr()), Z_OK);
+                    }
+                    Codec::Back => {}
+                }
+                assert_eq!(codec.end(raw), Z_OK);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_abi_preserves_preconfigured_buffers() {
+        let mut storage = fresh_storage();
+        let raw = storage.as_mut_ptr();
+        let input = [
+            0x78u8, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27,
+        ];
+        let mut output = [0u8; 3];
+        let output_ptr = output.as_mut_ptr();
+        let mut window = [0; 256];
+        // SAFETY: the cursor fields describe disjoint live buffers and the
+        // allocator fields are initialized by fresh_storage.
+        unsafe {
+            (&raw mut (*raw).next_in).write(input.as_ptr());
+            (&raw mut (*raw).avail_in).write(11);
+            (&raw mut (*raw).next_out).write(output_ptr);
+            (&raw mut (*raw).avail_out).write(3);
+            assert_eq!(Codec::Inflate.init(raw, &mut window), Z_OK);
+            assert_eq!((*raw).next_in, input.as_ptr());
+            assert_eq!((*raw).avail_in, 11);
+            assert_eq!((*raw).next_out, output_ptr);
+            assert_eq!((*raw).avail_out, 3);
+            assert_eq!(inflate(raw, Z_FINISH), Z_STREAM_END);
+            assert_eq!((*raw).total_out, 3);
+            assert_eq!(inflateEnd(raw), Z_OK);
+        }
+        assert_eq!(&output, b"abc");
+    }
+
+    unsafe extern "C" fn supply_empty_block(desc: *mut c_void, output: *mut *const u8) -> c_uint {
+        // SAFETY: the descriptor refers to the test's exclusive live Option,
+        // and the callback provides writable storage for its returned pointer.
+        unsafe {
+            let Some(bytes) = (*desc.cast::<Option<&'static [u8]>>()).take() else {
+                return 0;
+            };
+            output.write(bytes.as_ptr());
+            2
+        }
+    }
+
+    const unsafe extern "C" fn discard_output(_: *mut c_void, _: *mut u8, _: c_uint) -> c_int {
+        0
+    }
+
+    #[test]
+    fn partial_abi_back_null_input() {
+        let mut storage = fresh_storage();
+        let raw = storage.as_mut_ptr();
+        let mut window = [0; 256];
+        let mut input: Option<&'static [u8]> = Some(&[0x03, 0x00]);
+        // SAFETY: the callback window and descriptor remain live. A null
+        // next_in allows leaving avail_in and the unused output pair unset.
+        unsafe {
+            assert_eq!(Codec::Back.init(raw, &mut window), Z_OK);
+            (&raw mut (*raw).next_in).write(null());
+            assert_eq!(
+                inflateBack(
+                    raw,
+                    Some(supply_empty_block),
+                    (&raw mut input).cast(),
+                    Some(discard_output),
+                    null_mut()
+                ),
+                Z_STREAM_END
+            );
+            assert_eq!(inflateBackEnd(raw), Z_OK);
+        }
+        assert_eq!(input, None);
+    }
 }

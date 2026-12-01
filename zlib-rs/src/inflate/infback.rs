@@ -484,8 +484,8 @@ pub(super) fn decode_back(
         state.back_window = window;
         return ReturnCode::StreamError;
     };
-    strm.next_in = input.next_ptr().cast_mut();
-    strm.avail_in = available;
+    strm.next_in.write(input.next_ptr().cast_mut());
+    strm.avail_in.write(available);
     state.back_window = window;
 
     ret
