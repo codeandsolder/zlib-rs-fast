@@ -12,6 +12,9 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
+// Cargo runs tests from the package root. Use relative fixture paths so the
+// same test executable can be reused across checkouts and build workers.
+
 // A test fixture that exceeds the target C ABI integer width must fail instead
 // of silently changing the number of bytes passed to the function under test.
 fn checked_test_len<T: TryFrom<usize>>(len: usize) -> T {
@@ -35,11 +38,6 @@ fn assert_gzread_exact<const N: usize>(file: *mut gzFile_s, expected: &[u8; N]) 
     };
     assert_eq!(count, checked_test_len(actual.len()));
     assert_eq!(&actual, expected);
-}
-
-// Generate a file path relative to the project's root
-fn crate_path(file: &str) -> String {
-    path(Path::new(env!("CARGO_MANIFEST_DIR")), file)
 }
 
 // Generate a file path relative to a specified directory prefix
@@ -75,23 +73,23 @@ macro_rules! test_open {
 #[test]
 fn open_close() -> Result<(), ()> {
     // Open a valid file for reading
-    test_open!(crate_path("src/test-data/issue-109.gz"), "r", true);
+    test_open!("src/test-data/issue-109.gz", "r", true);
 
     // "b" for binary mode is optional
-    test_open!(crate_path("src/test-data/issue-109.gz"), "rb", true);
+    test_open!("src/test-data/issue-109.gz", "rb", true);
 
     // Mode must include r, w, or a
-    test_open!(crate_path("src/test-data/issue-109.gz"), "", false);
-    test_open!(crate_path("src/test-data/issue-109.gz"), "e", false);
+    test_open!("src/test-data/issue-109.gz", "", false);
+    test_open!("src/test-data/issue-109.gz", "e", false);
 
     // "+" (read plus write) mode isn't supported
-    test_open!(crate_path("src/test-data/issue-109.gz"), "+", false);
+    test_open!("src/test-data/issue-109.gz", "+", false);
 
     // For zlib-ng compatibility, mode can't specify transparent read
-    test_open!(crate_path("src/test-data/issue-109.gz"), "Tr", false);
+    test_open!("src/test-data/issue-109.gz", "Tr", false);
 
     // Read of a nonexistent file should fail
-    test_open!(crate_path("src/test-data/no-such-file.gz"), "r", false);
+    test_open!("src/test-data/no-such-file.gz", "r", false);
 
     // Closing a null file handle should return an error instead of crashing
     // SAFETY: the null handle deliberately exercises gzclose’s checked Z_STREAM_ERROR path; no object is dereferenced.
@@ -99,7 +97,7 @@ fn open_close() -> Result<(), ()> {
 
     // gzdopen takes descriptor ownership only on success. If it rejects the
     // mode or descriptor, File closes it rather than leaking it.
-    let raw_file = std::fs::File::open(crate_path("src/test-data/issue-109.gz")).map_err(|_| ())?;
+    let raw_file = std::fs::File::open("src/test-data/issue-109.gz").map_err(|_| ())?;
     // SAFETY: the descriptor is open and owned by raw_file, while the mode
     // string is statically allocated and NUL terminated.
     let handle = unsafe { gzdopen(raw_file.as_raw_fd(), c"r".as_ptr()) };
@@ -198,7 +196,7 @@ fn gz_error_access() -> Result<(), ()> {
     assert_eq!(gz_errno, UNSET_ERRNO);
 
     // Open a valid gzip file; the error should be an empty string
-    let path = CString::new(crate_path("src/test-data/issue-109.gz")).map_err(|_| ())?;
+    let path = CString::new("src/test-data/issue-109.gz").map_err(|_| ())?;
     let mode = CString::new("r").map_err(|_| ())?;
     // SAFETY: path and mode point to live NUL-terminated CString storage for this call.
     let handle = unsafe { gzopen64(path.as_ptr(), mode.as_ptr()) };
@@ -218,11 +216,7 @@ fn gz_error_access() -> Result<(), ()> {
 fn gz_direct_write() -> Result<(), ()> {
     // Create a temporary directory that will be automatically removed when
     // temp_dir goes out of scope.
-    let temp_dir_path = if cfg!(target_os = "wasi") {
-        std::path::PathBuf::from("/tmp/")
-    } else {
-        std::env::temp_dir()
-    };
+    let temp_dir_path = temp_base();
     let temp_dir = tempfile::TempDir::new_in(temp_dir_path).map_err(|_| ())?;
     let temp_path = temp_dir.path();
 
@@ -275,7 +269,7 @@ fn gz_direct_read() -> Result<(), ()> {
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(crate_path("src/test-data/issue-109.gz"))
+            CString::new("src/test-data/issue-109.gz")
                 .map_err(|_| ())?
                 .as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
@@ -291,7 +285,7 @@ fn gz_direct_read() -> Result<(), ()> {
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(crate_path("src/test-data/issue-169.js"))
+            CString::new("src/test-data/issue-169.js")
                 .map_err(|_| ())?
                 .as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
@@ -433,26 +427,46 @@ fn gzread_special_cases() -> Result<(), ()> {
 }
 
 #[test]
-fn gzbuffer_rejects_geometry_beyond_abi_counter_width() -> Result<(), ()> {
-    let path = CString::new(crate_path("src/test-data/issue-109.gz")).map_err(|_| ())?;
+fn gzbuffer_rejects_unrepresentable_doubled_geometry() -> Result<(), ()> {
+    let path = CString::new("src/test-data/issue-109.gz").map_err(|_| ())?;
+    let max_c = c_uint::MAX / 2;
+    let max_rust = c_uint::try_from(isize::MAX.unsigned_abs() / 2)
+        .unwrap_or(max_c)
+        .min(max_c);
 
-    // No buffers are allocated until the first read, so exercise the
-    // extreme uInt sizes without requesting gigabytes of memory.
-    // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
-    let outcomes = crate::assert_eq_rs_ng!(unsafe {
+    // Buffer allocation is lazy. Reconfigure to a small size before closing.
+    // SAFETY: path and mode are live C strings; the handle is checked and closed
+    // exactly once. No oversized allocation is requested.
+    let (ours, reference) = crate::evaluate_rs_ng!(unsafe {
         let handle = gzopen(path.as_ptr(), c"r".as_ptr());
         assert!(!handle.is_null());
 
-        let too_large = gzbuffer(handle, 0x8000_0000);
+        let beyond_c = gzbuffer(handle, max_c + 1);
         let max_uint = gzbuffer(handle, c_uint::MAX);
-        let max_doublable = gzbuffer(handle, 0x7fff_ffff);
-        // Reconfigure to a small buffer before closing; the large size is
-        // never allocated and is useful only to test boundary validation.
+        let at_c = gzbuffer(handle, max_c);
+        let at_rust = gzbuffer(handle, max_rust);
+        let beyond_rust = gzbuffer(handle, max_rust + 1);
         let small = gzbuffer(handle, 8);
         let closed = gzclose(handle);
-        (too_large, max_uint, max_doublable, small, closed)
+        (
+            beyond_c,
+            max_uint,
+            at_c,
+            at_rust,
+            beyond_rust,
+            small,
+            closed,
+        )
     });
-    assert_eq!(outcomes, (-1, -1, 0, 0, Z_OK));
+
+    // Rust allocations and slices must also fit in isize::MAX. On 32-bit
+    // targets this is stricter than the C unsigned availability counter.
+    let rust_at_c = if max_rust == max_c { 0 } else { -1 };
+    assert_eq!(ours, (-1, -1, rust_at_c, 0, -1, 0, Z_OK));
+    if let Some(reference) = reference {
+        let c_beyond_rust = if max_rust < max_c { 0 } else { -1 };
+        assert_eq!(reference, (-1, -1, 0, 0, c_beyond_rust, 0, Z_OK));
+    }
     Ok(())
 }
 
@@ -466,7 +480,7 @@ fn gzread_gzip() -> Result<(), ()> {
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(crate_path("src/test-data/issue-109.gz"))
+            CString::new("src/test-data/issue-109.gz")
                 .map_err(|_| ())?
                 .as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
@@ -541,11 +555,11 @@ fn gzread_direct() -> Result<(), ()> {
     let mut buf = [0u8; MAX_READ_SIZE];
 
     // Open a non-gzip file for reading.
-    let path = crate_path("src/test-data/issue-169.js");
+    let path = "src/test-data/issue-169.js";
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(path.as_str()).map_err(|_| ())?.as_ptr(),
+            CString::new(path).map_err(|_| ())?.as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
         )
     };
@@ -605,7 +619,7 @@ fn gzread_direct() -> Result<(), ()> {
         }
         bytes_read += usize::try_from(ret).map_err(|_| ())?;
     }
-    let size = file_size(path.as_str()).map_err(|_| ())?;
+    let size = file_size(path).map_err(|_| ())?;
     assert_eq!(bytes_read, size);
 
     // SAFETY: the handle came from a successful gzip open and has not yet been consumed; null handles in negative tests are explicitly rejected.
@@ -761,7 +775,7 @@ fn gzwrite_error() -> Result<(), ()> {
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(crate_path("src/test-data/issue-109.gz"))
+            CString::new("src/test-data/issue-109.gz")
                 .map_err(|_| ())?
                 .as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
@@ -944,7 +958,7 @@ fn gzflush_error() -> Result<(), ()> {
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(crate_path("src/test-data/issue-109.gz"))
+            CString::new("src/test-data/issue-109.gz")
                 .map_err(|_| ())?
                 .as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
@@ -980,21 +994,21 @@ fn gzoffset_gztell_read() -> Result<(), ()> {
 
     let temp_dir = tempfile::TempDir::new_in(temp_base()).map_err(|_| ())?;
     let file_name = path(temp_dir.path(), "output.gz");
-    let source_name = crate_path("src/test-data/issue-109.gz");
+    let source_name = "src/test-data/issue-109.gz";
 
     // Build the same prepended-junk fixture, but do not assume an individual
     // POSIX read/write transfers the entire requested byte count. write_all
     // and io::copy handle partial operations and interrupted calls correctly.
     let mut output = std::fs::File::create(&file_name).map_err(|_| ())?;
     output.write_all(PADDING).map_err(|_| ())?;
-    let mut source = std::fs::File::open(&source_name).map_err(|_| ())?;
+    let mut source = std::fs::File::open(source_name).map_err(|_| ())?;
     std::io::copy(&mut source, &mut output).map_err(|_| ())?;
     output.flush().map_err(|_| ())?;
     drop(output);
     drop(source);
     assert_eq!(
         file_size(&file_name).map_err(|_| ())?,
-        file_size(&source_name).map_err(|_| ())? + OFFSET
+        file_size(source_name).map_err(|_| ())? + OFFSET
     );
 
     // Seek using an owned Rust descriptor. gzdopen takes ownership of that
@@ -1343,11 +1357,11 @@ fn gzgetc_basic() -> Result<(), ()> {
     // includes a fix for https://github.com/rust-lang/rust/issues/140293
     // SAFETY: the gzip handle is live and valid, and the call does not borrow it beyond this expression.
     for gzgetc_fn in [|x| unsafe { gzgetc(x) }, |x| unsafe { gzgetc_(x) }] {
-        let file_name = crate_path("src/test-data/text.gz");
+        let file_name = "src/test-data/text.gz";
         // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
         let file = unsafe {
             gzopen(
-                CString::new(file_name.as_str()).map_err(|_| ())?.as_ptr(),
+                CString::new(file_name).map_err(|_| ())?.as_ptr(),
                 CString::new("r").map_err(|_| ())?.as_ptr(),
             )
         };
@@ -1402,11 +1416,11 @@ fn gzungetc_basic() -> Result<(), ()> {
     const EXPECTED1: &[u8] = b"123456\nfor tests";
     const EXPECTED2: &[u8] = b"8ip\nexample";
     // Open a gzip file for reading.
-    let file_name = crate_path("src/test-data/text.gz");
+    let file_name = "src/test-data/text.gz";
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(file_name.as_str()).map_err(|_| ())?.as_ptr(),
+            CString::new(file_name).map_err(|_| ())?.as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
         )
     };
@@ -1581,11 +1595,11 @@ fn gzungetc_error() -> Result<(), ()> {
     assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
 
     // gzgetc with a negative character value should return -1.
-    let file_name = crate_path("src/test-data/text.gz");
+    let file_name = "src/test-data/text.gz";
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(file_name.as_str()).map_err(|_| ())?.as_ptr(),
+            CString::new(file_name).map_err(|_| ())?.as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
         )
     };
@@ -1600,11 +1614,11 @@ fn gzungetc_error() -> Result<(), ()> {
 #[test]
 fn gzgets_basic() -> Result<(), ()> {
     // Open a file containing gzip-compressed text.
-    let file_name = crate_path("src/test-data/text.gz");
+    let file_name = "src/test-data/text.gz";
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(file_name.as_str()).map_err(|_| ())?.as_ptr(),
+            CString::new(file_name).map_err(|_| ())?.as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
         )
     };
@@ -1751,11 +1765,11 @@ fn gzgets_error() -> Result<(), ()> {
     assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
 
     // Test invalid gzgets parameters with a valid input file.
-    let file_name = crate_path("src/test-data/issue-109.gz");
+    let file_name = "src/test-data/issue-109.gz";
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(file_name.as_str()).map_err(|_| ())?.as_ptr(),
+            CString::new(file_name).map_err(|_| ())?.as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
         )
     };
@@ -1778,11 +1792,11 @@ fn gzgets_error() -> Result<(), ()> {
 #[test]
 fn gzfread_basic() -> Result<(), ()> {
     let mut buf = [0u8; 32];
-    let file_name = crate_path("src/test-data/text.gz");
+    let file_name = "src/test-data/text.gz";
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
     let file = unsafe {
         gzopen(
-            CString::new(file_name.as_str()).map_err(|_| ())?.as_ptr(),
+            CString::new(file_name).map_err(|_| ())?.as_ptr(),
             CString::new("r").map_err(|_| ())?.as_ptr(),
         )
     };
@@ -2163,7 +2177,7 @@ fn gzseek_read() -> Result<(), ()> {
 
     // Create compressed and non-compressed versions of the same file, to exercise
     // all the implementation paths for gzseek.
-    let gzip_file_name = crate_path("src/test-data/issue-109.gz");
+    let gzip_file_name = String::from("src/test-data/issue-109.gz");
     let direct_file_name = path(temp_path, "uncompressed");
     let mut direct_file = std::fs::File::create(&direct_file_name).map_err(|_| ())?;
     // SAFETY: path and mode point to live NUL-terminated CString storage during the call; null arguments in negative tests are rejected by the API.
@@ -2684,217 +2698,132 @@ mod gzprintf {
     use super::*;
     use libz_rs_sys::{gzeof, gzprintf};
 
-    macro_rules! cstr {
-        ($str:literal) => {
-            CStr::from_ptr(concat!($str, "\0").as_ptr().cast::<c_char>())
-        };
-    }
-
-    macro_rules! gz_error {
-        ($fmt:literal, $err:expr) => {
-            panic!($fmt, CStr::from_ptr($err).to_str().unwrap());
-        };
-    }
-
     #[test]
-    fn test_gzio() {
-        let temp_dir_path = temp_base();
-        let temp_dir = tempfile::TempDir::new_in(temp_dir_path).unwrap();
-        let temp_path = temp_dir.path();
+    fn test_gzio() -> Result<(), ()> {
+        let temp_dir = tempfile::TempDir::new_in(temp_base()).map_err(|_| ())?;
+        let fname = CString::new(path(temp_dir.path(), "test_gzio.gz")).map_err(|_| ())?;
+        let hello = c"hello, hello!";
+        let expected = hello.to_bytes_with_nul();
+        let mut uncompr = [0u8; 64];
 
-        let path = CString::from_vec_with_nul(path(temp_path, "test_gzio.gz\0").into()).unwrap();
-        let fname = &path;
-        let mut uncompr = vec![0i8; 10000 * size_of::<i32>()];
-
-        test_gzio_help(fname, &mut uncompr);
-    }
-
-    fn test_gzio_help(fname: &CStr, uncompr: &mut [i8]) {
+        // SAFETY: all handles are exclusively owned and checked after opening,
+        // C strings remain live through calls, and all successful reads/writes
+        // use the actual buffer lengths. Variadic %s receives a live C string.
         unsafe {
-            let hello = cstr!("hello, hello!");
-
-            let mut err: i32 = 0;
-            let len: usize = hello.to_bytes_with_nul().len();
-            let pos: i64;
-
-            /* Write gz file with test data */
-            let mut file = gzopen(fname.as_ptr(), cstr!("wb").as_ptr());
-            if file.is_null() {
-                panic!("gzopen error");
-            }
-
-            /* Write hello, hello! using gzputs and gzprintf */
-            gzputc(file, b'h' as i32);
-            if gzputs(file, cstr!("ello").as_ptr()) != 4 {
-                gz_error!("gzputs err: {}", gzerror(file, &raw mut err));
-            }
-            if gzprintf(file, cstr!(", %s!").as_ptr(), cstr!("hello").as_ptr()) != 8 {
-                gz_error!("gzprintf err: {}", gzerror(file, &raw mut err));
-            }
-            /* Write string null-teriminator using gzseek */
-            if gzseek(file, 1, libc::SEEK_CUR) < 0 {
-                panic!("gzseek error, gztell={}", gztell(file));
-            }
-            /* Write hello, hello! using gzfwrite using best compression level */
-            if gzsetparams(file, Z_BEST_COMPRESSION, Z_DEFAULT_STRATEGY) != Z_OK {
-                gz_error!("gzsetparams err: {}", gzerror(file, &raw mut err));
-            }
-            if gzfwrite(hello.as_ptr().cast(), len, 1, file) == 0 {
-                gz_error!("gzfwrite err: {}", gzerror(file, &raw mut err));
-            }
-            /* Flush compressed bytes to file */
-            if gzflush(file, Z_SYNC_FLUSH) != Z_OK {
-                gz_error!("gzflush err: {}", gzerror(file, &raw mut err));
-            }
-            let compr_len = gzoffset(file);
-            if compr_len <= 0 {
-                gz_error!("gzoffset err: {}", gzerror(file, &raw mut err));
-            }
-            gzclose(file);
-
-            /* Open gz file we previously wrote */
-            file = gzopen(fname.as_ptr(), cstr!("rb").as_ptr());
-            if file.is_null() {
-                gz_error!("gzopen error: {}", gzerror(file, &raw mut err));
-            }
-
-            /* Read uncompressed data - hello, hello! string twice */
-            libc::strcpy(uncompr.as_mut_ptr(), cstr!("garbages").as_ptr());
-            if gzread(
-                file,
-                uncompr.as_mut_ptr().cast(),
-                checked_test_len(uncompr.len()),
-            ) as usize
-                != (len + len)
-            {
-                gz_error!("gzread err: {}", gzerror(file, &raw mut err));
-            }
-            if libc::strcmp(uncompr.as_ptr(), hello.as_ptr()) != 0 {
-                panic!(
-                    "bad gzread: {}",
-                    CStr::from_ptr(uncompr.as_ptr()).to_str().unwrap()
-                );
-            } else {
-                println!(
-                    "gzread(): {}",
-                    CStr::from_ptr(uncompr.as_ptr()).to_str().unwrap()
-                );
-            }
-            /* Check position at the end of the gz file */
-            if gzeof(file) != 1 {
-                panic!("gzeof err: not reporting end of stream");
-            }
-
-            /* Seek backwards mid-string and check char reading with gzgetc and gzungetc */
-            pos = gzseek(file, -22, libc::SEEK_CUR);
-            if pos != 6 || gztell(file) != pos {
-                panic!("gzseek error, pos={}, gztell={}", pos, gztell(file));
-            }
-            if gzgetc(file) != i32::from(b' ') {
-                panic!("gzgetc error");
-            }
-            if gzungetc(i32::from(b' '), file) != i32::from(b' ') {
-                panic!("gzungetc error");
-            }
-            /* Read first hello, hello! string with gzgets */
-            libc::strcpy(uncompr.as_mut_ptr(), cstr!("garbages").as_ptr());
-            gzgets(file, uncompr.as_mut_ptr(), checked_test_len(uncompr.len()));
-            if libc::strlen(uncompr.as_mut_ptr()) != 7
-            /* " hello!" */
-            {
-                gz_error!("gzgets err after gzseek: {}", gzerror(file, &raw mut err));
-            }
-            if libc::strcmp(uncompr.as_mut_ptr(), hello.as_ptr().add(6)) != 0 {
-                panic!("bad gzgets after gzseek");
-            } else {
-                println!(
-                    "gzgets() after gzseek: {}",
-                    CStr::from_ptr(uncompr.as_ptr()).to_str().unwrap()
-                );
-            }
-            /* Seek to second hello, hello! string */
-            let pos = gzseek(file, 14, libc::SEEK_SET);
-            if pos != 14 || gztell(file) != pos {
-                panic!("gzseek error, pos={}, gztell={}", pos, gztell(file));
-            }
-            /* Check position not at end of file */
-            if gzeof(file) != 0 {
-                panic!("gzeof err: reporting end of stream");
-            }
-            /* Read first hello, hello! string with gzfread */
-            libc::strcpy(uncompr.as_mut_ptr(), cstr!("garbages").as_ptr());
-            let read = gzfread(
-                uncompr.as_mut_ptr().cast(),
-                checked_test_len(uncompr.len()),
-                1,
-                file,
+            let file = gzopen(fname.as_ptr(), c"wb".as_ptr());
+            assert!(!file.is_null());
+            assert_eq!(gzputc(file, i32::from(b'h')), i32::from(b'h'));
+            assert_eq!(gzputs(file, c"ello".as_ptr()), 4);
+            assert_eq!(gzprintf(file, c", %s!".as_ptr(), c"hello".as_ptr()), 8);
+            assert_eq!(gzseek(file, 1, libc::SEEK_CUR), 14);
+            assert_eq!(
+                gzsetparams(file, Z_BEST_COMPRESSION, Z_DEFAULT_STRATEGY),
+                Z_OK
             );
-            if libc::strcmp(uncompr.as_mut_ptr(), hello.as_ptr()) != 0 {
-                panic!("bad gzgets");
-            } else {
-                println!(
-                    "gzgets(): {}",
-                    CStr::from_ptr(uncompr.as_ptr()).to_str().unwrap()
-                );
-            }
-            let pos = gzoffset(file);
-            if pos < 0 || pos != (compr_len + 10) {
-                panic!("gzoffset err: wrong offset at end");
-            }
-            /* Trigger an error and clear it with gzclearerr */
-            gzfread(uncompr.as_mut_ptr().cast(), usize::MAX, usize::MAX, file);
+            assert_eq!(gzfwrite(hello.as_ptr().cast(), expected.len(), 1, file), 1);
+            assert_eq!(gzflush(file, Z_SYNC_FLUSH), Z_OK);
+            let compr_len = gzoffset(file);
+            assert!(compr_len > 0);
+            assert_eq!(gzclose(file), Z_OK);
+
+            let file = gzopen(fname.as_ptr(), c"rb".as_ptr());
+            assert!(!file.is_null());
+            assert_eq!(
+                gzread(
+                    file,
+                    uncompr.as_mut_ptr().cast(),
+                    checked_test_len(uncompr.len())
+                ),
+                checked_test_len(expected.len() * 2)
+            );
+            assert_eq!(&uncompr[..expected.len()], expected);
+            assert_eq!(&uncompr[expected.len()..2 * expected.len()], expected);
+            assert_eq!(gzeof(file), 1);
+
+            assert_eq!(gzseek(file, -22, libc::SEEK_CUR), 6);
+            assert_eq!(gztell(file), 6);
+            assert_eq!(gzgetc(file), i32::from(b' '));
+            assert_eq!(gzungetc(i32::from(b' '), file), i32::from(b' '));
+            uncompr.fill(0x5a);
+            assert_eq!(
+                gzgets(
+                    file,
+                    uncompr.as_mut_ptr().cast(),
+                    checked_test_len(uncompr.len())
+                ),
+                uncompr.as_mut_ptr().cast()
+            );
+            assert_eq!(&uncompr[..expected.len() - 6], &expected[6..]);
+
+            assert_eq!(gzseek(file, 14, libc::SEEK_SET), 14);
+            assert_eq!(gztell(file), 14);
+            assert_eq!(gzeof(file), 0);
+            uncompr.fill(0x5a);
+            assert_eq!(
+                gzfread(uncompr.as_mut_ptr().cast(), uncompr.len(), 1, file),
+                0
+            );
+            assert_eq!(&uncompr[..expected.len()], expected);
+            assert_eq!(gzoffset(file), compr_len + 10);
+
+            // The deliberately overflowing item geometry is rejected before
+            // accessing caller storage, exercising error reporting/clearing.
+            assert_eq!(
+                gzfread(uncompr.as_mut_ptr().cast(), usize::MAX, usize::MAX, file),
+                0
+            );
+            let mut err = Z_OK;
             gzerror(file, &raw mut err);
-            if err == 0 {
-                panic!("gzerror err: no error returned");
-            }
+            assert_ne!(err, Z_OK);
             gzclearerr(file);
             gzerror(file, &raw mut err);
-            if err != 0 {
-                panic!("gzclearerr err: not zero {}", err);
-            }
+            assert_eq!(err, Z_OK);
 
-            gzclose(file);
-
-            if gzclose(core::ptr::null_mut()) != Z_STREAM_ERROR {
-                panic!("gzclose unexpected return when handle null");
-            }
-
-            let _ = read;
+            assert_eq!(gzclose(file), Z_OK);
+            assert_eq!(gzclose(ptr::null_mut()), Z_STREAM_ERROR);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_gzprintf_buffer_too_large() {
-        let _ = crate::assert_eq_rs_ng!(unsafe {
-            // Use a small buffer so we can hit the limit easily.
-            let path = "gzprintf-too-large.gz";
-            let file = unsafe {
-                gzopen(
-                    CString::new(crate_path(path)).unwrap().as_ptr(),
-                    CString::new("w").unwrap().as_ptr(),
-                )
-            };
-            assert!(!file.is_null());
+    fn test_gzprintf_buffer_too_large() -> Result<(), ()> {
+        for mode in [c"wb", c"wbT"] {
+            let decoded = crate::assert_eq_rs_ng!({
+                let temp_dir = tempfile::TempDir::new_in(temp_base()).map_err(|_| ())?;
+                let path =
+                    CString::new(path(temp_dir.path(), "gzprintf-too-large.gz")).map_err(|_| ())?;
+                // SAFETY: each opened handle is exclusive, checked and closed
+                // exactly once. C string formats have no variadic arguments;
+                // the read buffer is sized to the supplied count.
+                unsafe {
+                    let file = gzopen(path.as_ptr(), mode.as_ptr());
+                    assert!(!file.is_null());
+                    assert_eq!(gzbuffer(file, 16), 0);
+                    assert_eq!(gzprintf(file, c"1234567890abcdef".as_ptr()), 0);
+                    assert_eq!(gztell(file), 0);
+                    assert_eq!(gzprintf(file, c"1234567890abcde".as_ptr()), 15);
+                    assert_eq!(gzprintf(file, c"XYZ".as_ptr()), 3);
+                    assert_eq!(gzprintf(file, c"".as_ptr()), 0);
+                    assert_eq!(gztell(file), 18);
+                    assert_eq!(gzclose(file), Z_OK);
 
-            // Make the buffer just 16 bytes.
-            assert_eq!(unsafe { gzbuffer(file, 16) }, 0);
-
-            // This input does not fit, and hence gzprintf returns 0.
-            let too_large = CString::new("1234567890abcdef").unwrap();
-            assert_eq!(too_large.as_bytes().len(), 16);
-            let written = unsafe { gzprintf(file, too_large.as_ptr()) };
-            assert_eq!(written, 0);
-
-            // Now write something that does fit (15 bytes).
-            let fits = CString::new("1234567890abcde").unwrap();
-            assert_eq!(fits.as_bytes().len(), 15);
-
-            let written_ok = unsafe { gzprintf(file, fits.as_ptr()) };
-            assert_eq!(written_ok, 15);
-
-            assert_eq!(unsafe { gzclose(file) }, Z_OK);
-
-            std::fs::read(crate_path(path)).unwrap()
-        });
+                    let file = gzopen(path.as_ptr(), c"rb".as_ptr());
+                    assert!(!file.is_null());
+                    let mut output = [0u8; 32];
+                    assert_eq!(
+                        gzread(
+                            file,
+                            output.as_mut_ptr().cast(),
+                            checked_test_len(output.len())
+                        ),
+                        18
+                    );
+                    assert_eq!(gzclose(file), Z_OK);
+                    output
+                }
+            });
+            assert_eq!(&decoded[..18], b"1234567890abcdeXYZ");
+        }
+        Ok(())
     }
 }
