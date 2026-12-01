@@ -2314,15 +2314,12 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan and dispatches over eight MiB"]
     fn gpu_search_crosses_single_axis_limit() -> Result<(), GpuMatchError> {
-        let searcher = GpuMatchSearcher::new(None)?;
-        let backend = match &searcher.backend {
-            GpuBackend::Vulkan(backend) => backend,
-            #[cfg(feature = "cuda")]
-            GpuBackend::Cuda(_) => {
-                return Err(GpuMatchError::Message("expected Vulkan backend".into()));
-            }
-        };
+        let (backend, adapter_name) = VulkanBackend::new(None)?;
         let limit = backend.limits().max_compute_workgroups_per_dimension;
+        let searcher = GpuMatchSearcher {
+            backend: GpuBackend::Vulkan(backend),
+            adapter_name,
+        };
         let length = usize::try_from(limit)
             .map_err(|error| GpuMatchError::caused_by("grid limit too large", error))?
             * WORKGROUP_SIZE as usize
