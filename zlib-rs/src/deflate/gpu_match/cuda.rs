@@ -19,7 +19,7 @@ pub(super) struct CudaBackend {
     packed: CudaFunction,
     aligned: CudaFunction,
     expand: CudaFunction,
-    workspace: Mutex<Workspace>,
+    workspace: Mutex<WorkspaceSlot<Workspace>>,
     resident: Option<Box<resident::ResidentPool>>,
 }
 
@@ -28,6 +28,149 @@ struct Workspace {
     aligned_input: CudaSlice<u32>,
     predecessors: CudaSlice<u32>,
     results: CudaSlice<u32>,
+}
+
+impl Workspace {
+    fn new(stream: &Arc<CudaStream>) -> Result<Self, GpuMatchError> {
+        Ok(Self {
+            input: stream.alloc_zeros(1).map_err(failure)?,
+            aligned_input: stream.alloc_zeros(1).map_err(failure)?,
+            predecessors: stream.alloc_zeros(1).map_err(failure)?,
+            results: stream.alloc_zeros(1).map_err(failure)?,
+        })
+    }
+}
+
+/// Record the first cleanup failure, retaining its typed cause for subsequent
+/// requests. A resource whose retirement cannot be confirmed is not reusable.
+#[derive(Default)]
+struct Retirement {
+    error: Option<Arc<GpuMatchError>>,
+}
+
+impl Retirement {
+    const fn is_healthy(&self) -> bool {
+        self.error.is_none()
+    }
+
+    fn check(&self) -> Result<(), GpuMatchError> {
+        if let Some(error) = &self.error {
+            return Err(GpuMatchError::caused_by(
+                "CUDA workspace retirement failed",
+                Arc::clone(error),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, result: Result<(), GpuMatchError>) {
+        if let Err(error) = result
+            && self.error.is_none()
+        {
+            self.error = Some(Arc::new(error));
+        }
+    }
+}
+
+/// A single exclusively leased, lazily allocated workspace. The caller
+/// holds its mutex for the entire operation, including cleanup.
+struct WorkspaceSlot<T> {
+    idle: Option<T>,
+    retirement: Retirement,
+}
+
+impl<T> Default for WorkspaceSlot<T> {
+    fn default() -> Self {
+        Self {
+            idle: None,
+            retirement: Retirement::default(),
+        }
+    }
+}
+
+impl<T> WorkspaceSlot<T> {
+    fn run<R>(
+        &mut self,
+        create: impl FnOnce() -> Result<T, GpuMatchError>,
+        operation: impl FnOnce(&mut T) -> Result<R, GpuMatchError>,
+        retire: impl FnOnce(Option<T>) -> Result<(), GpuMatchError>,
+    ) -> Result<R, GpuMatchError> {
+        self.retirement.check()?;
+        let workspace = match self.idle.take() {
+            Some(workspace) => workspace,
+            None => match create() {
+                Ok(workspace) => workspace,
+                Err(error) => {
+                    self.retirement.record(retire(None));
+                    return Err(error);
+                }
+            },
+        };
+        SlotLease {
+            slot: self,
+            workspace: Some(workspace),
+            retire: Some(retire),
+        }
+        .run(operation)
+    }
+}
+
+// Keep cleanup armed across operation unwinding. The mutex is still held by
+// the caller until this guard has retired or returned the workspace.
+struct SlotLease<'a, T, F: FnOnce(Option<T>) -> Result<(), GpuMatchError>> {
+    slot: &'a mut WorkspaceSlot<T>,
+    workspace: Option<T>,
+    retire: Option<F>,
+}
+
+impl<T, F: FnOnce(Option<T>) -> Result<(), GpuMatchError>> SlotLease<'_, T, F> {
+    fn run<R>(
+        mut self,
+        operation: impl FnOnce(&mut T) -> Result<R, GpuMatchError>,
+    ) -> Result<R, GpuMatchError> {
+        let result = operation(
+            self.workspace
+                .as_mut()
+                .unwrap_or_else(|| unreachable!("live lease owns its workspace")),
+        );
+        if result.is_ok() {
+            self.slot.idle = self.workspace.take();
+        }
+        result
+    }
+}
+
+impl<T, F: FnOnce(Option<T>) -> Result<(), GpuMatchError>> Drop for SlotLease<'_, T, F> {
+    fn drop(&mut self) {
+        if let Some(workspace) = self.workspace.take()
+            && let Some(retire) = self.retire.take()
+        {
+            self.slot.retirement.record(retire(Some(workspace)));
+        }
+    }
+}
+
+/// Bind the owning context on the retirement thread, drop the allocation(s),
+/// and wait for queued frees. No extra synchronization on the success path.
+fn retire_workspace<T>(stream: &CudaStream, workspace: T) -> Result<(), GpuMatchError> {
+    let deferred = stream.context().check_err().map_err(failure);
+    let bind = stream.context().bind_to_thread().map_err(failure);
+    drop(workspace);
+    let completion = stream.synchronize().map_err(failure);
+    deferred.and(bind).and(completion)
+}
+
+impl Drop for CudaBackend {
+    fn drop(&mut self) {
+        let slot = self
+            .workspace
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(workspace) = slot.idle.take() {
+            slot.retirement
+                .record(retire_workspace(&self.stream, workspace));
+        }
+    }
 }
 
 fn failure(error: impl core::error::Error + Send + Sync + 'static) -> GpuMatchError {
@@ -112,12 +255,7 @@ impl CudaBackend {
         let packed = module.load_function("search_packed").map_err(failure)?;
         let aligned = module.load_function("search_aligned").map_err(failure)?;
         let expand = module.load_function("expand_aligned").map_err(failure)?;
-        let workspace = Mutex::new(Workspace {
-            input: stream.alloc_zeros(1).map_err(failure)?,
-            aligned_input: stream.alloc_zeros(1).map_err(failure)?,
-            predecessors: stream.alloc_zeros(1).map_err(failure)?,
-            results: stream.alloc_zeros(1).map_err(failure)?,
-        });
+        let workspace = Mutex::default();
         let resident = use_resident
             .then(|| resident::ResidentPool::new(
                 &ctx, &module,
@@ -169,12 +307,18 @@ impl CudaBackend {
     }
 
     pub(super) fn execute(&self, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
-        let mut workspace = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
-        for dispatch in &batch.dispatches {
-            batch.tables[dispatch.input.input_index] =
-                self.search(&mut workspace, &dispatch.input)?;
-        }
-        Ok(())
+        let mut slot = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
+        slot.run(
+            || Workspace::new(&self.stream),
+            |workspace| {
+                for dispatch in &batch.dispatches {
+                    batch.tables[dispatch.input.input_index] =
+                        self.search(workspace, &dispatch.input)?;
+                }
+                Ok(())
+            },
+            |workspace| retire_workspace(&self.stream, workspace),
+        )
     }
 
     #[expect(
@@ -240,5 +384,86 @@ impl CudaBackend {
             .clone_dtoh(&workspace.results.slice(..len))
             .map_err(failure)?;
         GpuMatchTable::from_device_entries(entries, size, distance)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn dense_workspace_is_returned_only_after_success() -> Result<(), GpuMatchError> {
+        let mut slot = WorkspaceSlot::default();
+        let created = Cell::new(0);
+        let retired = Cell::new(0);
+        let create = || {
+            created.set(created.get() + 1);
+            Ok(Box::new(0u32))
+        };
+        let retire = |workspace: Option<Box<u32>>| {
+            if workspace.is_some() {
+                retired.set(retired.get() + 1);
+            }
+            drop(workspace);
+            Ok(())
+        };
+        slot.run(
+            create,
+            |workspace| {
+                **workspace += 1;
+                Ok(())
+            },
+            retire,
+        )?;
+        assert_eq!(slot.run(create, |workspace| Ok(**workspace), retire)?, 1);
+        assert_eq!(created.get(), 1);
+        let result = slot.run(
+            create,
+            |_| {
+                Err::<(), _>(GpuMatchError::Message(
+                    "injected dense operation failure".into(),
+                ))
+            },
+            retire,
+        );
+        assert!(result.is_err());
+        assert!(slot.idle.is_none());
+        assert_eq!(retired.get(), 1);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slot.run::<()>(
+                create,
+                |_| std::panic::resume_unwind(Box::new("injected dense unwind")),
+                retire,
+            )
+        }));
+        assert!(unwind.is_err());
+        assert!(slot.idle.is_none());
+        assert_eq!((created.get(), retired.get()), (2, 2));
+        assert_eq!(slot.run(create, |workspace| Ok(**workspace), retire)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_workspace_cleanup_failure_blocks_recreation() {
+        let mut slot = WorkspaceSlot::<Box<u32>>::default();
+        let created = Cell::new(0);
+        let retired = Cell::new(0);
+        let create = || {
+            created.set(created.get() + 1);
+            Err(GpuMatchError::Message(
+                "injected constructor failure".into(),
+            ))
+        };
+        let retire = |workspace: Option<Box<u32>>| {
+            assert!(workspace.is_none());
+            drop(workspace);
+            retired.set(retired.get() + 1);
+            Err(GpuMatchError::Message("injected cleanup failure".into()))
+        };
+        assert!(slot.run(create, |_| Ok(()), retire).is_err());
+        assert!(slot.run(create, |_| Ok(()), retire).is_err());
+        assert_eq!((created.get(), retired.get()), (1, 1));
+        assert!(!slot.retirement.is_healthy());
     }
 }
