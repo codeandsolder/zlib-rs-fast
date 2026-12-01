@@ -472,7 +472,7 @@ impl GpuMatchTable {
     }
 }
 
-fn validate_device_table_length(actual: usize, expected: u32) -> Result<(), GpuMatchError> {
+const fn validate_device_table_length(actual: usize, expected: u32) -> Result<(), GpuMatchError> {
     if actual != expected as usize {
         return Err(GpuMatchError::InvalidDeviceTableLength { expected, actual });
     }
