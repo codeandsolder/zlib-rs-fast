@@ -1,6 +1,7 @@
 //! nvCOMP 5.3 low-level batch codec experiment. Dynamic C ABI, no hard
 //! dependency in zlib-rs or system linker modifications. Host input and output
 //! times include PCIe copies, pointer-array upload and fixed-stride packing.
+#[path = "nvcomp_batch/dma.rs"]
 mod dma;
 use libloading::Library;
 use std::{
