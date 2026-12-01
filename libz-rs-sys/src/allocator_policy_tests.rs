@@ -413,6 +413,138 @@ mod partial_abi {
     }
 
     #[test]
+    fn partial_abi_rejects_overlapping_copy_shells() {
+        for codec in [Codec::Deflate, Codec::Inflate] {
+            let mut shells = [z_stream::default(); 2];
+            let mut window = [0; 256];
+            let raw = shells.as_mut_ptr();
+            // SAFETY: both candidate destinations are aligned writable extents
+            // in the two-shell allocation. The API rejects overlapping shells
+            // before borrowing either; the disjoint destination starts fresh.
+            unsafe {
+                assert_eq!(codec.init(raw, &mut window), Z_OK);
+                let state = (*raw).state;
+                let overlapping = raw
+                    .cast::<u8>()
+                    .add(core::mem::align_of::<z_stream>())
+                    .cast();
+                let copy = |dest| match codec {
+                    Codec::Deflate => deflateCopy(dest, raw),
+                    Codec::Inflate => inflateCopy(dest, raw),
+                    Codec::Back => Z_STREAM_ERROR,
+                };
+                assert_eq!(copy(raw), Z_STREAM_ERROR);
+                assert_eq!(copy(overlapping), Z_STREAM_ERROR);
+                assert_eq!((*raw).state, state);
+                assert_eq!(copy(raw.add(1)), Z_OK);
+                assert_ne!((*raw.add(1)).state, state);
+                assert_eq!(codec.end(raw.add(1)), Z_OK);
+                assert_eq!(codec.end(raw), Z_OK);
+            }
+        }
+    }
+
+    macro_rules! one_shot_geometry {
+        ($name:ident, $length:ty, $compress:ident, $uncompress:ident) => {
+            #[test]
+            fn $name() {
+                let mut storage = [0u8; 128];
+                let ptr = storage.as_mut_ptr();
+                let mut capacity: $length = 64;
+                let mut length: $length = 32;
+                let mut shared: $length = 16;
+                let mut embedded: [$length; 8] = [16; 8];
+                let embedded_ptr = embedded.as_mut_ptr();
+                // SAFETY: the invalid geometries are rejected before creating
+                // references; all length objects are live and initialized.
+                // Non-overlapping byte extents refer to live fixture storage.
+                unsafe {
+                    for offset in [0, 16, 63] {
+                        assert_eq!(
+                            $compress(ptr, &raw mut capacity, ptr.add(offset), length, 6),
+                            Z_STREAM_ERROR
+                        );
+                        assert_eq!(
+                            $uncompress(ptr, &raw mut capacity, ptr.add(offset), &raw mut length),
+                            Z_STREAM_ERROR
+                        );
+                    }
+                    assert_eq!(
+                        $uncompress(ptr, &raw mut shared, ptr.add(64), &raw mut shared),
+                        Z_STREAM_ERROR
+                    );
+                    assert_eq!(
+                        $compress(embedded_ptr.cast(), embedded_ptr, ptr, length, 6),
+                        Z_STREAM_ERROR
+                    );
+                    assert_eq!(
+                        $uncompress(ptr, &raw mut capacity, embedded_ptr.cast(), embedded_ptr),
+                        Z_STREAM_ERROR
+                    );
+                    let mut impossible = <$length>::MAX;
+                    if size_of::<$length>() >= size_of::<usize>() {
+                        assert_eq!(
+                            $compress(ptr, &raw mut impossible, ptr.add(64), length, 6),
+                            Z_STREAM_ERROR
+                        );
+                        assert_eq!(
+                            $uncompress(ptr, &raw mut impossible, ptr.add(64), &raw mut length),
+                            Z_STREAM_ERROR
+                        );
+                        assert_eq!(impossible, <$length>::MAX);
+                    }
+                    assert_eq!((capacity, length, shared), (64, 32, 16));
+                    assert_eq!(embedded, [16; 8]);
+                    assert_eq!(storage, [0; 128]);
+                }
+                storage[..64].fill(42);
+                let ptr = storage.as_mut_ptr();
+                // SAFETY: the adjacent source and destination extents are
+                // disjoint and live, as are both initialized length objects.
+                unsafe {
+                    capacity = 64;
+                    assert_eq!($compress(ptr.add(64), &raw mut capacity, ptr, 64, 6), Z_OK);
+                    length = capacity;
+                    capacity = 64;
+                    assert_eq!(
+                        $uncompress(ptr, &raw mut capacity, ptr.add(64), &raw mut length),
+                        Z_OK
+                    );
+                    assert_eq!(capacity, 64);
+                    // A zero-size input occupies no bytes even when its
+                    // pointer equals the destination pointer.
+                    capacity = 64;
+                    assert_eq!(
+                        $compress(ptr.add(64), &raw mut capacity, ptr.add(64), 0, 6),
+                        Z_OK
+                    );
+                    length = capacity;
+                    capacity = 0;
+                    assert_eq!(
+                        $uncompress(null_mut(), &raw mut capacity, ptr.add(64), &raw mut length),
+                        Z_OK
+                    );
+                    assert_eq!(capacity, 0);
+                }
+                assert_eq!(&storage[..64], &[42; 64]);
+            }
+        };
+    }
+
+    one_shot_geometry!(
+        partial_abi_native_one_shot_geometry,
+        usize,
+        compress2_z,
+        uncompress2_z
+    );
+    one_shot_geometry!(
+        partial_abi_c_width_one_shot_geometry,
+        c_ulong,
+        compress2,
+        uncompress2
+    );
+
+    #[test]
     fn partial_abi_preserves_preconfigured_buffers() {
         let mut storage = fresh_storage();
         let raw = storage.as_mut_ptr();
