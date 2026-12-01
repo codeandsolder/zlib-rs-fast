@@ -61,6 +61,45 @@ impl SliceBudget {
     }
 }
 
+// Both typed stream views overlay the C shell, including allocator interior offsets.
+macro_rules! assert_stream_layout {
+    ($stream:ty) => {
+        const _: () = {
+            use core::mem::{align_of, offset_of, size_of};
+
+            type S = $stream;
+            type Z = $crate::c_api::z_stream;
+
+            assert!(size_of::<S>() == size_of::<Z>());
+            assert!(align_of::<S>() == align_of::<Z>());
+            assert!(offset_of!(S, next_in) == offset_of!(Z, next_in));
+            assert!(offset_of!(S, avail_in) == offset_of!(Z, avail_in));
+            assert!(offset_of!(S, total_in) == offset_of!(Z, total_in));
+            assert!(offset_of!(S, next_out) == offset_of!(Z, next_out));
+            assert!(offset_of!(S, avail_out) == offset_of!(Z, avail_out));
+            assert!(offset_of!(S, total_out) == offset_of!(Z, total_out));
+            assert!(offset_of!(S, msg) == offset_of!(Z, msg));
+            assert!(offset_of!(S, state) == offset_of!(Z, state));
+            assert!(
+                offset_of!(S, alloc) + $crate::allocate::Allocator::ZALLOC_OFFSET
+                    == offset_of!(Z, zalloc)
+            );
+            assert!(
+                offset_of!(S, alloc) + $crate::allocate::Allocator::ZFREE_OFFSET
+                    == offset_of!(Z, zfree)
+            );
+            assert!(
+                offset_of!(S, alloc) + $crate::allocate::Allocator::OPAQUE_OFFSET
+                    == offset_of!(Z, opaque)
+            );
+            assert!(offset_of!(S, data_type) == offset_of!(Z, data_type));
+            assert!(offset_of!(S, adler) == offset_of!(Z, adler));
+            assert!(offset_of!(S, reserved) == offset_of!(Z, reserved));
+        };
+    };
+}
+pub(crate) use assert_stream_layout;
+
 #[cfg(test)]
 mod slice_budget_tests {
     use super::*;
@@ -106,42 +145,3 @@ mod slice_budget_tests {
         assert_eq!(budget.processed(available), uInt::MAX as usize + 11);
     }
 }
-
-// Both typed stream views overlay the C shell, including allocator interior offsets.
-macro_rules! assert_stream_layout {
-    ($stream:ty) => {
-        const _: () = {
-            use core::mem::{align_of, offset_of, size_of};
-
-            type S = $stream;
-            type Z = $crate::c_api::z_stream;
-
-            assert!(size_of::<S>() == size_of::<Z>());
-            assert!(align_of::<S>() == align_of::<Z>());
-            assert!(offset_of!(S, next_in) == offset_of!(Z, next_in));
-            assert!(offset_of!(S, avail_in) == offset_of!(Z, avail_in));
-            assert!(offset_of!(S, total_in) == offset_of!(Z, total_in));
-            assert!(offset_of!(S, next_out) == offset_of!(Z, next_out));
-            assert!(offset_of!(S, avail_out) == offset_of!(Z, avail_out));
-            assert!(offset_of!(S, total_out) == offset_of!(Z, total_out));
-            assert!(offset_of!(S, msg) == offset_of!(Z, msg));
-            assert!(offset_of!(S, state) == offset_of!(Z, state));
-            assert!(
-                offset_of!(S, alloc) + $crate::allocate::Allocator::ZALLOC_OFFSET
-                    == offset_of!(Z, zalloc)
-            );
-            assert!(
-                offset_of!(S, alloc) + $crate::allocate::Allocator::ZFREE_OFFSET
-                    == offset_of!(Z, zfree)
-            );
-            assert!(
-                offset_of!(S, alloc) + $crate::allocate::Allocator::OPAQUE_OFFSET
-                    == offset_of!(Z, opaque)
-            );
-            assert!(offset_of!(S, data_type) == offset_of!(Z, data_type));
-            assert!(offset_of!(S, adler) == offset_of!(Z, adler));
-            assert!(offset_of!(S, reserved) == offset_of!(Z, reserved));
-        };
-    };
-}
-pub(crate) use assert_stream_layout;
