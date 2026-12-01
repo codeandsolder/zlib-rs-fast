@@ -419,7 +419,9 @@ impl CudaBackend {
         unsafe_code,
         reason = "cudarc requires unsafe dynamic library availability probes"
     )]
-    pub(super) fn new(ordinal: usize, use_resident: bool) -> Result<(Self, String), GpuMatchError> {
+    pub(super) fn new(ordinal: i32, use_resident: bool) -> Result<(Self, String), GpuMatchError> {
+        let ordinal = usize::try_from(ordinal)
+            .map_err(|error| GpuMatchError::caused_by("negative CUDA device ordinal", error))?;
         // SAFETY: these probes only load and immediately close the named
         // CUDA driver/NVRTC libraries; no device pointers or kernels are used.
         if !unsafe {
