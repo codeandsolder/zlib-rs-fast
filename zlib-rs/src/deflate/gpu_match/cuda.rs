@@ -106,47 +106,16 @@ impl<T> WorkspaceSlot<T> {
                 }
             },
         };
-        SlotLease {
-            slot: self,
-            workspace: Some(workspace),
-            retire: Some(retire),
-        }
-        .run(operation)
-    }
-}
-
-// Keep cleanup armed across operation unwinding. The mutex is still held by
-// the caller until this guard has retired or returned the workspace.
-struct SlotLease<'a, T, F: FnOnce(Option<T>) -> Result<(), GpuMatchError>> {
-    slot: &'a mut WorkspaceSlot<T>,
-    workspace: Option<T>,
-    retire: Option<F>,
-}
-
-impl<T, F: FnOnce(Option<T>) -> Result<(), GpuMatchError>> SlotLease<'_, T, F> {
-    fn run<R>(
-        mut self,
-        operation: impl FnOnce(&mut T) -> Result<R, GpuMatchError>,
-    ) -> Result<R, GpuMatchError> {
-        let result = operation(
-            self.workspace
-                .as_mut()
-                .unwrap_or_else(|| unreachable!("live lease owns its workspace")),
-        );
+        // The guard owns the workspace until the whole operation succeeds.
+        // Its cleanup also runs if the operation unwinds.
+        let mut guard = core::mem::DropGuard::new(workspace, |workspace| {
+            self.retirement.record(retire(Some(workspace)));
+        });
+        let result = operation(&mut guard);
         if result.is_ok() {
-            self.slot.idle = self.workspace.take();
+            self.idle = Some(core::mem::DropGuard::dismiss(guard));
         }
         result
-    }
-}
-
-impl<T, F: FnOnce(Option<T>) -> Result<(), GpuMatchError>> Drop for SlotLease<'_, T, F> {
-    fn drop(&mut self) {
-        if let Some(workspace) = self.workspace.take()
-            && let Some(retire) = self.retire.take()
-        {
-            self.slot.retirement.record(retire(Some(workspace)));
-        }
     }
 }
 
