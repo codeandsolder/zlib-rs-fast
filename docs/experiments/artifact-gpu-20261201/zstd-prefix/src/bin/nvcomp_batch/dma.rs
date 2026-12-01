@@ -1,7 +1,7 @@
 //! Persistent CUDA arenas and pinned DMA pipeline, with exact-size transfers.
 //! This is an experiment on verified local input, not a network parser.
 use super::*;
-use std::ffi::c_char;
+use std::{ffi::c_char, os::unix::fs::FileExt};
 
 const PACK: &str = r#"
 extern "C" __global__ void rearrange(
@@ -26,12 +26,30 @@ extern "C" __global__ void rearrange(
 type CopyAsync = unsafe extern "C" fn(Ptr, *const c_void, usize, i32, Ptr) -> i32;
 type Create = unsafe extern "C" fn(*mut Ptr, u32) -> i32;
 type Unary = unsafe extern "C" fn(Ptr) -> i32;
+#[repr(C)]
+struct CopyAttributes {
+    source_order: i32,
+    source_location: [i32; 2],
+    destination_location: [i32; 2],
+    flags: u32,
+}
+type CopyBatch = unsafe extern "C" fn(
+    *const Ptr,
+    *const Ptr,
+    *const usize,
+    usize,
+    *mut CopyAttributes,
+    *mut usize,
+    usize,
+    Ptr,
+) -> i32;
 
 struct Api<'a> {
     cuda: &'a Cuda,
     alloc_host: unsafe extern "C" fn(*mut Ptr, usize, u32) -> i32,
     free_host: Unary,
     copy: CopyAsync,
+    batch: CopyBatch,
     stream_create: Create,
     stream_destroy: Unary,
     stream_sync: Unary,
@@ -50,6 +68,7 @@ impl<'a> Api<'a> {
                 alloc_host: *l.get(b"cudaHostAlloc\0")?,
                 free_host: *l.get(b"cudaFreeHost\0")?,
                 copy: *l.get(b"cudaMemcpyAsync\0")?,
+                batch: *l.get(b"cudaMemcpyBatchAsync\0")?,
                 stream_create: *l.get(b"cudaStreamCreateWithFlags\0")?,
                 stream_destroy: *l.get(b"cudaStreamDestroy\0")?,
                 stream_sync: *l.get(b"cudaStreamSynchronize\0")?,
@@ -100,6 +119,53 @@ impl<'a> Api<'a> {
             }
         }
         Ok(())
+    }
+    fn transfer_batch(
+        &self,
+        dst: Ptr,
+        src: Ptr,
+        lengths: &[usize],
+        stride: usize,
+        to_slots: bool,
+        stream: Ptr,
+    ) -> Result<()> {
+        let mut dests = Vec::with_capacity(lengths.len());
+        let mut sources = Vec::with_capacity(lengths.len());
+        let mut packed = 0;
+        for (i, &n) in lengths.iter().enumerate() {
+            let (a, b) = if to_slots {
+                (i * stride, packed)
+            } else {
+                (packed, i * stride)
+            };
+            dests.push(offset(dst, a));
+            sources.push(offset(src, b));
+            packed += n;
+        }
+        let mut attrs = CopyAttributes {
+            source_order: 1,
+            source_location: [0; 2],
+            destination_location: [0; 2],
+            flags: 1,
+        };
+        let mut first = 0;
+        // SAFETY: independent nonoverlapping copies, pointer arrays consumed
+        // by the API, source/destination allocations held until completion.
+        unsafe {
+            check(
+                (self.batch)(
+                    dests.as_ptr(),
+                    sources.as_ptr(),
+                    lengths.as_ptr(),
+                    lengths.len(),
+                    &mut attrs,
+                    &mut first,
+                    1,
+                    stream,
+                ),
+                "cudaMemcpyBatchAsync",
+            )
+        }
     }
 }
 struct Pinned<'a> {
@@ -310,6 +376,7 @@ impl Drop for Rearrange {
 enum Mode {
     Slots,
     Precise,
+    Batched,
     Packed,
 }
 impl Mode {
@@ -317,6 +384,7 @@ impl Mode {
         match s {
             "slots" => Ok(Self::Slots),
             "precise" => Ok(Self::Precise),
+            "batched" => Ok(Self::Batched),
             "packed" => Ok(Self::Packed),
             _ => Err("unknown DMA mode".into()),
         }
@@ -376,6 +444,8 @@ fn offset(p: Ptr, n: usize) -> Ptr {
 struct Frame<'a> {
     plain: &'a [u8],
     encoded: Vec<u8>,
+    file: &'a fs::File,
+    offset: u64,
 }
 struct Slot<'a> {
     // Field order: synchronize stream before releasing any buffers, even on error.
@@ -442,6 +512,7 @@ impl<'a> Slot<'a> {
         mode: Mode,
         frames: &[Frame<'_>],
         decode: bool,
+        file_input: bool,
     ) -> Result<()> {
         self.count = frames.len();
         self.lengths.clear();
@@ -481,15 +552,11 @@ impl<'a> Slot<'a> {
             } else {
                 packed
             };
-            self.input.bytes_mut()[at..at + bytes.len()].copy_from_slice(bytes);
-            if mode == Mode::Precise {
-                api.transfer(
-                    offset(target, i * stride),
-                    offset(self.input.p(), at),
-                    bytes.len(),
-                    H2D,
-                    s,
-                )?;
+            let dest = &mut self.input.bytes_mut()[at..at + bytes.len()];
+            if file_input && !decode {
+                f.file.read_exact_at(dest, f.offset)?;
+            } else {
+                dest.copy_from_slice(bytes);
             }
             packed += bytes.len();
         }
@@ -503,7 +570,35 @@ impl<'a> Slot<'a> {
                 api.transfer(self.packed.p(), self.input.p(), packed, H2D, s)?;
                 kernel.run(self.packed.p(), target, size_ptr, stride, n, true, s)?;
             }
-            Mode::Precise => self.h2d = packed,
+            Mode::Precise | Mode::Batched => {
+                self.h2d = packed;
+                let lengths = frames
+                    .iter()
+                    .map(|f| {
+                        if decode {
+                            f.encoded.len()
+                        } else {
+                            f.plain.len()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                // Fill the complete pinned input before DMA observes any byte.
+                if mode == Mode::Batched {
+                    api.transfer_batch(target, self.input.p(), &lengths, stride, true, s)?;
+                } else {
+                    let mut at = 0;
+                    for (i, &len) in lengths.iter().enumerate() {
+                        api.transfer(
+                            offset(target, i * stride),
+                            offset(self.input.p(), at),
+                            len,
+                            H2D,
+                            s,
+                        )?;
+                        at += len;
+                    }
+                }
+            }
         }
         // SAFETY: all buffers and pointer arrays live for the complete stream;
         // each chunk is bounded by the queried maximum and alignment.
@@ -600,6 +695,10 @@ impl<'a> Slot<'a> {
                 kernel.run(source, self.packed.p(), sizes, stride, n, false, s)?;
                 api.transfer(self.output.p(), self.packed.p(), total, D2H, s)?;
             }
+            Mode::Batched => {
+                self.d2h = total;
+                api.transfer_batch(self.output.p(), source, &self.lengths, stride, false, s)?;
+            }
             Mode::Precise => {
                 self.d2h = total;
                 let mut at = 0;
@@ -630,7 +729,11 @@ impl<'a> Slot<'a> {
         let mut at = 0;
         let mut stored = 0;
         for (i, (&len, frame)) in self.lengths.iter().zip(frames).enumerate() {
-            stored += len.min(frame.plain.len()) + 8;
+            stored += if decode {
+                frame.encoded.len().min(frame.plain.len())
+            } else {
+                len.min(frame.plain.len())
+            } + 8;
             if let Some(zstd) = verify {
                 let pos = if mode == Mode::Slots {
                     i * if decode { g.plain } else { g.encoded }
@@ -677,6 +780,7 @@ fn run(
     frames: &[Frame<'_>],
     decode: bool,
     verify: Option<&Library>,
+    file_input: bool,
 ) -> Result<Stats> {
     let start = Instant::now();
     let cpu = cpu_ms()?;
@@ -685,7 +789,7 @@ fn run(
     // Wait only on the particular stream's blocking event.
     for wave in frames.chunks(g.count * slots.len()) {
         for (slot, batch) in slots.iter_mut().zip(wave.chunks(g.count)) {
-            slot.submit(codec, g, kernel, mode, batch, decode)?;
+            slot.submit(codec, g, kernel, mode, batch, decode, file_input)?;
         }
         for (slot, batch) in slots.iter_mut().zip(wave.chunks(g.count)) {
             slot.download(g, kernel, mode, batch, decode)?;
@@ -711,7 +815,14 @@ pub(super) fn main_dma(mut args: impl Iterator<Item = String>) -> Result<()> {
     let count: usize = args.next().ok_or("batch")?.parse()?;
     let streams: usize = args.next().ok_or("streams")?.parse()?;
     let rounds: usize = args.next().ok_or("rounds")?.parse()?;
-    let modes = args.next().unwrap_or_else(|| "slots,precise,packed".into());
+    let modes = args
+        .next()
+        .unwrap_or_else(|| "slots,precise,packed,batched".into());
+    let source = args.next().unwrap_or_else(|| "memory".into());
+    if !matches!(source.as_str(), "memory" | "file") {
+        return Err("unknown input source".into());
+    }
+    let file_input = source == "file";
     if !matches!(chunk, 65536 | 262144)
         || !(1..=96).contains(&count)
         || !(1..=3).contains(&streams)
@@ -719,31 +830,43 @@ pub(super) fn main_dma(mut args: impl Iterator<Item = String>) -> Result<()> {
     {
         return Err("invalid experiment dimensions".into());
     }
-    let data: Vec<_> = fs::read_to_string(manifest)?
+    let manifest = fs::read_to_string(manifest)?;
+    let data: Vec<_> = manifest
         .lines()
         .map(fs::read)
         .collect::<std::io::Result<_>>()?;
+    let files: Vec<_> = manifest
+        .lines()
+        .map(fs::File::open)
+        .collect::<std::io::Result<_>>()?;
     let zstd = unsafe { Library::new("libzstd.so.1")? };
     let mut frames = Vec::new();
-    for plain in data.iter().flat_map(|b| b.chunks(chunk)) {
-        let mut encoded = vec![0u8; plain.len() + plain.len() / 128 + 256];
-        unsafe {
-            let compress: libloading::Symbol<
-                unsafe extern "C" fn(*mut u8, usize, *const u8, usize, i32) -> usize,
-            > = zstd.get(b"ZSTD_compress\0")?;
-            let n = compress(
-                encoded.as_mut_ptr(),
-                encoded.len(),
-                plain.as_ptr(),
-                plain.len(),
-                1,
-            );
-            if n > encoded.len() || n == 0 {
-                return Err("CPU reference compression failed".into());
+    for (file, bytes) in files.iter().zip(&data) {
+        for (i, plain) in bytes.chunks(chunk).enumerate() {
+            let mut encoded = vec![0u8; plain.len() + plain.len() / 128 + 256];
+            unsafe {
+                let compress: libloading::Symbol<
+                    unsafe extern "C" fn(*mut u8, usize, *const u8, usize, i32) -> usize,
+                > = zstd.get(b"ZSTD_compress\0")?;
+                let n = compress(
+                    encoded.as_mut_ptr(),
+                    encoded.len(),
+                    plain.as_ptr(),
+                    plain.len(),
+                    1,
+                );
+                if n > encoded.len() || n == 0 {
+                    return Err("CPU reference compression failed".into());
+                }
+                encoded.truncate(n);
             }
-            encoded.truncate(n);
+            frames.push(Frame {
+                plain,
+                encoded,
+                file,
+                offset: (i * chunk) as u64,
+            });
         }
-        frames.push(Frame { plain, encoded });
     }
     let raw: usize = frames.iter().map(|f| f.plain.len()).sum();
     let cuda = Cuda::new(true)?;
@@ -777,7 +900,7 @@ pub(super) fn main_dma(mut args: impl Iterator<Item = String>) -> Result<()> {
         frames.len()
     );
     println!(
-        "mode,batch,streams,round,direction,raw_bytes,frames,stored_bytes,h2d_payload,d2h_payload,wall_ms,cpu_ms,pinned_bytes,device_bytes"
+        "mode,batch,streams,round,direction,raw_bytes,frames,stored_bytes,h2d_payload,d2h_payload,wall_ms,cpu_ms,pinned_bytes,device_bytes,input_source"
     );
     for name in modes.split(',') {
         let mode = Mode::parse(name)?;
@@ -793,18 +916,22 @@ pub(super) fn main_dma(mut args: impl Iterator<Item = String>) -> Result<()> {
                 &frames,
                 decode,
                 Some(&zstd),
+                file_input,
             )?;
             for round in 0..rounds {
-                let x = run(&mut slots, &codec, &g, &kernel, mode, &frames, decode, None)?;
+                let x = run(
+                    &mut slots, &codec, &g, &kernel, mode, &frames, decode, None, file_input,
+                )?;
                 let dir = if decode { "decode-cpu-zstd" } else { "encode" };
                 println!(
-                    "{name},{count},{streams},{round},{dir},{raw},{},{},{},{},{:.3},{:.3},{pinned},{device}",
+                    "{name},{count},{streams},{round},{dir},{raw},{},{},{},{},{:.3},{:.3},{pinned},{device},{}",
                     frames.len(),
                     x.stored + 32 * data.len(),
                     x.h2d,
                     x.d2h,
                     x.wall,
-                    x.cpu
+                    x.cpu,
+                    if decode { "memory" } else { source.as_str() }
                 );
             }
         }
