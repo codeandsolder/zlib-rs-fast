@@ -1522,7 +1522,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(feature = "vulkan", feature = "cuda"))]
+    #[cfg(feature = "vulkan")]
     fn check_gpu_vector_outputs(
         inputs: &[Vec<u8>],
         capacities: &[usize],

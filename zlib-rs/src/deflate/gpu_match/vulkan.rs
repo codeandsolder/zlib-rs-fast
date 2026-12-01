@@ -537,6 +537,7 @@ impl VulkanWorkspaceSlot {
 
 pub(super) struct VulkanBackend {
     device: VulkanDevice,
+    geometry: SearchGeometry,
     queue: Queue,
     packed_pipeline: ComputePipeline,
     aligned_pipeline: ComputePipeline,
@@ -544,8 +545,8 @@ pub(super) struct VulkanBackend {
 }
 
 impl VulkanBackend {
-    pub(super) fn geometry(&self) -> Result<SearchGeometry, GpuMatchError> {
-        geometry(&self.device.raw.limits())
+    pub(super) const fn geometry(&self) -> SearchGeometry {
+        self.geometry
     }
 
     pub(super) fn limits(&self) -> Limits {
@@ -569,6 +570,7 @@ impl VulkanBackend {
         }))
         .map_err(|error| GpuMatchError::caused_by("failed to create GPU device", error))?;
 
+        let geometry = geometry(&device.limits())?;
         let device = VulkanDevice::new(device);
         let create_pipeline = |aligned: bool| -> Result<ComputePipeline, GpuMatchError> {
             // Generate a constant-specialized module, rather than leaving
@@ -599,6 +601,7 @@ impl VulkanBackend {
         Ok((
             Self {
                 device,
+                geometry,
                 queue,
                 packed_pipeline,
                 aligned_pipeline,

@@ -350,7 +350,7 @@ fn retire_dense_workspace(
 }
 
 /// Bound all four retained dense scratch allocations using the same
-/// capacity rounding as Scratch::reserve. The aligned layout is the worst
+/// capacity rounding as `Scratch::reserve`. The aligned layout is the worst
 /// case; predecessor words hold two distances and exclude the final pair.
 fn dense_geometry(total_bytes: usize, max_grid_x: u32) -> Result<SearchGeometry, GpuMatchError> {
     if DenseBounds::INITIAL.bytes()? > total_bytes {

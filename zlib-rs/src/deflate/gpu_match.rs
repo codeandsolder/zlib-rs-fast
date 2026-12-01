@@ -337,12 +337,20 @@ impl InputPreparation {
     }
 
     const fn packs_input(self, layout: InputLayout) -> InputLayout {
-        match self {
+        let pack_on_host = match self {
+            #[cfg(any(feature = "vulkan", test))]
+            Self::Vulkan => true,
+            #[cfg(test)]
+            Self::Forced(_) => true,
             #[cfg(feature = "cuda")]
-            Self::Cuda => InputLayout::Packed,
+            Self::Cuda => false,
             #[cfg(all(test, feature = "cuda"))]
-            Self::ForcedCuda(_) => InputLayout::Packed,
-            _ => layout,
+            Self::ForcedCuda(_) => false,
+        };
+        if pack_on_host {
+            layout
+        } else {
+            InputLayout::Packed
         }
     }
 }
@@ -654,6 +662,7 @@ impl GpuMatchSearcher {
     /// Return cumulative resident CUDA lane admission statistics, when
     /// using the native resident backend.
     #[cfg(feature = "cuda")]
+    #[must_use = "The statistics describe this backend’s resident workspace usage."]
     pub fn cuda_resident_stats(&self) -> Option<GpuResidentStats> {
         match &self.backend {
             GpuBackend::Cuda(backend) => backend.resident_stats(),
@@ -664,6 +673,7 @@ impl GpuMatchSearcher {
 
     /// Whether this adapter supports compressed-input zlib recompression.
     #[cfg(feature = "cuda")]
+    #[must_use = "The result determines whether this backend accepts the requested transcode configuration."]
     pub fn supports_zlib_transcode(&self, config: crate::DeflateConfig) -> bool {
         (8..=15).contains(&config.window_bits) && self.supports_resident(config)
     }
@@ -698,12 +708,12 @@ impl GpuMatchSearcher {
         }
     }
 
-    fn geometry(&self) -> Result<SearchGeometry, GpuMatchError> {
+    const fn geometry(&self) -> SearchGeometry {
         match &self.backend {
             #[cfg(feature = "vulkan")]
             GpuBackend::Vulkan(backend) => backend.geometry(),
             #[cfg(feature = "cuda")]
-            GpuBackend::Cuda(backend) => Ok(backend.geometry()),
+            GpuBackend::Cuda(backend) => backend.geometry(),
         }
     }
 
@@ -716,6 +726,7 @@ impl GpuMatchSearcher {
         }
     }
 
+    #[must_use = "The name identifies the selected device."]
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
@@ -815,7 +826,7 @@ impl GpuMatchSearcher {
     ) -> Result<Vec<GpuMatchTable>, GpuMatchError> {
         validate_search_parameters(search_budget, max_dist)?;
 
-        self.search_with_geometry(inputs, search_budget, max_dist, self.geometry()?, prepare)
+        self.search_with_geometry(inputs, search_budget, max_dist, self.geometry(), prepare)
     }
 
     fn search_with_geometry(
@@ -1472,7 +1483,7 @@ mod tests {
         let mut repeated = b"PDF-stream-pattern-0123456789".repeat(600);
         repeated[8193] = b'!';
         let inputs = [&random[..], &repeated[..]];
-        let geometry = searcher.geometry()?;
+        let geometry = searcher.geometry();
         for layout in [InputLayout::Packed, InputLayout::Aligned] {
             for budget in [1, 32, 128] {
                 let tables = searcher.search_with_geometry(
@@ -1520,7 +1531,7 @@ mod tests {
         periodic[12_060] = b'?';
         let repeated = vec![b'a'; 16_513];
         let inputs = [&periodic[..], &repeated[..]];
-        let geometry = searcher.geometry()?;
+        let geometry = searcher.geometry();
         for layout in [InputLayout::Packed, InputLayout::Aligned] {
             for max_dist in [64, DEFAULT_MAX_DIST] {
                 let run = |enabled| {
@@ -1738,7 +1749,7 @@ mod tests {
         let repetitive = b"abc".repeat(100);
         let inputs = [b"".as_slice(), b"a", b"ab", b"abc", &mixed, &repetitive];
         for (max_dist, budget) in [(1, 1), (8, 7), (64, 1), (64, 31), (DEFAULT_MAX_DIST, 64)] {
-            let geometry = searcher.geometry()?;
+            let geometry = searcher.geometry();
             for layout in [InputLayout::Packed, InputLayout::Aligned] {
                 let tables = searcher.search_with_geometry(
                     &inputs,
@@ -2020,7 +2031,7 @@ mod tests {
         assert_eq!(resolved.get(query).map(|entry| entry.length), Some(26));
 
         let searcher = GpuMatchSearcher::new(None)?;
-        let geometry = searcher.geometry()?;
+        let geometry = searcher.geometry();
         let tables = searcher.search_with_geometry(
             &[&input],
             DEFAULT_MAX_DIST,
@@ -2231,7 +2242,7 @@ mod tests {
     fn partitioned_search_preserves_full_history_and_lookahead()
     -> Result<(), Box<dyn std::error::Error>> {
         let searcher = GpuMatchSearcher::new(None)?;
-        let actual_geometry = searcher.geometry()?;
+        let actual_geometry = searcher.geometry();
         let mut mixed = b"abc0123456".repeat(210);
         for position in (0..mixed.len()).step_by(119) {
             mixed[position] = b'X';
@@ -2294,7 +2305,7 @@ mod tests {
     #[ignore = "requires Vulkan and crosses the actual storage-binding limit"]
     fn search_crosses_actual_binding_limit() -> Result<(), GpuMatchError> {
         let searcher = GpuMatchSearcher::new(None)?;
-        let geometry = searcher.geometry()?;
+        let geometry = searcher.geometry();
         let length = geometry.max_part_len + 17;
         verify_periodic_search(&searcher, length)
     }

@@ -11,16 +11,16 @@ use super::{
 };
 use crate::ReturnCode;
 
-pub(crate) const INDEX_SEGMENT_TARGET_BYTES: usize = 128 * 1024;
+pub const INDEX_SEGMENT_TARGET_BYTES: usize = 128 * 1024;
 // The fast path may finish exactly at the target; the slow path then
 // completes one additional token, bounded by the maximum match length.
-pub(crate) const INDEX_SEGMENT_MAX_BYTES: usize =
+pub const INDEX_SEGMENT_MAX_BYTES: usize =
     INDEX_SEGMENT_TARGET_BYTES + crate::deflate::STD_MAX_MATCH;
 // RFC 1951: block prefix, HLIT/HDIST/HCLEN, at most 19 three-bit
 // code lengths, then at most 286+32 code lengths at seven bits each.
 // Repeat symbols consume at least three lengths, so their extra bits
 // cannot increase this bound. Include the starting bit alignment.
-pub(crate) const INDEX_HEADER_MAX_BYTES: usize =
+pub const INDEX_HEADER_MAX_BYTES: usize =
     (3usize + 5 + 5 + 4 + 19 * 3 + (286 + 32) * 7 + 7).div_ceil(8);
 
 /// A token-aligned entropy segment. Header and payload positions are bit
@@ -165,7 +165,7 @@ fn read_huffman_segment(
 
 /// Incremental scanner. The caller can overlap token-boundary discovery
 /// with GPU expansion of the preceding window.
-pub(crate) struct IndexScanner<'a> {
+pub struct IndexScanner<'a> {
     input: &'a [u8],
     state: State<'static>,
     reader: BitReader<'a>,
