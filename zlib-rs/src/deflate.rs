@@ -292,7 +292,7 @@ impl GzipHeaderRef {
         unsafe { (*self.ptr.as_ptr()).hcrc != 0 }
     }
 
-    const fn encoded_extra(&self) -> Option<&[u8]> {
+    fn encoded_extra(&self) -> Option<&[u8]> {
         let head = self.ptr.as_ptr();
         // SAFETY: the extra pointer is initialized even when the length is not.
         let extra = unsafe { (*head).extra };
