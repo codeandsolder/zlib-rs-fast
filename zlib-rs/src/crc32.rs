@@ -107,7 +107,7 @@ impl Crc32Fold {
                 if initial != CRC32_INITIAL_VALUE && src.len() < 64 {
                     self.backend = Crc32Backend::Scalar(braid::crc32_braid::<5>(initial, src));
                 } else {
-                    // SAFETY: selected only after runtime PCLMULQDQ/SSE4.1 detection.
+                    // SAFETY: the selected backend requires PCLMULQDQ/SSE4.1 support.
                     unsafe { accumulator.fold(src, initial) };
                 }
             }
@@ -119,7 +119,7 @@ impl Crc32Fold {
         match &mut self.backend {
             #[cfg(target_arch = "aarch64")]
             Crc32Backend::ArmCrc(value) => {
-                // SAFETY: this backend is selected only after runtime CRC feature detection.
+                // SAFETY: the selected backend requires CRC support.
                 *value = unsafe { self::acle::crc32_acle_aarch64(*value, src) };
             }
             #[cfg(target_arch = "loongarch64")]
@@ -138,7 +138,7 @@ impl Crc32Fold {
                 accumulator,
                 pending_initial,
             } => pending_initial.unwrap_or_else(|| {
-                // SAFETY: selected only after runtime PCLMULQDQ/SSE4.1 detection.
+                // SAFETY: the selected backend requires PCLMULQDQ/SSE4.1 support.
                 unsafe { accumulator.finish() }
             }),
             Crc32Backend::Scalar(value) => value,

@@ -33,7 +33,7 @@ jobs:
     with:
       validation-tier: routine
       rust-components: rustfmt
-      rust-targets: wasm32-wasip1
+      rust-targets: wasm32-wasip1 aarch64-unknown-linux-gnu i686-unknown-linux-gnu s390x-unknown-linux-gnu powerpc64le-unknown-linux-gnu loongarch64-unknown-linux-gnu
       rustflags: ""
       command: |
         cargo fmt --all --check
@@ -44,6 +44,12 @@ jobs:
         cargo check --locked -p zlib-rs --lib --no-default-features
         cargo check --locked -p zlib-rs --lib --no-default-features --features c-allocator
         cargo check --locked -p zlib-rs --lib --no-default-features --features rust-allocator
+        cargo test --locked -p zlib-rs --test checksum_targets --no-default-features
+        cargo test --locked -p zlib-rs --test checksum_targets
+        for target in aarch64-unknown-linux-gnu i686-unknown-linux-gnu s390x-unknown-linux-gnu powerpc64le-unknown-linux-gnu loongarch64-unknown-linux-gnu; do
+          cargo check --locked -p zlib-rs --lib --target "$target"
+        done
+        cargo check --locked -p zlib-rs --lib --target aarch64-unknown-linux-gnu --no-default-features --config 'target.aarch64-unknown-linux-gnu.rustflags=["-Ctarget-feature=+crc"]'
         cargo check --locked -p zlib-rs --no-default-features --features rust-allocator,__internal-api
         cargo test --locked -p libz-rs-sys --no-default-features --features std,c-allocator --lib allocator_policy
         cargo test --locked -p libz-rs-sys --no-default-features --features std --lib allocator_policy
