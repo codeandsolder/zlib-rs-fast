@@ -259,18 +259,19 @@ mod partial_abi {
             0x78u8, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27,
         ];
         let mut output = [0u8; 3];
+        let output_ptr = output.as_mut_ptr();
         let mut window = [0; 256];
         // SAFETY: the cursor fields describe disjoint live buffers and the
         // allocator fields are initialized by fresh_storage.
         unsafe {
             (&raw mut (*raw).next_in).write(input.as_ptr());
             (&raw mut (*raw).avail_in).write(11);
-            (&raw mut (*raw).next_out).write(output.as_mut_ptr());
+            (&raw mut (*raw).next_out).write(output_ptr);
             (&raw mut (*raw).avail_out).write(3);
             assert_eq!(Codec::Inflate.init(raw, &mut window), Z_OK);
             assert_eq!((*raw).next_in, input.as_ptr());
             assert_eq!((*raw).avail_in, 11);
-            assert_eq!((*raw).next_out, output.as_mut_ptr());
+            assert_eq!((*raw).next_out, output_ptr);
             assert_eq!((*raw).avail_out, 3);
             assert_eq!(inflate(raw, Z_FINISH), Z_STREAM_END);
             assert_eq!((*raw).total_out, 3);

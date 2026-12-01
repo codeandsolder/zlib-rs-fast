@@ -2053,8 +2053,8 @@ pub unsafe extern "C" fn deflatePending(
         write_optional(
             pending,
             c_uint::try_from(current_pending).unwrap_or(c_uint::MAX),
-        )
-    };
+        );
+    }
 
     // SAFETY: the optional output is aligned and writable when non-null.
     unsafe { write_optional(bits, c_int::from(current_bits)) };
@@ -2617,8 +2617,8 @@ pub unsafe extern "C" fn inflateGetDictionary(
         write_optional(
             dictLength,
             c_uint::try_from(dictionary_len).unwrap_or(c_uint::MAX),
-        )
-    };
+        );
+    }
 
     ReturnCode::Ok as _
 }
@@ -2672,8 +2672,8 @@ pub unsafe extern "C" fn deflateGetDictionary(
         write_optional(
             dictLength,
             c_uint::try_from(history.len()).unwrap_or(c_uint::MAX),
-        )
-    };
+        );
+    }
 
     ReturnCode::Ok as _
 }
