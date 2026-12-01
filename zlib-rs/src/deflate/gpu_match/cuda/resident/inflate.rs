@@ -13,7 +13,10 @@ use crate::{
     },
 };
 use cudarc::driver::{CudaFunction, CudaModule, CudaStream, LaunchConfig, PushKernelArg};
-use std::sync::{Arc, Mutex};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 mod index;
 
@@ -77,12 +80,132 @@ struct Cursor {
     descriptor_bytes_uploaded: usize,
 }
 
+impl Cursor {
+    fn history_move(
+        &self,
+        origin: u32,
+        raw_len: usize,
+        carry_len: usize,
+    ) -> Result<Option<Range<usize>>, GpuMatchError> {
+        if !(self.origin..=self.decoded).contains(&origin) {
+            return Err(GpuMatchError::Message(
+                "invalid inflate history origin".into(),
+            ));
+        }
+        let end = (self.decoded - self.origin) as usize;
+        if end > raw_len {
+            return Err(GpuMatchError::Message(
+                "decoded prefix exceeds raw workspace".into(),
+            ));
+        }
+        if origin == self.origin {
+            return Ok(None);
+        }
+        let offset = (origin - self.origin) as usize;
+        if end - offset > carry_len.min(CARRY_BYTES) {
+            return Err(GpuMatchError::Message(
+                "inflate carry exceeds bounded workspace".into(),
+            ));
+        }
+        Ok(Some(offset..end))
+    }
+}
+
+/// Validated nonempty group of consecutive decoded segments. Both index
+/// producers use this domain before allocating or launching the decoder.
+#[derive(Clone, Copy)]
+struct GroupBounds {
+    count: u32,
+    start: u32,
+    end: u32,
+}
+
+impl GroupBounds {
+    fn new(count: u32, start: u32, end: u32) -> Result<Self, GpuMatchError> {
+        if !(1..=MAX_BATCH_SEGMENTS as u32).contains(&count)
+            || end <= start
+            || u64::from(end - start) > u64::from(count) * MAX_SEGMENT as u64
+        {
+            return Err(GpuMatchError::Message(
+                "invalid inflate group extent".into(),
+            ));
+        }
+        Ok(Self { count, start, end })
+    }
+
+    fn validate_decode(
+        self,
+        cursor: &Cursor,
+        target: u32,
+        window: u32,
+        raw_len: usize,
+    ) -> Result<(), GpuMatchError> {
+        if self.start != cursor.decoded
+            || cursor.origin > self.start
+            || self.start >= target
+            || u64::from(self.end) > u64::from(target) + MAX_SEGMENT as u64
+            || (self.end - cursor.origin) as usize > raw_len
+            || !(256..=HISTORY as u32).contains(&window)
+            || !window.is_power_of_two()
+        {
+            return Err(GpuMatchError::Message(
+                "inflate group exceeds decoded workspace or history window".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Group<'a> {
     segments: &'a [InflateSegment],
     payload: &'a [u8],
     header: &'a [u8],
     input_origin: u64,
     header_origin: u64,
+    bounds: GroupBounds,
+}
+
+/// Validate only the selected host descriptors, once before upload. Empty
+/// blocks may have been elided by the scanner, so different block headers
+/// may follow a gap in the compressed bit stream.
+fn validate_host_segment(
+    segment: &InflateSegment,
+    first: &InflateSegment,
+    previous: Option<&InflateSegment>,
+) -> Result<(), GpuMatchError> {
+    let ordered = segment.header_bit < segment.header_end_bit
+        && segment.header_end_bit <= segment.start_bit
+        && segment.start_bit < segment.end_bit
+        && segment.start < segment.end
+        && (segment.end - segment.start) as usize <= MAX_SEGMENT
+        && segment.kind <= 2;
+    let header_valid = segment
+        .header_end_bit
+        .div_ceil(8)
+        .saturating_sub(segment.header_bit / 8)
+        <= INDEX_HEADER_MAX_BYTES as u64
+        && if segment.header_bit == first.header_bit {
+            segment.header_end_bit == first.header_end_bit && segment.kind == first.kind
+        } else {
+            segment.header_bit >= first.start_bit
+        };
+    let consecutive = previous.is_none_or(|previous| {
+        segment.start == previous.end
+            && if segment.header_bit == previous.header_bit {
+                !previous.ends_block
+                    && segment.header_end_bit == previous.header_end_bit
+                    && segment.kind == previous.kind
+                    && segment.start_bit == previous.end_bit
+            } else {
+                segment.header_bit >= previous.end_bit
+            }
+    });
+    if !(ordered && header_valid && consecutive) {
+        return Err(GpuMatchError::Message(
+            "invalid host inflate segment geometry".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl<'a> Group<'a> {
@@ -95,38 +218,29 @@ impl<'a> Group<'a> {
             GpuMatchError::Message("inflate index ended before decoded bound".into())
         })?;
         let input_origin = first.start_bit / 8;
-        let n = segments
-            .iter()
-            .take(MAX_BATCH_SEGMENTS)
-            .take_while(|s| s.end_bit.div_ceil(8) - input_origin <= MAX_BATCH_INPUT as u64)
-            .position(|s| s.end >= target)
-            .map_or_else(
-                || {
-                    segments
-                        .iter()
-                        .take(MAX_BATCH_SEGMENTS)
-                        .take_while(|s| {
-                            s.end_bit.div_ceil(8) - input_origin <= MAX_BATCH_INPUT as u64
-                        })
-                        .count()
-                },
-                |i| i + 1,
-            );
-        let selected = segments.get(..n).filter(|s| !s.is_empty()).ok_or_else(|| {
+        let mut previous = None;
+        let mut count = 0;
+        for segment in segments.iter().take(MAX_BATCH_SEGMENTS) {
+            let end_byte = segment.end_bit.div_ceil(8);
+            let span = end_byte
+                .checked_sub(input_origin)
+                .ok_or_else(|| GpuMatchError::Message("invalid inflate payload origin".into()))?;
+            if span > MAX_BATCH_INPUT as u64 {
+                break;
+            }
+            validate_host_segment(segment, first, previous)?;
+            count += 1;
+            previous = Some(segment);
+            if segment.end >= target {
+                break;
+            }
+        }
+        let last = previous.ok_or_else(|| {
             GpuMatchError::Message("inflate segment exceeds bounded input batch".into())
         })?;
-        let end = selected
-            .last()
-            .ok_or_else(|| GpuMatchError::Message("empty inflate batch".into()))?
-            .end_bit
-            .div_ceil(8);
+        let bounds = GroupBounds::new(count, first.start, last.end)?;
         let header_origin = first.header_bit / 8;
         let header_end = first.header_end_bit.div_ceil(8);
-        if header_end.saturating_sub(header_origin) > INDEX_HEADER_MAX_BYTES as u64 {
-            return Err(GpuMatchError::Message(
-                "inflate block header exceeds format bound".into(),
-            ));
-        }
         let slice = |start: u64, end: u64| -> Result<&[u8], GpuMatchError> {
             source
                 .get(
@@ -136,11 +250,12 @@ impl<'a> Group<'a> {
                 .ok_or_else(|| GpuMatchError::Message("inflate index points outside source".into()))
         };
         Ok(Self {
-            segments: selected,
-            payload: slice(input_origin, end)?,
+            segments: &segments[..count as usize],
+            payload: slice(input_origin, last.end_bit.div_ceil(8))?,
             header: slice(header_origin, header_end)?,
             input_origin,
             header_origin,
+            bounds,
         })
     }
 }
@@ -151,24 +266,10 @@ enum DecodeBatch<'a> {
 }
 
 impl DecodeBatch<'_> {
-    fn bounds(&self) -> Result<(u32, u32, u32), GpuMatchError> {
+    const fn bounds(&self) -> GroupBounds {
         match self {
-            Self::Host(group) => {
-                let first = group
-                    .segments
-                    .first()
-                    .ok_or_else(|| GpuMatchError::Message("empty inflate group".into()))?;
-                let last = group
-                    .segments
-                    .last()
-                    .ok_or_else(|| GpuMatchError::Message("empty inflate group".into()))?;
-                Ok((
-                    u32::try_from(group.segments.len()).map_err(failure)?,
-                    first.start,
-                    last.end,
-                ))
-            }
-            Self::Device(group, _) => Ok((group.count, group.start, group.end)),
+            Self::Host(group) => group.bounds,
+            Self::Device(group, _) => group.bounds,
         }
     }
 }
@@ -230,20 +331,15 @@ impl Decoder {
         cursor: &mut Cursor,
         origin: u32,
     ) -> Result<(), GpuMatchError> {
-        if cursor.origin == origin {
+        let Some(range) =
+            cursor.history_move(origin, w.raw.read()?.len(), w.carry.read()?.len())?
+        else {
             return Ok(());
-        }
-        let offset = (origin - cursor.origin) as usize;
-        let end = (cursor.decoded - cursor.origin) as usize;
-        let retained = end - offset;
-        if retained > CARRY_BYTES {
-            return Err(GpuMatchError::Message(
-                "inflate carry exceeds bounded workspace".into(),
-            ));
-        }
+        };
+        let retained = range.len();
         if retained != 0 {
             self.stream
-                .memcpy_dtod(&w.raw.read()?.slice(offset..end), w.carry.write()?)
+                .memcpy_dtod(&w.raw.read()?.slice(range), w.carry.write()?)
                 .map_err(failure)?;
             self.stream
                 .memcpy_dtod(&w.carry.read()?.slice(..retained), w.raw.write()?)
@@ -263,14 +359,15 @@ impl Decoder {
         group: DecodeBatch<'_>,
         cursor: &mut Cursor,
         window: u32,
+        target: u32,
     ) -> Result<(), GpuMatchError> {
-        let (count, start, end) = group.bounds()?;
-        let base = cursor.decoded;
-        if start != base || (end - cursor.origin) as usize > w.raw.read()?.len() {
-            return Err(GpuMatchError::Message(
-                "inflate group exceeds decoded workspace".into(),
-            ));
-        }
+        let bounds = group.bounds();
+        bounds.validate_decode(cursor, target, window, w.raw.read()?.len())?;
+        let GroupBounds {
+            count,
+            start: base,
+            end,
+        } = bounds;
         let seed_count = (count * window) as usize;
         let word_count = count as usize * WORDS_PER_SEGMENT;
         w.symbolic.reserve((end - base) as usize)?;
@@ -381,11 +478,13 @@ impl Decoder {
                 ),
                 SourceIndex::Host(_) => DecodeBatch::Host(Group::next(
                     source,
-                    &scan.pending[cursor.segment..],
+                    scan.pending.get(cursor.segment..).ok_or_else(|| {
+                        GpuMatchError::Message("inflate segment cursor outside index".into())
+                    })?,
                     target,
                 )?),
             };
-            self.decode_group(w, group, cursor, scan.window())?;
+            self.decode_group(w, group, cursor, scan.window(), target)?;
         }
         Ok(())
     }
@@ -743,6 +842,153 @@ mod tests {
         compress_slices_batch_gpu_windowed, decompress_slice,
     };
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn decoded_cursor_checks_history_and_group_extents() -> Result<(), GpuMatchError> {
+        let cursor = Cursor {
+            origin: u32::MAX - 1000,
+            decoded: u32::MAX - 100,
+            ..Cursor::default()
+        };
+        assert_eq!(cursor.history_move(cursor.origin, 900, 0)?, None);
+        assert_eq!(
+            cursor.history_move(cursor.origin + 800, 900, 100)?,
+            Some(800..900)
+        );
+        assert!(cursor.history_move(cursor.origin - 1, 900, 900).is_err());
+        assert!(cursor.history_move(cursor.decoded + 1, 900, 900).is_err());
+        assert!(cursor.history_move(cursor.origin + 1, 899, 900).is_err());
+        assert!(cursor.history_move(cursor.origin + 1, 900, 898).is_err());
+        assert!(GroupBounds::new(0, 0, 1).is_err());
+        assert!(GroupBounds::new(1, 5, 4).is_err());
+        assert!(GroupBounds::new(1, 0, MAX_SEGMENT as u32 + 1).is_err());
+        let valid = GroupBounds::new(1, cursor.decoded, u32::MAX)?;
+        valid.validate_decode(&cursor, u32::MAX, 32768, 1000)?;
+        for window in [0, 128, 257, 65536] {
+            assert!(
+                valid
+                    .validate_decode(&cursor, u32::MAX, window, 1000)
+                    .is_err()
+            );
+        }
+        assert!(
+            valid
+                .validate_decode(&cursor, u32::MAX, 32768, 999)
+                .is_err()
+        );
+        assert!(
+            valid
+                .validate_decode(&cursor, cursor.decoded, 32768, 1000)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_group_rejects_inconsistent_descriptors() -> Result<(), GpuMatchError> {
+        let source = [0; 32];
+        let first = InflateSegment {
+            header_bit: 16,
+            header_end_bit: 19,
+            start_bit: 19,
+            end_bit: 27,
+            start: 0,
+            end: 4,
+            kind: 1,
+            ends_block: false,
+        };
+        let second = InflateSegment {
+            start_bit: 27,
+            end_bit: 31,
+            start: 4,
+            end: 8,
+            ends_block: true,
+            ..first
+        };
+        let segments = [first, second];
+        let group = Group::next(&source, &segments, 8)?;
+        assert_eq!(
+            (group.bounds.count, group.bounds.start, group.bounds.end),
+            (2, 0, 8)
+        );
+        for invalid in [
+            InflateSegment { start: 5, ..second },
+            InflateSegment {
+                start_bit: 26,
+                ..second
+            },
+            InflateSegment {
+                header_end_bit: 20,
+                ..second
+            },
+            InflateSegment {
+                header_bit: 20,
+                header_end_bit: 21,
+                ..second
+            },
+            InflateSegment {
+                end_bit: 300,
+                ..second
+            },
+            InflateSegment { end: 4, ..second },
+        ] {
+            assert!(Group::next(&source, &[first, invalid], 8).is_err());
+        }
+        // Empty blocks can be omitted between two nonempty segments.
+        let next_block = InflateSegment {
+            header_bit: 40,
+            header_end_bit: 43,
+            start_bit: 43,
+            end_bit: 48,
+            ..second
+        };
+        assert!(Group::next(&source, &[first, next_block], 8).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    #[expect(
+        unsafe_code,
+        reason = "exercise the actual resolve ABI with a bounded synthetic segment"
+    )]
+    fn cuda_resolve_handles_maximum_decoded_positions() -> Result<(), Box<dyn std::error::Error>> {
+        let (backend, _) = super::super::super::CudaBackend::new(0, true)?;
+        let pool = backend.resident.as_deref().ok_or("resident encoder")?;
+        pool.acquire(LaneCapacity::compression(super::super::MIB))?.run(|encoder| {
+            let decoder = &encoder.decoder;
+            let mut w = decoder.workspace.lock().map_err(GpuMatchError::poisoned)?;
+            let end = u32::MAX;
+            let start = end - 129;
+            let origin = start - 3;
+            let count = 1u32;
+            let window = 256u32;
+            let descriptors = [0u64, 0, 0, 0, u64::from(start) | (u64::from(end) << 32), 0];
+            let symbols = (0..129u16).map(|i| if i % 2 == 0 { i } else { 256 + i }).collect::<Vec<_>>();
+            let seeds = (0..=255u8).rev().collect::<Vec<_>>();
+            w.segments.reserve(descriptors.len())?;
+            w.symbolic.reserve(symbols.len())?;
+            w.seeds.reserve(seeds.len())?;
+            w.raw.reserve(132)?;
+            decoder.stream.memcpy_htod(&descriptors, w.segments.write()?).map_err(failure)?;
+            decoder.stream.memcpy_htod(&symbols, w.symbolic.write()?).map_err(failure)?;
+            decoder.stream.memcpy_htod(&seeds, w.seeds.write()?).map_err(failure)?;
+            decoder.stream.memset_zeros(w.raw.write()?).map_err(failure)?;
+            decoder.stream.memset_zeros(w.error.write()?).map_err(failure)?;
+            // No actual 4 GiB allocation: offsets are absolute but all
+            // accessible ranges are confined to this small segment.
+            launch!(decoder,inflate_resolve,(32,count,1),WORKGROUP_SIZE;
+                w.segments.read()?, w.symbolic.read()?, w.seeds.read()?, w.raw.write()?, w.error.read()?, &window, &start, &origin);
+            let output = decoder.stream.clone_dtoh(&w.raw.read()?.slice(..132)).map_err(failure)?;
+            drop(w);
+            assert_eq!(&output[..3], &[0; 3]);
+            for (&symbol, &byte) in symbols.iter().zip(&output[3..]) {
+                assert_eq!(byte, if symbol < 256 { symbol as u8 } else { seeds[usize::from(symbol - 256)] });
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
 
     #[cfg(feature = "parallel")]
     #[test]

@@ -1,7 +1,8 @@
 //! Compact-source device index. Every speculative edge is validated by the
 //! exact block-chain walk before any segment is exposed to the inflater.
 use super::{
-    GpuMatchError, MAX_BATCH_SEGMENTS, MAX_SEGMENT, WORDS_PER_SEGMENT, WORKGROUP_SIZE, failure,
+    GpuMatchError, GroupBounds, MAX_BATCH_SEGMENTS, MAX_SEGMENT, WORDS_PER_SEGMENT, WORKGROUP_SIZE,
+    failure,
 };
 use crate::deflate::gpu_match::cuda::{INFLATE_INDEX_MAX_TOKEN_BITS, INFLATE_INDEX_TILE_BITS};
 use cudarc::driver::{CudaFunction, CudaModule, CudaStream, LaunchConfig, PushKernelArg};
@@ -32,12 +33,10 @@ pub(super) struct Indexer {
     kernels: Kernels,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(super) struct DeviceGroup {
     pub(super) offset: usize,
-    pub(super) count: u32,
-    pub(super) start: u32,
-    pub(super) end: u32,
+    pub(super) bounds: GroupBounds,
 }
 
 pub(super) struct DeviceIndex {
@@ -323,38 +322,69 @@ fn validate_groups(
     decoded: u32,
     window: u32,
 ) -> Result<Vec<DeviceGroup>, GpuMatchError> {
-    let mut groups = Vec::with_capacity(words.len() / 4);
+    let window = core::num::NonZeroU32::new(window)
+        .ok_or_else(|| GpuMatchError::Message("zero CUDA compression window".into()))?;
+    let (records, remainder) = words.as_chunks::<4>();
+    if !remainder.is_empty() || records.len() > segments || segments > MAX_SEGMENTS {
+        return Err(GpuMatchError::Message(
+            "invalid CUDA decode group count".into(),
+        ));
+    }
+    let mut groups = Vec::with_capacity(records.len());
     let mut position = 0;
     let mut offset = 0;
-    let (records, remainder) = words.as_chunks::<4>();
     for g in records {
-        let count = g[1];
-        let target = (u64::from(position) / u64::from(window) + 1) * u64::from(window);
+        let bounds = GroupBounds::new(g[1], g[2], g[3])?;
+        let count = bounds.count;
+        let window = u64::from(window.get());
+        let target = (u64::from(position) / window + 1) * window;
         if g[0] as usize != offset
-            || count == 0
-            || count as usize > MAX_BATCH_SEGMENTS
             || g[2] != position
-            || g[3] <= position
             || g[3] > decoded
             || u64::from(g[3]) > target + MAX_SEGMENT as u64
         {
             return Err(GpuMatchError::Message("invalid CUDA decode group".into()));
         }
-        groups.push(DeviceGroup {
-            offset,
-            count,
-            start: g[2],
-            end: g[3],
-        });
+        groups.push(DeviceGroup { offset, bounds });
         offset = offset
             .checked_add(count as usize)
-            .ok_or_else(|| GpuMatchError::Message("CUDA group offset overflow".into()))?;
+            .filter(|&n| n <= segments)
+            .ok_or_else(|| {
+                GpuMatchError::Message("CUDA group offset exceeds descriptor count".into())
+            })?;
         position = g[3];
     }
-    if offset != segments || position != decoded || !remainder.is_empty() {
+    if offset != segments || position != decoded {
         return Err(GpuMatchError::Message(
             "CUDA decode groups do not cover member".into(),
         ));
     }
     Ok(groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_groups_reject_invalid_geometry_before_launch() -> Result<(), GpuMatchError> {
+        let records = [0, 1, 0, 16, 1, 1, 16, 32];
+        let groups = validate_groups(&records, 2, 32, 16)?;
+        assert_eq!(groups.len(), 2);
+        assert!(validate_groups(&records, 2, 32, 0).is_err());
+        assert!(validate_groups(&records[..7], 2, 32, 16).is_err());
+        assert!(validate_groups(&records, 1, 32, 16).is_err());
+        for invalid in [
+            [0, 0, 0, 16],
+            [1, 1, 0, 16],
+            [0, 1, 1, 16],
+            [0, 1, 0, 0],
+            [0, 2, 0, 16],
+            [0, 1, 0, MAX_SEGMENT as u32 + 1],
+        ] {
+            assert!(validate_groups(&invalid, 1, 16, 16).is_err());
+        }
+        assert!(validate_groups(&[], 0, 0, 16)?.is_empty());
+        Ok(())
+    }
 }
