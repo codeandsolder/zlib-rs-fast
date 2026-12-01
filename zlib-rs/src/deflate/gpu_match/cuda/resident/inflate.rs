@@ -955,9 +955,10 @@ mod tests {
     fn cuda_resolve_handles_maximum_decoded_positions() -> Result<(), Box<dyn std::error::Error>> {
         let (backend, _) = super::super::super::CudaBackend::new(0, true)?;
         let pool = backend.resident.as_deref().ok_or("resident encoder")?;
-        pool.acquire(LaneCapacity::compression(super::super::MIB))?.run(|encoder| {
+        pool.acquire(LaneCapacity::transcode(super::super::MIB, 0))?.run(|encoder| {
             let decoder = &encoder.decoder;
-            let mut w = decoder.workspace.lock().map_err(GpuMatchError::poisoned)?;
+            let mut guard = decoder.workspace.lock().map_err(GpuMatchError::poisoned)?;
+            let w = &mut *guard;
             let end = u32::MAX;
             let start = end - 129;
             let origin = start - 3;
@@ -980,7 +981,7 @@ mod tests {
             launch!(decoder,inflate_resolve,(32,count,1),WORKGROUP_SIZE;
                 w.segments.read()?, w.symbolic.read()?, w.seeds.read()?, w.raw.write()?, w.error.read()?, &window, &start, &origin);
             let output = decoder.stream.clone_dtoh(&w.raw.read()?.slice(..132)).map_err(failure)?;
-            drop(w);
+            drop(guard);
             assert_eq!(&output[..3], &[0; 3]);
             for (&symbol, &byte) in symbols.iter().zip(&output[3..]) {
                 assert_eq!(byte, if symbol < 256 { symbol as u8 } else { seeds[usize::from(symbol - 256)] });
