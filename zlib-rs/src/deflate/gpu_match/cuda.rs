@@ -414,6 +414,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_dense_workspace_retires_failed_device_operation() -> Result<(), GpuMatchError> {
+        let (backend, _) = CudaBackend::new(0, false)?;
+        let mut slot = backend.workspace.lock().map_err(GpuMatchError::poisoned)?;
+        let result = slot.run(
+            || Workspace::new(&backend.stream),
+            |workspace| {
+                // A real allocation and zeroing are queued before the injected
+                // host error. Retirement must complete the queued frees.
+                reserve(&backend.stream, &mut workspace.results, 1 << 20)?;
+                Err::<(), _>(GpuMatchError::Message(
+                    "injected device operation failure".into(),
+                ))
+            },
+            |workspace| retire_workspace(&backend.stream, workspace),
+        );
+        assert!(result.is_err());
+        assert!(slot.idle.is_none());
+        slot.retirement.check()?;
+        drop(slot);
+        let input = b"abc".repeat(8192);
+        let limits = wgpu::Limits::default();
+        let prepared = super::super::prepare_input(
+            0,
+            &input,
+            128,
+            super::super::DEFAULT_MAX_DIST,
+            limits.max_compute_workgroups_per_dimension,
+            super::super::InputPreparation::ForcedCuda(InputLayout::Packed),
+        )?;
+        let mut batch = GpuBatch::plan(vec![prepared], &limits)?;
+        assert_eq!(batch.dispatches.len(), 1);
+        backend.execute(&mut batch)?;
+        assert_eq!(
+            batch.tables[0].get(3),
+            Some(super::super::GpuMatch {
+                length: MAX_MATCH,
+                start: 0
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn dense_workspace_cleanup_failure_blocks_recreation() {
         let mut slot = WorkspaceSlot::<Box<u32>>::default();
         let created = Cell::new(0);
