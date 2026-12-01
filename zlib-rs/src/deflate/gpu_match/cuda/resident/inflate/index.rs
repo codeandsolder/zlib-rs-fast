@@ -1,22 +1,22 @@
 //! Compact-source device index. Every speculative edge is validated by the
 //! exact block-chain walk before any segment is exposed to the inflater.
 use super::{
-    GpuMatchError, MAX_BATCH_SEGMENTS, MAX_SEGMENT, WORDS_PER_SEGMENT, WORKGROUP_SIZE,
-    allocation_bytes, failure,
+    GpuMatchError, MAX_BATCH_SEGMENTS, MAX_SEGMENT, WORDS_PER_SEGMENT, WORKGROUP_SIZE, failure,
 };
+use crate::deflate::gpu_match::cuda::{INFLATE_INDEX_MAX_TOKEN_BITS, INFLATE_INDEX_TILE_BITS};
 use cudarc::driver::{CudaFunction, CudaModule, CudaStream, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
 pub(super) const MAX_SOURCE: usize = 8 * 1024 * 1024;
 const MAX_PRELIMINARY: usize = 1 << 20;
 const MAX_HEADERS: usize = 16_384;
-const TILE_BITS: usize = 512;
+const TILE_BITS: usize = INFLATE_INDEX_TILE_BITS;
 const MAX_TILES: usize = MAX_SOURCE * 8 / TILE_BITS + MAX_HEADERS;
 const MAX_SEGMENTS: usize = 65_536;
 const MAX_TOKENS: usize = 16 * 1024 * 1024;
 const HEADER_CHUNK_WORDS: u32 = 128;
 const TREE_BYTES: usize = 2392;
-const PATH_WORDS: usize = 48 * 2;
+const PATH_WORDS: usize = INFLATE_INDEX_MAX_TOKEN_BITS * 2;
 const BLOCK_WORDS: usize = 3;
 const EXTENT_WORDS: usize = 6;
 
@@ -62,13 +62,13 @@ scratch_set! {
             selected: u32 = 1, counts: u32 = 1, placements: u32 = 1,
             count: u32 = 1, info: u32 = 8, groups: u32 = 1,
         }
-    }
+    } bounds WorkspaceBounds
 }
 
 impl Workspace {
     pub(super) fn upper_bound(source: usize) -> Result<usize, GpuMatchError> {
         if source == 0 {
-            return Ok(4096);
+            return WorkspaceBounds::INITIAL.bytes();
         }
         let source = source.min(MAX_SOURCE);
         let preliminary = source.div_ceil(2).clamp(256, MAX_PRELIMINARY);
@@ -79,26 +79,30 @@ impl Workspace {
             .min(MAX_TILES);
         let tokens = (source * 8).min(MAX_TOKENS);
 
-        Ok(allocation_bytes(source + 16, 1)?
-            + allocation_bytes(MAX_SEGMENTS * WORDS_PER_SEGMENT, 8)?
-            + allocation_bytes(preliminary, 8)?
-            + allocation_bytes(source.div_ceil(4), 4)?
-            + allocation_bytes(source.div_ceil(4 * HEADER_CHUNK_WORDS as usize) + 1, 4)?
-            + allocation_bytes(headers, 8)?
-            + allocation_bytes(headers * BLOCK_WORDS, 8)?
-            + allocation_bytes(tiles, 8)?
-            + allocation_bytes(headers * TREE_BYTES, 1)?
-            + allocation_bytes(tiles * PATH_WORDS, 8)?
-            + allocation_bytes(headers * EXTENT_WORDS, 8)?
-            + allocation_bytes(tiles * WORDS_PER_SEGMENT, 8)?
-            + allocation_bytes(headers, 4)?
-            + allocation_bytes(headers * 4, 4)?
-            + allocation_bytes(MAX_SEGMENTS * 2, 4)?
-            + allocation_bytes(tiles * 2, 4)?
-            + allocation_bytes(tiles * 4, 4)?
-            + allocation_bytes(tokens, 4)?
-            + allocation_bytes(MAX_SEGMENTS * 4, 4)?
-            + 36)
+        WorkspaceBounds {
+            source: source + 16,
+            segments: MAX_SEGMENTS * WORDS_PER_SEGMENT,
+            ranges: MAX_SEGMENTS * 2,
+            tokens,
+            preliminary,
+            bitmap: source.div_ceil(4),
+            offsets: source.div_ceil(4 * HEADER_CHUNK_WORDS as usize) + 1,
+            headers,
+            blocks: headers * BLOCK_WORDS,
+            tasks: tiles,
+            trees: headers * TREE_BYTES,
+            paths: tiles * PATH_WORDS,
+            extents: headers * EXTENT_WORDS,
+            relative: tiles * WORDS_PER_SEGMENT,
+            relative_ranges: tiles * 2,
+            selected: tiles * 4,
+            counts: headers,
+            placements: headers * 4,
+            count: 1,
+            info: 8,
+            groups: MAX_SEGMENTS * 4,
+        }
+        .bytes()
     }
 }
 

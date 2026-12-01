@@ -11,7 +11,16 @@ use super::{
 };
 use crate::ReturnCode;
 
-const MAX_SEGMENT_BYTES: usize = 128 * 1024;
+pub(crate) const INDEX_SEGMENT_TARGET_BYTES: usize = 128 * 1024;
+// The host scanner can finish one token beyond its target.
+pub(crate) const INDEX_SEGMENT_MAX_BYTES: usize =
+    INDEX_SEGMENT_TARGET_BYTES + crate::deflate::STD_MAX_MATCH - 1;
+// RFC 1951: block prefix, HLIT/HDIST/HCLEN, at most 19 three-bit
+// code lengths, then at most 286+32 code lengths at seven bits each.
+// Repeat symbols consume at least three lengths, so their extra bits
+// cannot increase this bound. Include the starting bit alignment.
+pub(crate) const INDEX_HEADER_MAX_BYTES: usize =
+    (3usize + 5 + 5 + 4 + 19 * 3 + (286 + 32) * 7 + 7).div_ceil(8);
 
 /// A token-aligned entropy segment. Header and payload positions are bit
 /// offsets in the entire zlib member, including the two-byte wrapper.
@@ -125,7 +134,7 @@ fn read_huffman_segment(
 ) -> Result<bool, ReturnCode> {
     counter.limit = counter
         .position
-        .saturating_add(MAX_SEGMENT_BYTES)
+        .saturating_add(INDEX_SEGMENT_TARGET_BYTES)
         .min(output_limit);
     state.mode = Mode::Len;
     if reader.bytes_remaining() >= INFLATE_FAST_MIN_HAVE

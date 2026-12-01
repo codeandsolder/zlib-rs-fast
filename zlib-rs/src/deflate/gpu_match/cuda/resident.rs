@@ -1,6 +1,8 @@
 //! Whole GPU-resident DEFLATE windows. The only host-device payloads are
 //! decoded input, compact compressed output and four metadata words.
-use super::{Retirement, Scratch, allocation_bytes, failure, retire_workspace};
+use super::{
+    Retirement, Scratch, allocation_bytes, failure, retire_workspace, sum_allocation_bytes,
+};
 use crate::{
     DeflateConfig, ReturnCode,
     deflate::gpu_match::{GpuMatchError, MAX_MATCH, ResidentSchedule, WORKGROUP_SIZE},
@@ -94,7 +96,7 @@ macro_rules! resident_buffers {
                 Ok(())
             }
             fn upper_bound($g: Geometry) -> Result<usize, GpuMatchError> {
-                Ok(0 $(+ allocation_bytes($count as usize, core::mem::size_of::<$ty>())?)+)
+                sum_allocation_bytes([$(allocation_bytes($count as usize, core::mem::size_of::<$ty>())),+])
             }
         }
     };
@@ -255,12 +257,11 @@ impl LaneCapacity {
         worst.tile = MIN_MATCH_TILE;
         worst.tiles = worst.core.div_ceil(MIN_MATCH_TILE);
         worst.index_tiles = worst.size.div_ceil(MIN_MATCH_TILE);
-        Ok(
-            allocation_bytes(worst.size.next_multiple_of(4) as usize, 1)?
-                + Buffers::upper_bound(worst)?
-                + inflate::Decoder::upper_bound(self.decode_window, self.source)?
-                + 4096,
-        )
+        sum_allocation_bytes([
+            allocation_bytes(worst.size.next_multiple_of(4) as usize, 1),
+            Buffers::upper_bound(worst),
+            inflate::Decoder::upper_bound(self.decode_window, self.source),
+        ])
     }
 }
 
@@ -637,6 +638,21 @@ impl ResidentEncoder {
             host_input,
             decoder,
         })
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> Result<usize, GpuMatchError> {
+        let buffers = self
+            .buffers
+            .lock()
+            .map_err(GpuMatchError::poisoned)?
+            .allocated_bytes();
+        let host_input = self
+            .host_input
+            .lock()
+            .map_err(GpuMatchError::poisoned)?
+            .allocated_bytes();
+        sum_allocation_bytes([Ok(buffers), Ok(host_input), self.decoder.allocated_bytes()])
     }
 
     fn initialize(&mut self) -> Result<(), GpuMatchError> {
@@ -1244,6 +1260,88 @@ mod tests {
         drop(current);
         assert!(core::error::Error::source(&error).is_some());
         assert_eq!(retired.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn resident_reservation_bounds_are_monotone() -> Result<(), GpuMatchError> {
+        for source in [0, 64 * 1024, MIB, 8 * MIB] {
+            let mut previous = 0;
+            for window in [
+                MIB,
+                2 * MIB,
+                4 * MIB,
+                8 * MIB,
+                16 * MIB,
+                32 * MIB,
+                MAX_WINDOW,
+            ] {
+                let compressed = LaneCapacity::compression(window).bytes()?;
+                let transcode = LaneCapacity::transcode(window, source).bytes()?;
+                assert!(transcode >= compressed);
+                assert!(transcode >= previous);
+                previous = transcode;
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_idle_allocation_bounds(pool: &ResidentPool) -> Result<(), GpuMatchError> {
+        let state = pool.state.lock().map_err(GpuMatchError::poisoned)?;
+        for lane in &state.idle {
+            assert!(
+                lane.encoder.allocated_bytes()? <= lane.bytes,
+                "retained allocations exceed {:?}",
+                lane.capacity
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_resident_bounds_cover_actual_retained_allocations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (backend, _) = super::super::CudaBackend::new(0, true)?;
+        let pool = backend.resident.as_deref().ok_or("resident encoder")?;
+        let window = NonZeroUsize::new(MIB).ok_or("window")?;
+        let config = DeflateConfig::new(6);
+        for size in [MIB / 8, MIB + 33_019] {
+            let input = b"bounded CUDA workspace growth with history"
+                .iter()
+                .copied()
+                .cycle()
+                .take(size)
+                .collect::<Vec<_>>();
+            let limit = crate::compress_bound(input.len());
+            let (source, code) = pool.compress(
+                &input,
+                limit,
+                config,
+                128,
+                ResidentSchedule {
+                    window,
+                    parallel: false,
+                },
+                32_506,
+            )?;
+            assert_eq!(code, ReturnCode::Ok);
+            assert_idle_allocation_bounds(pool)?;
+            let options = crate::GpuTranscodeOptions {
+                output_limit: limit,
+                decoded_limit: u32::try_from(size)?,
+                minimum_decoded_len: 0,
+                config,
+                search_budget: 128,
+                window,
+            };
+            let result = pool
+                .recompress_zlib(&source, options, 32_506)?
+                .ok_or("transcode result")?;
+            assert_eq!(result.code, ReturnCode::Ok);
+            assert_eq!(result.decoded_len, Some(size));
+            assert_idle_allocation_bounds(pool)?;
+        }
         Ok(())
     }
 
