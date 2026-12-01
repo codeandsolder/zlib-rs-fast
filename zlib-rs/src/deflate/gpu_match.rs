@@ -531,7 +531,10 @@ impl GpuWorkspace {
             .recv()
             .map_err(|_| GpuMatchError("GPU download callback was dropped".into()))?
             .map_err(|error| GpuMatchError(format!("GPU result download failed: {error}")))?;
-        let mapped = slice.get_mapped_range();
+        let mapped = slice.get_mapped_range().map_err(|error| {
+            download.unmap();
+            GpuMatchError(format!("GPU mapped range failed: {error}"))
+        })?;
         for dispatch in &batch.dispatches {
             let entries = mapped[dispatch.download.clone()]
                 .as_chunks::<4>()
