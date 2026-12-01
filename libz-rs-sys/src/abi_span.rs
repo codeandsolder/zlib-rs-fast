@@ -23,10 +23,23 @@ impl Span {
     }
 
     const fn overlaps(self, other: Self) -> bool {
-        self.start < self.end
-            && other.start < other.end
-            && self.start < other.end
-            && other.start < self.end
+        // Empty spans do not occupy any byte addresses. The intersection
+        // of two half-open nonempty ranges is itself nonempty iff its
+        // later start precedes its earlier end.
+        if self.start == self.end || other.start == other.end {
+            return false;
+        }
+        let start = if self.start > other.start {
+            self.start
+        } else {
+            other.start
+        };
+        let end = if self.end < other.end {
+            self.end
+        } else {
+            other.end
+        };
+        start < end
     }
 }
 
@@ -41,7 +54,7 @@ fn disjoint(spans: &[Span]) -> bool {
     true
 }
 
-pub(super) fn shells_disjoint<T>(destination: *mut T, source: *const T) -> bool {
+pub fn shells_disjoint<T>(destination: *mut T, source: *const T) -> bool {
     match (Span::new(destination, 1), Span::new(source, 1)) {
         (Some(destination), Some(source)) => disjoint(&[destination, source]),
         _ => false,
@@ -50,7 +63,7 @@ pub(super) fn shells_disjoint<T>(destination: *mut T, source: *const T) -> bool 
 
 /// The lengths themselves are writable C objects. Validate their geometry
 /// alongside the input and output buffers, including wrapper-width lengths.
-pub(super) fn buffers_disjoint<L>(
+pub fn buffers_disjoint<L>(
     destination: *mut u8,
     capacity: usize,
     source: *const u8,

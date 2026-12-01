@@ -727,6 +727,7 @@ pub unsafe extern "C" fn uncompress2_z(
 ///     - `source` is `NULL`
 ///     - `source` and `*sourceLen` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
 /// * `sourceLen` satisfies the requirements of `&mut *sourceLen`
+///
 /// Non-null length objects must be initialized. Overlapping buffers or length
 /// objects, or spans exceeding the native address range, return `Z_STREAM_ERROR`
 /// before creating references. Otherwise the caller must provide live storage
@@ -971,6 +972,7 @@ pub unsafe extern "C" fn inflateBackEnd(strm: z_streamp) -> c_int {
 ///     - `source` is `NULL`
 ///     - `source` points to aligned, exclusively accessible stream storage
 ///       with the initialized library-owned fields described in the module safety contract
+///
 /// Overlapping source and destination shells are rejected before either is borrowed.
 /// Destination storage must otherwise be disjoint from the source state allocation
 /// and its retained caller-owned buffers.
@@ -1762,6 +1764,7 @@ pub unsafe extern "C" fn compress2_z(
 /// * Either
 ///     - `source` is `NULL`
 ///     - `source` and `sourceLen` satisfy the requirements of [`core::slice::from_raw_parts`]
+///
 /// Non-null length objects must be initialized. Overlapping buffers or length
 /// objects, or spans exceeding the native address range, return `Z_STREAM_ERROR`
 /// before creating references. Otherwise the caller must provide live storage
@@ -2104,6 +2107,7 @@ pub unsafe extern "C" fn deflateUsed(strm: z_streamp, bits: *mut c_int) -> c_int
 ///     - `source` is `NULL`
 ///     - `source` points to aligned, readable stream storage
 ///       with the initialized library-owned fields described in the module safety contract
+///
 /// Overlapping source and destination shells are rejected before either is borrowed.
 /// Destination storage must otherwise be disjoint from the source state allocation
 /// and its retained caller-owned buffers.
@@ -2736,7 +2740,7 @@ unsafe fn uncompress_impl<L: Copy + TryInto<usize> + TryFrom<usize>>(
 
 /// One-shot compression with the original caller-owned length object.
 /// # Safety
-/// Same length and live buffer requirements as uncompress_impl; the source
+/// Same length and live buffer requirements as `uncompress_impl`; the source
 /// length is passed by value. Geometry is checked before creating slices.
 unsafe fn compress_impl<L: Copy + TryInto<usize> + TryFrom<usize>>(
     dest: *mut u8,
