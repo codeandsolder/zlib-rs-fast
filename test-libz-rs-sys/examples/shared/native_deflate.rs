@@ -124,15 +124,15 @@ define_native_compressor!(
     compress_ng,
     compress_ng_with_limit,
     libz_ng_sys,
-    zlib_rs::allocate::C.zalloc,
-    zlib_rs::allocate::C.zfree
+    zlib_rs::allocate::C.zalloc(),
+    zlib_rs::allocate::C.zfree()
 );
 define_native_compressor!(
     compress_rs,
     compress_rs_with_limit,
     libz_rs_sys,
-    Some(zlib_rs::allocate::C.zalloc),
-    Some(zlib_rs::allocate::C.zfree)
+    Some(zlib_rs::allocate::C.zalloc()),
+    Some(zlib_rs::allocate::C.zfree())
 );
 
 #[cfg(test)]

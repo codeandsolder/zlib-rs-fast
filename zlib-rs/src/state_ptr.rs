@@ -19,6 +19,10 @@ impl<T> StatePtr<T> {
         Self(ptr)
     }
 
+    pub(crate) const fn clear(&mut self) {
+        self.0 = core::ptr::null_mut();
+    }
+
     #[inline]
     pub(crate) const fn as_ptr(&self) -> *mut T {
         self.0

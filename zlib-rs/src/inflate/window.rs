@@ -240,7 +240,7 @@ pub struct BackWindow<'a> {
     has_full_history: bool,
 }
 
-impl<'a> BackWindow<'a> {
+impl BackWindow<'_> {
     /// Bind caller-owned scratch storage without reading or initializing it.
     ///
     /// # Safety
@@ -252,21 +252,6 @@ impl<'a> BackWindow<'a> {
             buf: unsafe { WeakSliceMut::from_raw_parts_mut(ptr.cast(), len) },
             has_full_history: false,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn from_initialized_slice(storage: &'a mut [u8]) -> Self {
-        // SAFETY: representing initialized writable bytes as `MaybeUninit<u8>` only weakens the
-        // initialization guarantee while preserving the exclusive borrow.
-        unsafe { Self::from_raw_parts(storage.as_mut_ptr(), storage.len()) }
-    }
-
-    pub(crate) const fn from_window_storage(window: Window<'a>) -> Self {
-        let (ptr, len) = window.into_raw_parts();
-        // SAFETY: `Window` owns this writable storage uniquely for its lifetime. Its initialized
-        // history is tracked logically, while both window types keep the backing bytes as
-        // `MaybeUninit<u8>`, so transferring the raw storage does not strengthen initialization.
-        unsafe { Self::from_raw_parts(ptr, len) }
     }
 
     pub(crate) const fn empty() -> Self {
@@ -303,6 +288,23 @@ impl<'a> BackWindow<'a> {
     /// Borrow storage without asserting that its unwritten tail is initialized.
     pub(crate) const fn as_uninit_slice(&mut self) -> &mut [MaybeUninit<u8>] {
         self.buf.as_mut_slice()
+    }
+}
+
+#[cfg(test)]
+impl<'a> BackWindow<'a> {
+    pub(crate) const fn from_initialized_slice(storage: &'a mut [u8]) -> Self {
+        // SAFETY: representing initialized writable bytes as `MaybeUninit<u8>` only weakens the
+        // initialization guarantee while preserving the exclusive borrow.
+        unsafe { Self::from_raw_parts(storage.as_mut_ptr(), storage.len()) }
+    }
+
+    pub(crate) const fn from_window_storage(window: Window<'a>) -> Self {
+        let (ptr, len) = window.into_raw_parts();
+        // SAFETY: `Window` owns this writable storage uniquely for its lifetime. Its initialized
+        // history is tracked logically, while both window types keep the backing bytes as
+        // `MaybeUninit<u8>`, so transferring the raw storage does not strengthen initialization.
+        unsafe { Self::from_raw_parts(ptr, len) }
     }
 }
 

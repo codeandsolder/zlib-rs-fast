@@ -20,7 +20,8 @@ fn end_to_end() {
 pub fn test(data: &[u8], config: DeflateConfig) -> bool {
     // Only proceed if this is a valid config.
     let mut stream = libz_rs_sys::z_stream::default();
-    if zlib_rs::deflate::init(&mut stream, config) != ReturnCode::Ok {
+    // SAFETY: the fresh stream uses the built-in allocator callbacks.
+    if unsafe { zlib_rs::deflate::init(&mut stream, config) } != ReturnCode::Ok {
         return true;
     }
     // SAFETY: `init` succeeded and the stream remains live until `deflateEnd`.

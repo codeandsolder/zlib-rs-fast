@@ -176,13 +176,27 @@ const unsafe extern "C" fn zfree_fail(_: *mut c_void, _: *mut c_void) {
     // do nothing
 }
 
+/// An allocator whose callback pair and context satisfy the allocation contract.
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r"
+The callback context cannot be modified by safe Rust:
+
+```compile_fail,E0616
+use zlib_rs::allocate::Allocator;
+fn replace_context(allocator: &mut Allocator<'_>) {
+    allocator.opaque = core::ptr::null_mut();
+}
+```
+"
+)]
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Allocator<'a> {
-    pub zalloc: crate::c_api::alloc_func,
-    pub zfree: crate::c_api::free_func,
-    pub opaque: crate::c_api::voidpf,
-    pub _marker: PhantomData<&'a ()>,
+    zalloc: crate::c_api::alloc_func,
+    zfree: crate::c_api::free_func,
+    opaque: crate::c_api::voidpf,
+    _marker: PhantomData<&'a ()>,
 }
 
 // These are copyable callback configurations, not globally shared mutable allocator objects.
@@ -210,6 +224,56 @@ const FAIL: Allocator<'static> = Allocator {
     opaque: core::ptr::null_mut(),
     _marker: PhantomData,
 };
+
+// Offsets are part of the internal ABI overlay proof, not a way to mutate
+// callback configuration.
+#[cfg(feature = "rust-allocator")]
+pub(crate) const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = Some(RUST);
+#[cfg(all(not(feature = "rust-allocator"), feature = "c-allocator"))]
+pub(crate) const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = Some(C);
+#[cfg(not(any(feature = "rust-allocator", feature = "c-allocator")))]
+pub(crate) const DEFAULT_ALLOCATOR: Option<Allocator<'static>> = None;
+
+impl Allocator<'_> {
+    pub(crate) const ZALLOC_OFFSET: usize = core::mem::offset_of!(Self, zalloc);
+    pub(crate) const ZFREE_OFFSET: usize = core::mem::offset_of!(Self, zfree);
+    pub(crate) const OPAQUE_OFFSET: usize = core::mem::offset_of!(Self, opaque);
+
+    /// Bind an allocation callback pair and its context.
+    ///
+    /// # Safety
+    /// The callbacks must form a matching allocator. A successful allocation
+    /// must return a fresh writable span of at least the requested size; its
+    /// original pointer must be accepted by the matching deallocator. The
+    /// context and both callbacks must remain valid for every use of this
+    /// configuration (including copies), and for all allocations made with it.
+    /// Callbacks must not unwind or invalidate another live allocation.
+    pub const unsafe fn from_callbacks(
+        zalloc: crate::c_api::alloc_func,
+        zfree: crate::c_api::free_func,
+        opaque: crate::c_api::voidpf,
+    ) -> Self {
+        Self {
+            zalloc,
+            zfree,
+            opaque,
+            _marker: PhantomData,
+        }
+    }
+
+    #[must_use = "The callback is needed to configure a raw ABI stream."]
+    pub const fn zalloc(&self) -> crate::c_api::alloc_func {
+        self.zalloc
+    }
+    #[must_use = "The callback is needed to configure a raw ABI stream."]
+    pub const fn zfree(&self) -> crate::c_api::free_func {
+        self.zfree
+    }
+    #[must_use = "The context is needed to configure a raw ABI stream."]
+    pub const fn opaque(&self) -> crate::c_api::voidpf {
+        self.opaque
+    }
+}
 
 impl Allocator<'_> {
     #[cfg(feature = "rust-allocator")]

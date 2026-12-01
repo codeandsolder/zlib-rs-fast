@@ -42,7 +42,7 @@ pub type voidpf = *mut c_void;
 /// - `"c-allocator"` uses an allocator based on `malloc` and `free`
 ///
 /// When both are configured, the `"rust-allocator"` is preferred. When no default allocator is configured,
-/// and custom `zalloc` and `zfree` are provided, the initialization functions will return a [`Z_STREAM_ERROR`].
+/// and either custom callback is missing, initialization returns [`Z_STREAM_ERROR`].
 ///
 /// When custom `zalloc` and `zfree` functions are given, they must adhere to the following contract
 /// to be safe:
@@ -51,8 +51,10 @@ pub type voidpf = *mut c_void;
 ///   `NULL` if out of memory
 /// - a call `zfree(opaque, p)` must free that memory
 ///
-/// The `strm.opaque` value is passed to as the first argument to all calls to `zalloc`
-/// and `zfree`, but is otherwise ignored by the library.
+/// The `strm.opaque` value is passed as the first argument to all calls to `zalloc`
+/// and `zfree`, but is otherwise ignored by the library. The callback pair
+/// and its context must remain valid until all associated codec allocations
+/// (including copies) have been released. See [`Allocator::from_callbacks`].
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct z_stream {
@@ -75,7 +77,11 @@ pub type z_streamp = *mut z_stream;
 
 impl Default for z_stream {
     fn default() -> Self {
-        let mut stream = Self {
+        let (zalloc, zfree, opaque) = crate::allocate::DEFAULT_ALLOCATOR
+            .map_or((None, None, core::ptr::null_mut()), |alloc| {
+                (Some(alloc.zalloc()), Some(alloc.zfree()), alloc.opaque())
+            });
+        Self {
             next_in: core::ptr::null_mut(),
             avail_in: 0,
             total_in: 0,
@@ -84,33 +90,35 @@ impl Default for z_stream {
             total_out: 0,
             msg: core::ptr::null_mut(),
             state: core::ptr::null_mut(),
-            zalloc: None,
-            zfree: None,
-            opaque: core::ptr::null_mut(),
+            zalloc,
+            zfree,
+            opaque,
             data_type: 0,
             adler: 0,
             reserved: 0,
-        };
-
-        #[cfg(feature = "rust-allocator")]
-        if stream.zalloc.is_none() || stream.zfree.is_none() {
-            stream.configure_default_rust_allocator();
         }
-
-        #[cfg(feature = "c-allocator")]
-        if stream.zalloc.is_none() || stream.zfree.is_none() {
-            stream.configure_default_c_allocator();
-        }
-
-        stream
     }
 }
 
 impl z_stream {
-    fn configure_allocator(&mut self, alloc: Allocator) {
-        self.zalloc = Some(alloc.zalloc);
-        self.zfree = Some(alloc.zfree);
-        self.opaque = alloc.opaque;
+    fn configure_allocator(&mut self, alloc: Allocator<'_>) {
+        self.zalloc = Some(alloc.zalloc());
+        self.zfree = Some(alloc.zfree());
+        self.opaque = alloc.opaque();
+    }
+
+    /// Select a built-in allocator if either callback is missing.
+    ///
+    /// # Safety
+    /// A provided callback pair and context must uphold [`Allocator::from_callbacks`]
+    /// for the entire lifetime of the resulting configuration and its allocations.
+    pub(crate) unsafe fn resolve_allocator<'a>(&mut self) -> Option<Allocator<'a>> {
+        if self.zalloc.is_none() || self.zfree.is_none() {
+            self.configure_allocator(crate::allocate::DEFAULT_ALLOCATOR?);
+        }
+        // SAFETY: the caller guarantees custom callbacks; otherwise the pair
+        // above came from a trusted built-in allocator.
+        Some(unsafe { Allocator::from_callbacks(self.zalloc?, self.zfree?, self.opaque) })
     }
 
     #[cfg(feature = "rust-allocator")]

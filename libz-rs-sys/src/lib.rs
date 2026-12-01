@@ -803,6 +803,8 @@ pub unsafe extern "C" fn inflateEnd(strm: *mut z_stream) -> i32 {
 ///     - `zalloc`
 ///     - `zfree`
 ///     - `opaque`
+/// * The stream has no unreleased codec state. Custom allocator callbacks and
+///   their context must obey the allocator contract through final release, including copies.
 /// * The `window` pointer points to an allocation of `1 << windowBits` bytes
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateBackInit_))]
 pub unsafe extern "C" fn inflateBackInit_(
@@ -1058,6 +1060,8 @@ pub unsafe extern "C" fn inflateSyncPoint(strm: *mut z_stream) -> i32 {
 ///     - `zalloc`
 ///     - `zfree`
 ///     - `opaque`
+/// * The stream has no unreleased codec state. Custom allocator callbacks and
+///   their context must obey the allocator contract through final release, including copies.
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateInit_))]
 pub unsafe extern "C" fn inflateInit_(
     strm: z_streamp,
@@ -1092,6 +1096,8 @@ pub unsafe extern "C" fn inflateInit_(
 ///     - `zalloc`
 ///     - `zfree`
 ///     - `opaque`
+/// * The stream has no unreleased codec state. Custom allocator callbacks and
+///   their context must obey the allocator contract through final release, including copies.
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateInit2_))]
 pub unsafe extern "C" fn inflateInit2_(
     strm: z_streamp,
@@ -1122,6 +1128,8 @@ pub unsafe extern "C" fn inflateInit2_(
 ///     - `zalloc`
 ///     - `zfree`
 ///     - `opaque`
+/// * The stream has no unreleased codec state. Custom allocator callbacks and
+///   their context must obey the allocator contract through final release, including copies.
 unsafe extern "C" fn inflateInit2(strm: z_streamp, windowBits: c_int) -> c_int {
     // SAFETY: The caller provides writable initialized z_stream storage when non-null; as_mut handles null.
     let Some(strm) = (unsafe { strm.as_mut() }) else {
@@ -1132,7 +1140,8 @@ unsafe extern "C" fn inflateInit2(strm: z_streamp, windowBits: c_int) -> c_int {
         window_bits: windowBits,
     };
 
-    zlib_rs::inflate::init(strm, config) as _
+    // SAFETY: the C initialization caller guarantees the allocator and fresh-state contract.
+    unsafe { zlib_rs::inflate::init(strm, config) as _ }
 }
 
 /// Inserts bits in the inflate input stream.
@@ -1772,8 +1781,8 @@ pub unsafe extern "C" fn deflateEnd(strm: *mut z_stream) -> i32 {
         return ReturnCode::StreamError as _;
     };
     match zlib_rs::deflate::end(stream) {
-        Ok(_) => ReturnCode::Ok as _,
-        Err(_) => ReturnCode::DataError as _,
+        Ok(()) => ReturnCode::Ok as _,
+        Err(code) => code as _,
     }
 }
 
@@ -2089,6 +2098,8 @@ pub unsafe extern "C" fn deflateCopy(dest: z_streamp, source: z_streamp) -> c_in
 ///     - `zalloc`
 ///     - `zfree`
 ///     - `opaque`
+/// * The stream has no unreleased codec state. Custom allocator callbacks and
+///   their context must obey the allocator contract through final release, including copies.
 ///
 /// # Example
 ///
@@ -2174,6 +2185,8 @@ pub unsafe extern "C" fn deflateInit_(
 ///     - `zalloc`
 ///     - `zfree`
 ///     - `opaque`
+/// * The stream has no unreleased codec state. Custom allocator callbacks and
+///   their context must obey the allocator contract through final release, including copies.
 ///
 /// # Example
 ///
@@ -2242,7 +2255,8 @@ pub unsafe extern "C" fn deflateInit2_(
         strategy,
     };
 
-    zlib_rs::deflate::init(strm, config) as _
+    // SAFETY: the C initialization caller guarantees the allocator and fresh-state contract.
+    unsafe { zlib_rs::deflate::init(strm, config) as _ }
 }
 
 /// Fine tune deflate's internal compression parameters.
