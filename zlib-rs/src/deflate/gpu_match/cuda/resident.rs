@@ -54,16 +54,62 @@ impl Wrapper {
     }
 }
 
-pub(super) fn supports(config: DeflateConfig) -> bool {
+fn supported_wrapper(config: DeflateConfig) -> Option<Wrapper> {
     use crate::deflate::{Method, Strategy};
-    matches!(config.level, -1 | 1..=9)
+    if matches!(config.level, -1 | 1..=9)
         && config.method == Method::Deflated
         && (1..=9).contains(&config.mem_level)
         && matches!(
             config.strategy,
             Strategy::Default | Strategy::Filtered | Strategy::Fixed
         )
-        && Wrapper::from_bits(config.window_bits).is_some()
+    {
+        Wrapper::from_bits(config.window_bits)
+    } else {
+        None
+    }
+}
+
+pub(super) fn supports(config: DeflateConfig) -> bool {
+    supported_wrapper(config).is_some()
+}
+
+/// Validated encoding parameters, shared by every window of a member.
+#[derive(Clone, Copy)]
+struct ResidentConfig {
+    wrapper: Wrapper,
+    level: i32,
+    distance: u32,
+    budget: u32,
+    target_tokens: u32,
+    strategy: u32,
+}
+
+impl ResidentConfig {
+    fn new(config: DeflateConfig, budget: u32, distance: u32) -> Result<Self, GpuMatchError> {
+        let wrapper = supported_wrapper(config).ok_or_else(|| {
+            GpuMatchError::Message("unsupported resident CUDA compression configuration".into())
+        })?;
+        let max_distance = crate::deflate::batch::configured_max_dist(config)
+            .ok_or_else(|| GpuMatchError::Message("invalid resident CUDA window".into()))?;
+        if !(1..=max_distance).contains(&distance) || budget == 0 {
+            return Err(GpuMatchError::Message(
+                "invalid resident CUDA search parameters".into(),
+            ));
+        }
+        Ok(Self {
+            wrapper,
+            level: config.level,
+            distance,
+            budget,
+            target_tokens: (1u32 << (config.mem_level + 6)) - 1,
+            strategy: config.strategy as u32,
+        })
+    }
+
+    const fn history(self) -> usize {
+        self.distance as usize - 1
+    }
 }
 
 macro_rules! kernel_set {
@@ -146,37 +192,34 @@ impl Geometry {
     fn new(
         input_len: usize,
         history: usize,
-        distance: u32,
-        budget: u32,
         final_window: bool,
-        config: DeflateConfig,
-        wrapper: Wrapper,
+        settings: ResidentConfig,
     ) -> Result<Self, GpuMatchError> {
+        if history > settings.history() {
+            return Err(GpuMatchError::Message(
+                "resident CUDA history exceeds configured search window".into(),
+            ));
+        }
         let size = u32::try_from(input_len).map_err(failure)?;
         let history = u32::try_from(history).map_err(failure)?;
         let core = size
             .checked_sub(history)
             .filter(|&n| n != 0 && n as usize <= MAX_WINDOW)
             .ok_or_else(|| GpuMatchError::Message("invalid resident CUDA core window".into()))?;
-        if !(1..=32_768).contains(&distance) || budget == 0 {
-            return Err(GpuMatchError::Message(
-                "invalid resident CUDA search parameters".into(),
-            ));
-        }
         Ok(Self {
             size,
             core,
             history,
-            distance,
-            budget,
+            distance: settings.distance,
+            budget: settings.budget,
             tile: MAX_MATCH_TILE,
             tiles: core.div_ceil(MAX_MATCH_TILE),
             index_tiles: size.div_ceil(MAX_MATCH_TILE),
             segments: core.div_ceil(SEGMENT),
-            target_tokens: (1u32 << (config.mem_level + 6)) - 1,
+            target_tokens: settings.target_tokens,
             final_window: u32::from(final_window),
-            strategy: config.strategy as u32,
-            checksum_kind: wrapper.checksum_kind(),
+            strategy: settings.strategy,
+            checksum_kind: settings.wrapper.checksum_kind(),
         })
     }
 
@@ -219,7 +262,7 @@ struct LaneCapacity {
 impl LaneCapacity {
     fn compression(window: usize) -> Self {
         Self {
-            window: window.max(MIB).next_power_of_two().min(MAX_WINDOW),
+            window: window.clamp(MIB, MAX_WINDOW).next_power_of_two(),
             decode_window: 0,
             source: 0,
         }
@@ -243,15 +286,10 @@ impl LaneCapacity {
     }
 
     fn bytes(self) -> Result<usize, GpuMatchError> {
-        let mut worst = Geometry::new(
-            self.window + 32_767,
-            32_767,
-            32_768,
-            1,
-            false,
-            DeflateConfig::new(9),
-            Wrapper::Zlib(15),
-        )?;
+        let settings =
+            ResidentConfig::new(DeflateConfig::new(9), 1, super::super::DEFAULT_MAX_DIST)?;
+        let history = settings.history();
+        let mut worst = Geometry::new(self.window + history, history, false, settings)?;
         // Smaller adaptive tiles may need more head tables than a larger
         // job at the same size class. Bound all geometries in the class.
         worst.tile = MIN_MATCH_TILE;
@@ -581,14 +619,27 @@ mod inflate;
 struct DeviceInput<'a> {
     bytes: &'a CudaSlice<u8>,
     offset: u32,
+    geometry: Geometry,
+}
+
+fn padded_input_end(offset: usize, size: u32) -> Result<usize, GpuMatchError> {
+    let offset = u32::try_from(offset).map_err(failure)?;
+    // The CUDA ABI computes byte positions in u32 before the packed loads.
+    let end = offset
+        .checked_add(size)
+        .ok_or_else(|| GpuMatchError::Message("resident input range overflow".into()))?;
+    (end as usize)
+        .checked_next_multiple_of(4)
+        .ok_or_else(|| GpuMatchError::Message("resident input padding overflow".into()))
 }
 
 impl<'a> DeviceInput<'a> {
-    fn new(bytes: &'a CudaSlice<u8>, offset: usize, size: u32) -> Result<Self, GpuMatchError> {
-        let end = offset
-            .checked_add(size as usize)
-            .ok_or_else(|| GpuMatchError::Message("resident input range overflow".into()))?;
-        if end.next_multiple_of(4) > bytes.len() {
+    fn new(
+        bytes: &'a CudaSlice<u8>,
+        offset: usize,
+        geometry: Geometry,
+    ) -> Result<Self, GpuMatchError> {
+        if padded_input_end(offset, geometry.size)? > bytes.len() {
             return Err(GpuMatchError::Message(
                 "resident input exceeds padded allocation".into(),
             ));
@@ -596,6 +647,7 @@ impl<'a> DeviceInput<'a> {
         Ok(Self {
             bytes,
             offset: u32::try_from(offset).map_err(failure)?,
+            geometry,
         })
     }
 }
@@ -671,9 +723,9 @@ impl ResidentEncoder {
     fn index_and_match(
         &self,
         b: &mut Buffers,
-        g: Geometry,
         input: DeviceInput<'_>,
     ) -> Result<(), GpuMatchError> {
+        let g = input.geometry;
         launch!(self, resident_expand, (g.size.div_ceil(WORKGROUP_SIZE), 1, 1), WORKGROUP_SIZE;
             input.bytes, b.aligned.write()?, &g.size, &input.offset);
         launch!(self, resident_index, (g.index_tiles.div_ceil(WORKGROUP_SIZE / 32), 1, 1), WORKGROUP_SIZE;
@@ -693,12 +745,8 @@ impl ResidentEncoder {
         unsafe_code,
         reason = "validated CUDA path-reconciliation and partition kernel ABI"
     )]
-    fn parse(
-        &self,
-        b: &mut Buffers,
-        g: Geometry,
-        input: DeviceInput<'_>,
-    ) -> Result<(), GpuMatchError> {
+    fn parse(&self, b: &mut Buffers, input: DeviceInput<'_>) -> Result<(), GpuMatchError> {
+        let g = input.geometry;
         let segment_grid = (g.segments.div_ceil(32), 1, 1);
         // The aligned match-search input is dead after resident_match.
         // Reuse that allocation for choices; original literals, stored
@@ -723,12 +771,8 @@ impl ResidentEncoder {
         unsafe_code,
         reason = "validated CUDA histogram, Huffman and bit emission kernel ABI"
     )]
-    fn encode(
-        &self,
-        b: &mut Buffers,
-        g: Geometry,
-        input: DeviceInput<'_>,
-    ) -> Result<(), GpuMatchError> {
+    fn encode(&self, b: &mut Buffers, input: DeviceInput<'_>) -> Result<(), GpuMatchError> {
+        let g = input.geometry;
         let segment_grid = (g.segments.div_ceil(32), 1, 1);
         let all_segments = (g.segments, 1, 1);
         self.stream
@@ -764,12 +808,8 @@ impl ResidentEncoder {
         unsafe_code,
         reason = "validated CUDA checksum and output compaction kernel ABI"
     )]
-    fn compact(
-        &self,
-        b: &mut Buffers,
-        g: Geometry,
-        input: DeviceInput<'_>,
-    ) -> Result<(), GpuMatchError> {
+    fn compact(&self, b: &mut Buffers, input: DeviceInput<'_>) -> Result<(), GpuMatchError> {
+        let g = input.geometry;
         if g.checksum_kind == 1 {
             launch!(self, resident_adler, (g.tiles, 1, 1), WORKGROUP_SIZE;
                 input.bytes, b.checksums.write()?, &g.size, &g.history, &g.tile, &g.distance, &input.offset);
@@ -791,31 +831,31 @@ impl ResidentEncoder {
         g: Geometry,
         limit: usize,
     ) -> Result<WindowOutput, GpuMatchError> {
+        if input.len() != g.size as usize {
+            return Err(GpuMatchError::Message(
+                "resident host input length does not match geometry".into(),
+            ));
+        }
         let mut device = self.host_input.lock().map_err(GpuMatchError::poisoned)?;
-        device.reserve(input.len().next_multiple_of(4))?;
+        device.reserve(padded_input_end(0, g.size)?)?;
         self.stream
             .memcpy_htod(input, device.write()?)
             .map_err(failure)?;
-        let source = DeviceInput::new(device.read()?, 0, g.size)?;
+        let source = DeviceInput::new(device.read()?, 0, g)?;
         let mut b = self.buffers.lock().map_err(GpuMatchError::poisoned)?;
-        b.prepare(g)?;
-        self.submit_window(&mut b, g, source)?;
+        self.submit_window(&mut b, source)?;
         let result = self.read_window(&b, g, limit, false);
         drop(b);
         drop(device);
         result
     }
 
-    fn submit_window(
-        &self,
-        b: &mut Buffers,
-        g: Geometry,
-        input: DeviceInput<'_>,
-    ) -> Result<(), GpuMatchError> {
-        self.index_and_match(b, g, input)?;
-        self.parse(b, g, input)?;
-        self.encode(b, g, input)?;
-        self.compact(b, g, input)
+    fn submit_window(&self, b: &mut Buffers, input: DeviceInput<'_>) -> Result<(), GpuMatchError> {
+        b.prepare(input.geometry)?;
+        self.index_and_match(b, input)?;
+        self.parse(b, input)?;
+        self.encode(b, input)?;
+        self.compact(b, input)
     }
 
     fn read_window(
@@ -868,10 +908,10 @@ impl ResidentPool {
         schedule: ResidentSchedule,
         distance: u32,
     ) -> Result<(Vec<u8>, ReturnCode), GpuMatchError> {
-        let wrapper = Wrapper::from_bits(config.window_bits)
-            .ok_or_else(|| GpuMatchError::Message("invalid resident CUDA wrapper".into()))?;
+        let settings = ResidentConfig::new(config, budget, distance)?;
+        let wrapper = settings.wrapper;
         let mut output = Vec::new();
-        let (header, header_len) = stream_header(wrapper, config.level);
+        let (header, header_len) = stream_header(wrapper, settings.level);
         if !append(&mut output, &header[..header_len], limit) {
             return Ok((output, ReturnCode::BufError));
         }
@@ -894,17 +934,9 @@ impl ResidentPool {
             let remaining = limit - output.len();
             let end = start.saturating_add(window).min(input.len());
             let run = |start: usize, end: usize| {
-                let origin = start.saturating_sub(distance as usize - 1);
-                let g = Geometry::new(
-                    end - origin,
-                    start - origin,
-                    distance,
-                    budget,
-                    end == input.len(),
-                    config,
-                    wrapper,
-                )?
-                .with_index_tiles(self.index_tiles);
+                let origin = start.saturating_sub(settings.history());
+                let g = Geometry::new(end - origin, start - origin, end == input.len(), settings)?
+                    .with_index_tiles(self.index_tiles);
                 self.window(&input[origin..end], g, remaining)
             };
             let second_end = if pipeline {
@@ -1264,6 +1296,45 @@ mod tests {
     }
 
     #[test]
+    fn resident_geometry_enforces_configuration_and_extent() -> Result<(), GpuMatchError> {
+        let config = DeflateConfig::new(6);
+        let distance = super::super::super::DEFAULT_MAX_DIST;
+        assert!(ResidentConfig::new(config, 0, distance).is_err());
+        assert!(ResidentConfig::new(config, 1, 0).is_err());
+        assert!(ResidentConfig::new(config, 1, distance + 1).is_err());
+        for mem_level in [i32::MIN, 0, 10, i32::MAX] {
+            assert!(
+                ResidentConfig::new(
+                    DeflateConfig {
+                        mem_level,
+                        ..config
+                    },
+                    1,
+                    distance
+                )
+                .is_err()
+            );
+        }
+        let narrow = DeflateConfig {
+            window_bits: 9,
+            ..config
+        };
+        assert!(ResidentConfig::new(narrow, 1, distance).is_err());
+        let settings = ResidentConfig::new(config, 1, distance)?;
+        let history = settings.history();
+        assert!(Geometry::new(history, history, false, settings).is_err());
+        assert!(Geometry::new(history + 2, history + 1, false, settings).is_err());
+        assert!(Geometry::new(MAX_WINDOW + history + 1, history, false, settings).is_err());
+        let maximum = Geometry::new(MAX_WINDOW + history, history, false, settings)?;
+        assert_eq!(maximum.core as usize, MAX_WINDOW);
+        assert_eq!(padded_input_end(3, 5)?, 8);
+        assert_eq!(padded_input_end(3, 6)?, 12);
+        assert!(padded_input_end(usize::MAX, 1).is_err());
+        assert!(padded_input_end(u32::MAX as usize, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn resident_reservation_bounds_are_monotone() -> Result<(), GpuMatchError> {
         for source in [0, 64 * 1024, MIB, 8 * MIB] {
             let mut previous = 0;
@@ -1453,16 +1524,9 @@ mod tests {
         let distance = 32_506;
         let budget = 128;
         let config = DeflateConfig::new(9);
-        let g = Geometry::new(
-            input.len(),
-            history,
-            distance,
-            budget,
-            true,
-            config,
-            Wrapper::Zlib(15),
-        )?
-        .with_index_tiles(pool.index_tiles);
+        let settings = ResidentConfig::new(config, budget, distance)?;
+        let g =
+            Geometry::new(input.len(), history, true, settings)?.with_index_tiles(pool.index_tiles);
         let mut b = encoder.buffers.lock().map_err(GpuMatchError::poisoned)?;
         b.prepare(g)?;
         let mut device = encoder.host_input.lock().map_err(GpuMatchError::poisoned)?;
@@ -1473,8 +1537,8 @@ mod tests {
             .stream
             .memcpy_htod(&padded, device.write()?)
             .map_err(failure)?;
-        let source = DeviceInput::new(device.read()?, 3, g.size)?;
-        encoder.index_and_match(&mut b, g, source)?;
+        let source = DeviceInput::new(device.read()?, 3, g)?;
+        encoder.index_and_match(&mut b, source)?;
         let pred = encoder
             .stream
             .clone_dtoh(&b.predecessors.read()?.slice(..g.size as usize))
@@ -1493,7 +1557,7 @@ mod tests {
         }
         let dense = reference.search_with_max_dist(&input, budget, distance)?;
         assert_eq!(matches, dense.entries[history..]);
-        encoder.parse(&mut b, g, source)?;
+        encoder.parse(&mut b, source)?;
         let counts = encoder
             .stream
             .clone_dtoh(&b.counts.read()?.slice(..g.segments as usize))
