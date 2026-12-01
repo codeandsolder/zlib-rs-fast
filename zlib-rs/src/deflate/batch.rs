@@ -1274,7 +1274,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "gpu")]
     #[cfg(all(feature = "gpu", feature = "parallel"))]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
@@ -1338,6 +1337,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "gpu")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn windowed_gpu_matches_whole_input_and_stops_on_exhausted_output(
