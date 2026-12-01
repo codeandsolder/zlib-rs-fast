@@ -1242,12 +1242,12 @@ pub unsafe extern "C" fn gzclose_w(file: gzFile) -> c_int {
     let mut state_owner = unsafe { GzStateOwner::reclaim(state_ptr) };
     let state = state_owner.as_mut();
 
-    let mut ret = Z_OK;
-
-    // Check for a pending seek request
-    if state.seek && gz_zero_pending(state).is_err() {
-        ret = state.err;
-    }
+    // Resolve a pending seek before finalizing the stream.
+    let mut ret = if state.seek && gz_zero_pending(state).is_err() {
+        state.err
+    } else {
+        Z_OK
+    };
 
     // Compress (if not in direct mode) and output any data left in the input buffer.
     if gz_comp(state, Z_FINISH).is_err() {

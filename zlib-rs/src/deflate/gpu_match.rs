@@ -1490,6 +1490,7 @@ impl VulkanBackend {
         // publish resources for reuse after readback and unmap both complete.
         workspace.readback(&self.device, batch)?;
         *reusable = Some(workspace);
+        drop(reusable);
         Ok(())
     }
 
