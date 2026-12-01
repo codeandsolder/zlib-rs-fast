@@ -8,18 +8,9 @@ For Rust applications, prefer `zlib_rs::stream` or the fork’s [Flate2 facade](
 
 Add a custom prefix to all exported symbols.
 
-The value of the `LIBZ_RS_SYS_PREFIX` is used as a prefix for all exported symbols. For example:
-
-```text
-> LIBZ_RS_SYS_PREFIX="MY_CUSTOM_PREFIX" cargo build -p libz-rs-sys --features=custom-prefix
-   Compiling libz-rs-sys v0.2.1 (/home/folkertdev/rust/zlib-rs/libz-rs-sys)
-    Finished `dev` profile [optimized + debuginfo] target(s) in 0.21s
-> objdump -tT target/debug/liblibz_rs_sys.so | grep "uncompress"
-0000000000081028 l     O .got	0000000000000000              _ZN7zlib_rs7inflate10uncompress17he7d985e55c58a189E$got
-000000000002c570 l     F .text	00000000000001ef              _ZN7zlib_rs7inflate10uncompress17he7d985e55c58a189E
-0000000000024330 g     F .text	000000000000008e              MY_CUSTOM_PREFIXuncompress
-0000000000024330 g    DF .text	000000000000008e  Base        MY_CUSTOM_PREFIXuncompress
-```
+The compile-time `LIBZ_RS_SYS_PREFIX` setting supplies the prefix when
+`custom-prefix` is enabled. See the [standalone C library instructions](https://github.com/codeandsolder/zlib-rs-fast/tree/main/libz-rs-sys-cdylib#symbol-prefix)
+for building and verifying exported symbols. This crate itself is a Rust library, not the standalone shared object.
 
 **`c-allocator`, `rust-allocator`**
 
