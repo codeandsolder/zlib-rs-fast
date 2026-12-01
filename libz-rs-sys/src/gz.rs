@@ -1245,11 +1245,8 @@ pub unsafe extern "C" fn gzclose_w(file: gzFile) -> c_int {
     let mut ret = Z_OK;
 
     // Check for a pending seek request
-    if state.seek {
-        state.seek = false;
-        if gz_zero_pending(state).is_err() {
-            ret = state.err;
-        }
+    if state.seek && gz_zero_pending(state).is_err() {
+        ret = state.err;
     }
 
     // Compress (if not in direct mode) and output any data left in the input buffer.
@@ -2106,28 +2103,42 @@ fn write_all_with(
     Ok(())
 }
 
-fn write_some_to_fd(fd: c_int, remaining: &[u8]) -> Result<usize, IoAttemptError> {
-    // On Unix, the count must fit in ssize_t. On Windows, the CRT
-    // _write count is an unsigned int but the result is a signed int.
+// A C runtime read/write count must fit its signed return type. Windows
+// accepts an unsigned int count but returns int; Unix uses size_t/ssize_t.
+#[cfg(windows)]
+type FdIoCount = c_uint;
+#[cfg(not(windows))]
+type FdIoCount = usize;
+
+fn fd_io_count(len: usize) -> FdIoCount {
     #[cfg(not(windows))]
-    let len = remaining.len().min(isize::MAX as usize);
+    {
+        len.min(isize::MAX as usize)
+    }
     #[cfg(windows)]
-    let len = remaining
-        .len()
-        .min(usize::try_from(c_int::MAX).map_err(|_| IoAttemptError::Failed)?);
+    {
+        // The cap is representable in both c_int and c_uint.
+        c_uint::try_from(len)
+            .unwrap_or(c_uint::MAX)
+            .min(c_int::MAX.cast_unsigned())
+    }
+}
+
+fn fd_io_result(result: impl TryInto<usize>) -> Result<usize, IoAttemptError> {
+    result.try_into().map_err(|_| last_io_attempt_error())
+}
+
+fn write_some_to_fd(fd: c_int, remaining: &[u8]) -> Result<usize, IoAttemptError> {
     // SAFETY: the initialized input slice stays live across this syscall
     // and the request cannot exceed its size.
-    #[cfg(not(windows))]
-    let written = unsafe { libc::write(fd, remaining.as_ptr().cast::<c_void>(), len) };
-    #[cfg(windows)]
     let written = unsafe {
         libc::write(
             fd,
             remaining.as_ptr().cast::<c_void>(),
-            c_uint::try_from(len).map_err(|_| IoAttemptError::Failed)?,
+            fd_io_count(remaining.len()),
         )
     };
-    usize::try_from(written).map_err(|_| last_io_attempt_error())
+    fd_io_result(written)
 }
 
 fn read_with(
@@ -2159,25 +2170,16 @@ fn load_from_fd(
     output: &mut [MaybeUninit<u8>],
 ) -> Result<(usize, bool), IoAttemptError> {
     read_with(output, |remaining| {
-        #[cfg(not(windows))]
-        let len = remaining.len().min(isize::MAX as usize);
-        #[cfg(windows)]
-        let len = remaining
-            .len()
-            .min(usize::try_from(c_int::MAX).map_err(|_| IoAttemptError::Failed)?);
-        // SAFETY: the output is writable uninitialized storage for len
-        // bytes, and stays live across this syscall.
-        #[cfg(not(windows))]
-        let got = unsafe { libc::read(fd, remaining.as_mut_ptr().cast::<c_void>(), len) };
-        #[cfg(windows)]
+        // SAFETY: the output is writable uninitialized storage for the
+        // requested number of bytes, and stays live across this syscall.
         let got = unsafe {
             libc::read(
                 fd,
                 remaining.as_mut_ptr().cast::<c_void>(),
-                c_uint::try_from(len).map_err(|_| IoAttemptError::Failed)?,
+                fd_io_count(remaining.len()),
             )
         };
-        usize::try_from(got).map_err(|_| last_io_attempt_error())
+        fd_io_result(got)
     })
 }
 
@@ -2423,11 +2425,8 @@ fn gz_write(state: &mut GzState, input: &mut GzWriteInput) -> usize {
         return 0;
     }
 
-    if state.seek {
-        state.seek = false;
-        if gz_zero_pending(state).is_err() {
-            return 0;
-        }
+    if state.seek && gz_zero_pending(state).is_err() {
+        return 0;
     }
 
     let put = input.len();
@@ -2521,80 +2520,58 @@ fn gz_write(state: &mut GzState, input: &mut GzWriteInput) -> usize {
     put
 }
 
-// Compress `len` null bytes to output.
-//
-// # Returns
-//
-// - `Ok` on success.
-// - `Err` on error.
-// Pending write seeks are signed 64-bit positions, even on 32-bit targets.
-// Consume them in representable chunks rather than truncating an i64 offset to usize.
+// Resolve the deferred forward seek in owned input-buffer chunks. Account
+// for zeros when they become owned by the codec, not when a fallible physical
+// write completes. This keeps pos + skip invariant until the entire gap has
+// been accepted, including when a write fails halfway through a chunk.
 fn gz_zero_pending(state: &mut GzState) -> Result<(), ()> {
-    let Ok(mut remaining) = u64::try_from(state.skip) else {
-        state.fail_position_overflow();
-        return Err(());
-    };
-    if remaining == 0 {
-        return gz_zero(state, 0);
-    }
-
-    while remaining != 0 {
-        let count = usize::try_from(remaining).unwrap_or(usize::MAX);
-        gz_zero(state, count)?;
-        let Ok(consumed) = u64::try_from(count) else {
-            state.fail_position_overflow();
-            return Err(());
-        };
-        remaining -= consumed;
-    }
-    Ok(())
+    gz_zero_pending_with(state, gz_comp)
 }
 
-fn gz_zero(state: &mut GzState, mut len: usize) -> Result<(), ()> {
-    state.ensure_position_room(len)?;
+fn gz_zero_pending_with(
+    state: &mut GzState,
+    mut compress: impl FnMut(&mut GzState, c_int) -> Result<(), ()>,
+) -> Result<(), ()> {
+    if state.skip < 0 || state.pos.checked_add(state.skip).is_none() {
+        state.fail_position_overflow();
+        return Err(());
+    }
 
-    // A pending write seek may be resolved by gzflush, gzsetparams, gzputc
-    // or gzclose before the first write. Every nonempty zero fill needs the
-    // owned compression input buffer, regardless of which caller got here.
-    if len != 0 && state.input.is_none() {
+    // The pending input from an earlier attempt (or ordinary write) already
+    // belongs to the stream. Drain it before overwriting the owned buffer.
+    if state.stream.avail_in != 0 {
+        compress(state, Z_NO_FLUSH)?;
+    }
+    if state.skip != 0 && state.input.is_none() {
         gz_init(state)?;
     }
 
-    // Consume whatever is left in the input buffer.
-    if state.stream.avail_in != 0 && gz_comp(state, Z_NO_FLUSH).is_err() {
-        return Err(());
-    }
-
-    // Compress `len` zeros.
     let mut first = true;
-    while len != 0 {
-        let n = Ord::min(state.in_size(), len);
-        if n == 0 {
-            state.invalid_write_cursor();
-            return Err(());
-        }
-        let input_ptr = state.input_ptr()?;
-        if first {
-            // gz_zero initialized the owned input buffer before entering this
-            // loop, and n is bounded by its usable compression prefix.
-            // SAFETY: gz_zero initialized the owned writable input above, and
-            // n is bounded by its usable prefix, so the fill stays inside it.
-            unsafe { input_ptr.write_bytes(0u8, n) };
-            first = false;
-        }
-        let Some(available) = checked_gz_abi_len(n) else {
+    while state.skip != 0 {
+        let n = state
+            .in_size()
+            .min(usize::try_from(state.skip).unwrap_or(usize::MAX));
+        let Some(available) = checked_gz_abi_len(n).filter(|&n| n != 0) else {
             state.invalid_write_cursor();
             return Err(());
         };
+        let input_ptr = state.input_ptr()?;
+        if first {
+            // SAFETY: the owned input buffer was initialized above, and n is
+            // within its usable prefix. Subsequent chunks are no larger.
+            unsafe { input_ptr.write_bytes(0u8, n) };
+            first = false;
+        }
+        // The target was validated before changing either cursor, and n is
+        // bounded by the remaining distance and the owned buffer capacity.
+        state.advance_position(n)?;
+        state.skip -= i64::from(available);
         state.stream.avail_in = available;
         state.stream.next_in = input_ptr;
-        state.advance_position(n)?;
-        if gz_comp(state, Z_NO_FLUSH).is_err() {
-            return Err(());
-        }
-        len -= n;
+        compress(state, Z_NO_FLUSH)?;
     }
 
+    state.seek = false;
     Ok(())
 }
 
@@ -2780,13 +2757,13 @@ fn gz_comp_with(
         }
 
         if before_out == state.stream.avail_out {
-            if flush != Z_FINISH {
+            if flush != Z_FINISH && state.stream.avail_in == 0 {
                 return Ok(());
             }
             if before_in == state.stream.avail_in {
                 gz_error(
                     state,
-                    Some((Z_BUF_ERROR, "gzip finalization made no progress")),
+                    Some((Z_BUF_ERROR, "gzip compression made no progress")),
                 );
                 return Err(());
             }
@@ -2854,11 +2831,8 @@ pub unsafe extern "C" fn gzflush(file: gzFile, flush: c_int) -> c_int {
     }
 
     // Check for seek request.
-    if state.seek {
-        state.seek = false;
-        if gz_zero_pending(state).is_err() {
-            return state.err;
-        }
+    if state.seek && gz_zero_pending(state).is_err() {
+        return state.err;
     }
 
     // Compress remaining data with requested flush.
@@ -3018,11 +2992,8 @@ pub unsafe extern "C" fn gzputc(file: gzFile, c: c_int) -> c_int {
     }
 
     // Check for seek request.
-    if state.seek {
-        state.seek = false;
-        if gz_zero_pending(state).is_err() {
-            return -1;
-        }
+    if state.seek && gz_zero_pending(state).is_err() {
+        return -1;
     }
 
     // Try writing to the owned input buffer for speed when it has been initialized.
@@ -3404,11 +3375,8 @@ pub unsafe extern "C" fn gzsetparams(file: gzFile, level: c_int, strategy: c_int
     }
 
     // Check for seek request.
-    if state.seek {
-        state.seek = false;
-        if gz_zero_pending(state).is_err() {
-            return state.err;
-        }
+    if state.seek && gz_zero_pending(state).is_err() {
+        return state.err;
     }
 
     // A finished member records its next configuration without emitting an
@@ -3733,11 +3701,8 @@ pub unsafe extern "C" fn gzvprintf(
     if state.input.is_none() && gz_init(state).is_err() {
         return state.err;
     }
-    if state.seek {
-        state.seek = false;
-        if gz_zero_pending(state).is_err() {
-            return state.err;
-        }
+    if state.seek && gz_zero_pending(state).is_err() {
+        return state.err;
     }
 
     if state.stream.avail_in == 0 {
@@ -4984,6 +4949,72 @@ mod tests {
     }
 
     #[test]
+    fn pending_write_seek_keeps_target_after_partial_descriptor_writes() -> Result<(), ()> {
+        const GAP: usize = 65_539;
+        const PREFIX: &[u8] = b"before";
+        for direct in [true, false] {
+            for fault_at in [0, 1, 7, 63, 64, 127, 32_768, 32_769] {
+                let mut state = GzState::new();
+                state.mode = GzMode::Write;
+                state.direct = direct;
+                state.want = 64;
+                state.level = 0;
+                assert_eq!(
+                    gz_write(&mut state, &mut GzWriteInput::from_slice(PREFIX)),
+                    PREFIX.len()
+                );
+                let target = i64::try_from(PREFIX.len() + GAP).map_err(|_| ())?;
+                assert_eq!(test_seek(&mut state, target, SEEK_SET), target);
+                let mut output = Vec::new();
+                let mut fault_pending = true;
+                let mut write = |_: c_int, remaining: &[u8]| {
+                    let count = if fault_pending {
+                        if output.len() == fault_at {
+                            fault_pending = false;
+                            return Err(IoAttemptError::WouldBlock);
+                        }
+                        remaining.len().min(fault_at - output.len())
+                    } else {
+                        remaining.len()
+                    };
+                    output.extend_from_slice(&remaining[..count]);
+                    Ok(count)
+                };
+                assert_eq!(
+                    gz_zero_pending_with(&mut state, |s, flush| gz_comp_with(s, flush, &mut write)),
+                    Err(())
+                );
+                assert_eq!(state.err, Z_ERRNO);
+                assert!(state.seek);
+                assert_eq!(test_tell(&state), target);
+                gz_error(&mut state, None);
+                gz_zero_pending_with(&mut state, |s, flush| gz_comp_with(s, flush, &mut write))?;
+                assert_eq!(state.pos, target);
+                assert_eq!(state.skip, 0);
+                assert!(!state.seek);
+                gz_comp_with(&mut state, Z_FINISH, &mut write)?;
+                let mut expected = PREFIX.to_vec();
+                expected.resize(PREFIX.len() + GAP, 0);
+                if direct {
+                    assert_eq!(output, expected);
+                } else {
+                    let mut decoded = vec![0; expected.len() + 1];
+                    let (decoded, code) = zlib_rs::decompress_slice(
+                        &mut decoded,
+                        &output,
+                        zlib_rs::InflateConfig { window_bits: 31 },
+                    );
+                    assert_eq!(code, zlib_rs::ReturnCode::Ok);
+                    assert_eq!(decoded, expected);
+                    // SAFETY: this fixture owns the finished deflate stream.
+                    assert_eq!(unsafe { deflateEnd(&raw mut state.stream) }, Z_OK);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pending_write_seek_rejects_negative_offset_without_compression() {
         let mut state = GzState::new();
         state.mode = GzMode::Write;
@@ -5163,8 +5194,7 @@ mod tests {
         let mut state = GzState::new();
         state.mode = GzMode::Write;
         state.want = 64;
-        // Public gzip APIs clear the lazy seek flag before flushing zeroes.
-        state.seek = false;
+        state.seek = true;
         state.skip = 12;
         assert!(state.input.is_none());
         assert_eq!(gz_zero_pending(&mut state), Ok(()));
@@ -5290,7 +5320,9 @@ mod tests {
         let mut zeros = GzState::new();
         zeros.mode = GzMode::Write;
         zeros.pos = i64::MAX - 1;
-        assert_eq!(gz_zero(&mut zeros, 2), Err(()));
+        zeros.seek = true;
+        zeros.skip = 2;
+        assert_eq!(gz_zero_pending(&mut zeros), Err(()));
         assert_eq!(zeros.pos, i64::MAX - 1);
         assert!(zeros.input.is_none());
     }
