@@ -1,0 +1,26 @@
+warning: unused config key `build.ephemeral-intermediates` in `/home/jan/.cargo/config.toml`
+[2026-12-01T18:09:17Z WARN  fuser] [Not Implemented] statx(ino: INodeNo(
+        0x2293e49,
+    ), fh: None, flags: 0x0, mask: StatxMask(TYPE | MODE | NLINK | UID | GID | ATIME | MTIME | CTIME | INO | SIZE | BLOCKS | BTIME))
+   Compiling cfg-if v1.0.0
+   Compiling crossbeam-utils v0.8.23
+   Compiling crossbeam-epoch v0.9.21
+   Compiling libc v0.2.191
+   Compiling getrandom v0.4.3
+   Compiling crossbeam-deque v0.8.8
+   Compiling cudarc v0.19.10
+   Compiling rayon-core v1.13.0
+   Compiling rand_core v0.10.1
+   Compiling crc32fast v1.5.6
+   Compiling libloading v0.9.1
+   Compiling rand v0.10.4
+   Compiling zlib-rs v0.6.8 (/home/jan/build/zlib-rs-fast/artifact-gpu-profile-20261201/zlib-rs)
+   Compiling quickcheck v1.1.0
+    Finished `release` profile [optimized + debuginfo] target(s) in 32.53s
+     Running unittests examples/artifact_gpu_profile.rs (/tmp/sccache-cargo-1000/lease-OFmdx8/intermediates/75/3ac695fb276f96/release/build/zlib-rs/511bef416f8db592/out/artifact_gpu_profile-511bef416f8db592)
+
+running 2 tests
+test compact::tests::variable_integer_bounds ... ok
+test compact::tests::shifted_copy_and_sparse_patch_round_trip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

@@ -1,0 +1,4 @@
+backend,level,budget,workers,profile,round,frame_size,pairs,batches,raw_bytes,existing_zstd_bytes,exact_copy_bytes,stored_bytes,frames,payload_bytes,read_p50_bytes,read_p95_bytes,read_sum_bytes,prepare_ms,encode_ms,decode_ms,restore_ms
+cuda:0,6,32,4,gpu-hash4-patch,0,65536,1323,3,27722528,13470516,17282288,4409859,179,11572844,65536,131072,95473469,142.982,291.309,224.735,15.067
+cuda:0,6,32,4,gpu-hash4-patch,1,65536,1323,3,27722528,13470516,17285721,4409148,179,11569980,65536,131072,95625318,130.105,292.438,217.627,8.242
+cuda:0,6,32,4,gpu-hash4-patch,2,65536,1323,3,27722528,13470516,17285049,4410453,179,11570019,65536,131072,95578854,128.834,294.462,215.207,8.227

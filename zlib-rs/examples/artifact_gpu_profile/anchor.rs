@@ -141,6 +141,7 @@ pub(super) struct BatchAnchors {
     stream: Arc<CudaStream>,
     build: CudaFunction,
     query: CudaFunction,
+    restore: CudaFunction,
 }
 impl BatchAnchors {
     pub(super) fn new(ordinal: usize) -> Result<Self> {
@@ -159,6 +160,7 @@ impl BatchAnchors {
             stream,
             build: module.load_function("index_batch")?,
             query: module.load_function("query_batch")?,
+            restore: module.load_function("restore_batch")?,
         })
     }
 
@@ -272,5 +274,98 @@ impl BatchAnchors {
             .into_iter()
             .map(|r| candidates[r].to_vec())
             .collect())
+    }
+}
+
+impl BatchAnchors {
+    /// Decode COPY/ADD descriptors on CPU, then scatter independent ranges
+    /// on the GPU. Includes a cold reference upload and output readback.
+    /// Additional resident kernel timings expose the attainable device-only cost.
+    pub(super) fn restore_batch(&self, pairs: &[(&[u8], &[u8], usize)]) -> Result<Vec<Vec<u8>>> {
+        let t = Instant::now();
+        let mut source = Vec::new();
+        let mut tasks = Vec::new();
+        let mut ranges = Vec::new();
+        let mut output_size = 0usize;
+        for &(base, mut payload, expected) in pairs {
+            let base_offset = source.len();
+            source.extend_from_slice(base);
+            let start = output_size;
+            while !payload.is_empty() {
+                let tag = super::experiment::take(&mut payload, 1)?[0];
+                let offset = match tag {
+                    0 => None,
+                    1 => Some(super::experiment::number(&mut payload)?),
+                    _ => return Err("invalid restore tag".into()),
+                };
+                let n = super::experiment::number(&mut payload)?;
+                if n > expected - (output_size - start) {
+                    return Err("restore output limit".into());
+                }
+                let from = if let Some(offset) = offset {
+                    base.get(offset..offset.checked_add(n).ok_or("restore source overflow")?)
+                        .ok_or("restore source extent")?;
+                    base_offset + offset
+                } else {
+                    let from = source.len();
+                    source.extend_from_slice(super::experiment::take(&mut payload, n)?);
+                    from
+                };
+                // Independent large copies split into blocks for GPU occupancy.
+                for local in (0..n).step_by(16384) {
+                    tasks.extend([
+                        u32::try_from(from + local)?,
+                        u32::try_from(output_size + local)?,
+                        u32::try_from((n - local).min(16384))?,
+                    ]);
+                }
+                output_size += n;
+            }
+            if output_size - start != expected {
+                return Err("restore output length".into());
+            }
+            ranges.push(start..output_size);
+        }
+        if output_size == 0 {
+            return Ok(vec![Vec::new(); pairs.len()]);
+        }
+        if source.len() > 128 * 1024 * 1024 || output_size > 64 * 1024 * 1024 {
+            return Err("restore batch limit".into());
+        }
+        let pack_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        let input = self.stream.clone_htod(&source)?;
+        let task_data = self.stream.clone_htod(&tasks)?;
+        let mut output = self.stream.alloc_zeros::<u8>(output_size)?;
+        self.stream.synchronize()?;
+        let upload_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        // SAFETY: all source extents are checked, tasks exactly partition the
+        // allocated output, and grid size is exactly the number of descriptors.
+        unsafe {
+            self.stream
+                .launch_builder(&self.restore)
+                .arg(&input)
+                .arg(&task_data)
+                .arg(&mut output)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(tasks.len() / 3)?, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        self.stream.synchronize()?;
+        let kernel_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        let restored = self.stream.clone_dtoh(&output)?;
+        self.stream.synchronize()?;
+        let download_ms = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "restore_batch input={} output={} tasks={} pack_ms={pack_ms:.3} upload_ms={upload_ms:.3} kernel_ms={kernel_ms:.3} download_ms={download_ms:.3}",
+            source.len(),
+            output_size,
+            tasks.len() / 3
+        );
+        Ok(ranges.into_iter().map(|r| restored[r].to_vec()).collect())
     }
 }

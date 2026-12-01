@@ -4,6 +4,12 @@
 #[path = "artifact_gpu_profile/anchor.rs"]
 mod anchor;
 #[cfg(all(feature = "cuda", feature = "parallel"))]
+#[path = "artifact_gpu_profile/compact.rs"]
+mod compact;
+#[cfg(all(feature = "cuda", feature = "parallel"))]
+#[path = "artifact_gpu_profile/cpu_anchor.rs"]
+mod cpu_anchor;
+#[cfg(all(feature = "cuda", feature = "parallel"))]
 mod experiment {
     use super::anchor::{AnchorIndex, BatchAnchors};
     use std::{collections::HashMap, error::Error, fs, num::NonZeroUsize, time::Instant};
@@ -90,7 +96,7 @@ mod experiment {
         Ok((output, copied))
     }
 
-    fn emit_add(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    pub(super) fn emit_add(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
         if !bytes.is_empty() {
             output.push(0);
             output.extend_from_slice(&u32::try_from(bytes.len())?.to_le_bytes());
@@ -99,14 +105,14 @@ mod experiment {
         Ok(())
     }
 
-    fn emit_copy(output: &mut Vec<u8>, offset: usize, len: usize) -> Result<()> {
+    pub(super) fn emit_copy(output: &mut Vec<u8>, offset: usize, len: usize) -> Result<()> {
         output.push(1);
         output.extend_from_slice(&u32::try_from(offset)?.to_le_bytes());
         output.extend_from_slice(&u32::try_from(len)?.to_le_bytes());
         Ok(())
     }
 
-    fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    pub(super) fn common_prefix(a: &[u8], b: &[u8]) -> usize {
         let equal_blocks = a
             .chunks_exact(64)
             .zip(b.chunks_exact(64))
@@ -145,13 +151,14 @@ mod experiment {
 
     fn anchor_delta(base: &[u8], target: &[u8], index: &AnchorIndex) -> Result<(Vec<u8>, usize)> {
         let candidates = index.candidates(target)?;
-        delta_from_candidates(base, target, &candidates)
+        delta_from_candidates(base, target, &candidates, 32)
     }
 
     fn delta_from_candidates(
         base: &[u8],
         target: &[u8],
         candidates: &[u32],
+        minimum: usize,
     ) -> Result<(Vec<u8>, usize)> {
         if candidates.len() != 2 * target.len().div_ceil(32) {
             return Err("candidate count mismatch".into());
@@ -185,7 +192,7 @@ mod experiment {
                 to -= 1;
             }
             let matched = common_prefix(&base[from..], &target[to..]);
-            if matched < 32 {
+            if matched < minimum {
                 continue;
             }
             emit_add(&mut output, &target[pos..to])?;
@@ -197,13 +204,13 @@ mod experiment {
         Ok((output, copied))
     }
 
-    fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    pub(super) fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
         let (prefix, rest) = input.split_at_checked(n).ok_or("truncated delta")?;
         *input = rest;
         Ok(prefix)
     }
 
-    fn number(input: &mut &[u8]) -> Result<usize> {
+    pub(super) fn number(input: &mut &[u8]) -> Result<usize> {
         Ok(u32::from_le_bytes(take(input, 4)?.try_into()?) as usize)
     }
 
@@ -380,7 +387,91 @@ mod experiment {
         jobs: usize,
     }
 
-    fn run_corpus() -> Result<()> {
+    #[derive(Default)]
+    struct PackedTotals {
+        frames: usize,
+        payload: usize,
+        read_bytes: Vec<usize>,
+    }
+
+    fn packed_group(
+        pool: &BatchCodec,
+        gpu: Option<&GpuMatchSearcher>,
+        group: &[Pair],
+        payloads: &[(Vec<u8>, usize)],
+        profile: &str,
+        level: i32,
+        budget: u32,
+        total: &mut Totals,
+        packed: &mut PackedTotals,
+        frame_size: usize,
+    ) -> Result<()> {
+        let t = Instant::now();
+        let mut arena = Vec::new();
+        let mut ranges = Vec::new();
+        for (payload, _) in payloads {
+            let start = arena.len();
+            arena.extend_from_slice(payload);
+            ranges.push(start..arena.len());
+        }
+        let parts: Vec<_> = arena.chunks(frame_size).collect();
+        packed.frames += parts.len();
+        packed.payload += arena.len();
+        total.prepare += t.elapsed().as_secs_f64() * 1000.0;
+        let m = measure_parts(pool, gpu, &parts, level, budget)?;
+        total.encode += m.encode_ms;
+        total.decode += m.decode_ms;
+        total.stored += m.stored.iter().sum::<usize>();
+        let t = Instant::now();
+        let decoded = m.parts.concat();
+        let mut jobs: Vec<_> = group
+            .iter()
+            .zip(&ranges)
+            .map(|(pair, range)| (pair, &decoded[range.clone()], None))
+            .collect();
+        pool.for_each(&mut jobs, |(pair, payload, out)| {
+            let result = if profile == "full" {
+                Ok(payload.to_vec())
+            } else if matches!(
+                profile,
+                "gpu-hash4-compact" | "gpu-hash4-short" | "gpu-hash4-patch"
+            ) {
+                super::compact::restore(&pair.base, payload, pair.target.len())
+            } else {
+                restore(&pair.base, payload, pair.target.len())
+            };
+            *out = Some(result.map_err(|e| e.to_string()));
+        });
+        total.restore += t.elapsed().as_secs_f64() * 1000.0;
+        for (((pair, _, result), (_, copied)), range) in jobs.into_iter().zip(payloads).zip(ranges)
+        {
+            if result
+                .ok_or("missing restore")?
+                .map_err(|e| -> Box<dyn Error> { e.into() })?
+                != pair.target
+            {
+                return Err("packed restore mismatch".into());
+            }
+            // Per blob: 8 target length, 8 logical arena offset, 4 delta
+            // length, and 32-byte reference ID for dependent representations.
+            total.stored += if profile == "full" { 20 } else { 52 };
+            total.raw += pair.target.len();
+            total.existing += pair.existing;
+            total.copied += copied;
+            total.jobs += 1;
+            let read = if range.is_empty() {
+                0
+            } else {
+                let first = range.start / frame_size;
+                let last = (range.end - 1) / frame_size;
+                ((last + 1) * frame_size).min(arena.len()) - first * frame_size
+            };
+            packed.read_bytes.push(read);
+        }
+        Ok(())
+    }
+
+    fn run_corpus(packed_mode: bool) -> Result<()> {
         let mut args = std::env::args().skip(2);
         let manifest = fs::read_to_string(args.next().ok_or("manifest")?)?;
         let workers: NonZeroUsize = args.next().ok_or("workers")?.parse()?;
@@ -391,6 +482,17 @@ mod experiment {
         let profiles = args
             .next()
             .unwrap_or_else(|| "full,cdc-small,gpu-hash8".into());
+        let frame_size = if packed_mode {
+            args.next()
+                .map(|arg| arg.parse::<usize>())
+                .transpose()?
+                .unwrap_or(MEMBER)
+        } else {
+            MEMBER
+        };
+        if !(4096..=MEMBER).contains(&frame_size) || !frame_size.is_power_of_two() {
+            return Err("packed frame size must be a power of two from 4 KiB to 1 MiB".into());
+        }
         let pool = BatchCodec::new(workers)?;
         let mut pairs = Vec::new();
         for row in manifest.lines() {
@@ -442,12 +544,22 @@ mod experiment {
             batches.push(start..end);
             start = end;
         }
-        println!(
-            "backend,level,budget,workers,profile,round,pairs,batches,raw_bytes,existing_zstd_bytes,exact_copy_bytes,stored_bytes,choose_smaller_bytes,wins_vs_zstd,prepare_ms,encode_ms,decode_ms,restore_ms"
-        );
+        if packed_mode {
+            println!(
+                "backend,level,budget,workers,profile,round,frame_size,pairs,batches,raw_bytes,existing_zstd_bytes,exact_copy_bytes,stored_bytes,frames,payload_bytes,read_p50_bytes,read_p95_bytes,read_sum_bytes,prepare_ms,encode_ms,decode_ms,restore_ms"
+            );
+        } else {
+            println!(
+                "backend,level,budget,workers,profile,round,pairs,batches,raw_bytes,existing_zstd_bytes,exact_copy_bytes,stored_bytes,choose_smaller_bytes,wins_vs_zstd,prepare_ms,encode_ms,decode_ms,restore_ms"
+            );
+        }
         for round in 0..rounds {
             for profile in profiles.split(',') {
+                if packed_mode && profile == "gpu-hash8-scatter" {
+                    return Err("packed mode does not support GPU scatter restoration".into());
+                }
                 let mut total = Totals::default();
+                let mut packed = PackedTotals::default();
                 for range in &batches {
                     let group = &pairs[range.clone()];
                     let t = Instant::now();
@@ -456,24 +568,75 @@ mod experiment {
                         .map(|p| (p.base.as_slice(), p.target.as_slice()))
                         .collect();
                     let candidates = match profile {
-                        "gpu-hash8" => Some(anchors.candidates(&inputs, 3)?),
-                        "gpu-hash4" => Some(anchors.candidates(&inputs, 2)?),
-                        "full" | "cdc-small" => None,
+                        "gpu-hash8" | "gpu-hash8-scatter" => Some(anchors.candidates(&inputs, 3)?),
+                        "gpu-hash4" | "gpu-hash4-compact" | "gpu-hash4-short"
+                        | "gpu-hash4-patch" => Some(anchors.candidates(&inputs, 2)?),
+                        "full" | "cdc-small" | "cpu-hash8" | "cpu-hash4" => None,
                         _ => return Err("unknown batch profile".into()),
                     };
-                    let payloads = inputs
+                    let mut jobs: Vec<_> = inputs
                         .iter()
                         .enumerate()
-                        .map(|(i, (base, target))| {
-                            if let Some(ref candidates) = candidates {
-                                delta_from_candidates(base, target, &candidates[i])
-                            } else if profile == "cdc-small" {
-                                delta(base, target, 256, 4096, 1023)
-                            } else {
-                                Ok((target.to_vec(), 0))
+                        .map(|(i, (base, target))| (i, *base, *target, None))
+                        .collect();
+                    pool.for_each(&mut jobs, |(i, base, target, out)| {
+                        let result = if let Some(ref candidates) = candidates {
+                            let compact = matches!(
+                                profile,
+                                "gpu-hash4-compact" | "gpu-hash4-short" | "gpu-hash4-patch"
+                            );
+                            let minimum =
+                                if matches!(profile, "gpu-hash4-short" | "gpu-hash4-patch") {
+                                    16
+                                } else {
+                                    32
+                                };
+                            delta_from_candidates(base, target, &candidates[*i], minimum).and_then(
+                                |(payload, copied)| {
+                                    if compact {
+                                        let gap =
+                                            if profile == "gpu-hash4-patch" { 256 } else { 0 };
+                                        Ok((
+                                            super::compact::pack(base, target, &payload, gap)?,
+                                            copied,
+                                        ))
+                                    } else {
+                                        Ok((payload, copied))
+                                    }
+                                },
+                            )
+                        } else {
+                            match profile {
+                                "cdc-small" => delta(base, target, 256, 4096, 1023),
+                                "cpu-hash8" => super::cpu_anchor::delta(base, target, 3),
+                                "cpu-hash4" => super::cpu_anchor::delta(base, target, 2),
+                                _ => Ok((target.to_vec(), 0)),
                             }
+                        };
+                        *out = Some(result.map_err(|error| error.to_string()));
+                    });
+                    let payloads = jobs
+                        .into_iter()
+                        .map(|(_, _, _, out)| {
+                            out.ok_or("missing delta result")?.map_err(|e| e.into())
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    if packed_mode {
+                        total.prepare += t.elapsed().as_secs_f64() * 1000.0;
+                        packed_group(
+                            &pool,
+                            gpu.as_ref(),
+                            group,
+                            &payloads,
+                            profile,
+                            level,
+                            budget,
+                            &mut total,
+                            &mut packed,
+                            frame_size,
+                        )?;
+                        continue;
+                    }
                     let mut parts = Vec::new();
                     let mut spans = Vec::new();
                     for (payload, _) in &payloads {
@@ -486,13 +649,50 @@ mod experiment {
                     total.encode += m.encode_ms;
                     total.decode += m.decode_ms;
                     let t = Instant::now();
-                    for ((pair, (_, copied)), span) in group.iter().zip(&payloads).zip(spans) {
-                        let payload = m.parts[span.clone()].concat();
-                        let actual = if profile == "full" {
-                            payload
-                        } else {
-                            restore(&pair.base, &payload, pair.target.len())?
-                        };
+                    let decoded: Vec<_> = spans
+                        .iter()
+                        .map(|span| m.parts[span.clone()].concat())
+                        .collect();
+                    let actuals = if profile == "gpu-hash8-scatter" {
+                        let inputs: Vec<_> = group
+                            .iter()
+                            .zip(&decoded)
+                            .map(|(pair, payload)| {
+                                (pair.base.as_slice(), payload.as_slice(), pair.target.len())
+                            })
+                            .collect();
+                        anchors.restore_batch(&inputs)?
+                    } else if profile == "full" {
+                        decoded
+                    } else {
+                        let mut jobs: Vec<_> = group
+                            .iter()
+                            .zip(&decoded)
+                            .map(|(pair, payload)| (pair, payload, None))
+                            .collect();
+                        pool.for_each(&mut jobs, |(pair, payload, out)| {
+                            *out = Some(
+                                if matches!(
+                                    profile,
+                                    "gpu-hash4-compact" | "gpu-hash4-short" | "gpu-hash4-patch"
+                                ) {
+                                    super::compact::restore(&pair.base, payload, pair.target.len())
+                                } else {
+                                    restore(&pair.base, payload, pair.target.len())
+                                }
+                                .map_err(|e| e.to_string()),
+                            );
+                        });
+                        jobs.into_iter()
+                            .map(|(_, _, out)| {
+                                out.ok_or("missing restore result")?.map_err(|e| e.into())
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    total.restore += t.elapsed().as_secs_f64() * 1000.0;
+                    for (((pair, (_, copied)), span), actual) in
+                        group.iter().zip(&payloads).zip(spans).zip(actuals)
+                    {
                         if actual != pair.target {
                             return Err("corpus restore mismatch".into());
                         }
@@ -506,7 +706,38 @@ mod experiment {
                         total.wins += usize::from(stored < pair.existing);
                         total.jobs += 1;
                     }
-                    total.restore += t.elapsed().as_secs_f64() * 1000.0;
+                }
+                if packed_mode {
+                    packed.read_bytes.sort_unstable();
+                    let p50 = packed
+                        .read_bytes
+                        .get(packed.read_bytes.len() / 2)
+                        .copied()
+                        .unwrap_or(0);
+                    let p95 = packed
+                        .read_bytes
+                        .get(packed.read_bytes.len() * 95 / 100)
+                        .copied()
+                        .unwrap_or(0);
+                    println!(
+                        "{backend},{level},{budget},{workers},{profile},{round},{frame_size},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3}",
+                        total.jobs,
+                        batches.len(),
+                        total.raw,
+                        total.existing,
+                        total.copied,
+                        total.stored,
+                        packed.frames,
+                        packed.payload,
+                        p50,
+                        p95,
+                        packed.read_bytes.iter().sum::<usize>(),
+                        total.prepare,
+                        total.encode,
+                        total.decode,
+                        total.restore
+                    );
+                    continue;
                 }
                 println!(
                     "{backend},{level},{budget},{workers},{profile},{round},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3}",
@@ -529,8 +760,10 @@ mod experiment {
     }
 
     pub fn run() -> Result<()> {
-        if std::env::args().nth(1).as_deref() == Some("--batch") {
-            return run_corpus();
+        match std::env::args().nth(1).as_deref() {
+            Some("--batch") => return run_corpus(false),
+            Some("--packed") => return run_corpus(true),
+            _ => {}
         }
         let mut args = std::env::args().skip(1);
         let base = fs::read(args.next().ok_or("base path")?)?;

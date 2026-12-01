@@ -1,0 +1,25 @@
+corpus pairs=68 init_ms=406.386
+restore_batch input=19679769 output=10898511 tasks=78539 pack_ms=5.171 upload_ms=7.234 kernel_ms=3.387 download_ms=6.977
+restore_batch input=17921421 output=10476568 tasks=61362 pack_ms=14.651 upload_ms=6.739 kernel_ms=2.380 download_ms=3.363
+restore_batch input=15394494 output=8918389 tasks=50928 pack_ms=3.157 upload_ms=5.788 kernel_ms=2.500 download_ms=7.112
+restore_batch input=15279188 output=8571455 tasks=48495 pack_ms=5.374 upload_ms=5.792 kernel_ms=2.112 download_ms=5.430
+restore_batch input=19515608 output=10363050 tasks=52592 pack_ms=16.613 upload_ms=7.045 kernel_ms=2.390 download_ms=3.317
+restore_batch input=9321492 output=6251401 tasks=61206 pack_ms=2.139 upload_ms=3.754 kernel_ms=1.456 download_ms=2.144
+restore_batch input=11245387 output=6751575 tasks=46765 pack_ms=2.381 upload_ms=4.217 kernel_ms=1.191 download_ms=2.263
+restore_batch input=12708056 output=6894935 tasks=41857 pack_ms=2.744 upload_ms=8.529 kernel_ms=2.111 download_ms=2.263
+restore_batch input=19685334 output=10898511 tasks=78379 pack_ms=5.231 upload_ms=6.992 kernel_ms=3.605 download_ms=4.903
+restore_batch input=17921537 output=10476568 tasks=61378 pack_ms=4.282 upload_ms=6.928 kernel_ms=2.387 download_ms=5.636
+restore_batch input=15392989 output=8918389 tasks=50944 pack_ms=3.868 upload_ms=5.863 kernel_ms=2.213 download_ms=6.013
+restore_batch input=15280672 output=8571455 tasks=48404 pack_ms=4.593 upload_ms=6.128 kernel_ms=2.268 download_ms=4.405
+restore_batch input=19517651 output=10363050 tasks=52532 pack_ms=14.149 upload_ms=6.937 kernel_ms=2.383 download_ms=3.311
+restore_batch input=9321127 output=6251401 tasks=61217 pack_ms=2.047 upload_ms=3.556 kernel_ms=1.455 download_ms=2.099
+restore_batch input=11243790 output=6751575 tasks=46847 pack_ms=2.265 upload_ms=4.243 kernel_ms=1.230 download_ms=2.205
+restore_batch input=12708604 output=6894935 tasks=41857 pack_ms=2.827 upload_ms=5.111 kernel_ms=1.870 download_ms=2.275
+restore_batch input=19688795 output=10898511 tasks=78208 pack_ms=7.402 upload_ms=7.193 kernel_ms=3.387 download_ms=5.673
+restore_batch input=17924228 output=10476568 tasks=61439 pack_ms=5.525 upload_ms=7.431 kernel_ms=2.388 download_ms=6.364
+restore_batch input=15391919 output=8918389 tasks=51041 pack_ms=3.991 upload_ms=5.667 kernel_ms=2.245 download_ms=5.229
+restore_batch input=15283355 output=8571455 tasks=48271 pack_ms=4.468 upload_ms=5.635 kernel_ms=2.104 download_ms=4.888
+restore_batch input=19515673 output=10363050 tasks=52598 pack_ms=18.399 upload_ms=7.868 kernel_ms=2.500 download_ms=3.325
+restore_batch input=9320736 output=6251401 tasks=61164 pack_ms=3.840 upload_ms=3.681 kernel_ms=1.478 download_ms=2.128
+restore_batch input=11244763 output=6751575 tasks=46812 pack_ms=2.056 upload_ms=4.206 kernel_ms=1.234 download_ms=2.275
+restore_batch input=12711034 output=6894935 tasks=41745 pack_ms=2.374 upload_ms=4.962 kernel_ms=1.852 download_ms=2.211

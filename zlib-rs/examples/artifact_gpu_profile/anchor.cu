@@ -120,3 +120,15 @@ extern "C" __global__ void query_batch(const unsigned char* base, const unsigned
     query_position(base+job[0],job[1],target+job[2],job[3],table+job[4],job[5],bits,
                    output+job[6],tasks[2*blockIdx.x+1]+threadIdx.x);
 }
+
+// Jobs are flattened (source byte offset, output byte offset, length).
+// Each output range is disjoint, all source ranges were validated on host.
+extern "C" __global__ void restore_batch(const unsigned char* input,
+                                         const u32* tasks, unsigned char* output) {
+    const u32* task=tasks+3*blockIdx.x;
+    const unsigned char* source=input+task[0];
+    unsigned char* dest=output+task[1];
+    const u32 size=task[2];
+    for (u32 pos=threadIdx.x;pos<size;pos+=blockDim.x)
+        dest[pos]=source[pos];
+}
