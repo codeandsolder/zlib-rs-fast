@@ -12,6 +12,29 @@ const D2H: i32 = 2;
 const BATCH: usize = 24 * 1024 * 1024;
 const MAX_TEMP: usize = 1536 * 1024 * 1024;
 
+// Linux process CPU clock includes CUDA driver helper threads and excludes
+// time spent asleep. Validation against the reference decoder is measured
+// outside the codec boundaries.
+#[repr(C)]
+struct ProcessTimespec {
+    seconds: i64,
+    nanos: i64,
+}
+unsafe extern "C" {
+    fn clock_gettime(clock: i32, time: *mut ProcessTimespec) -> i32;
+}
+fn cpu_ms() -> Result<f64> {
+    let mut time = ProcessTimespec {
+        seconds: 0,
+        nanos: 0,
+    };
+    // SAFETY: Linux CLOCK_PROCESS_CPUTIME_ID and a valid writable timespec.
+    if unsafe { clock_gettime(2, &mut time) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(time.seconds as f64 * 1000.0 + time.nanos as f64 / 1e6)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ZstdCompress {
@@ -66,12 +89,19 @@ fn check(status: i32, operation: &str) -> Result<()> {
     }
 }
 impl Cuda {
-    fn new() -> Result<Self> {
+    fn new(blocking: bool) -> Result<Self> {
         // SAFETY: CUDA 13 runtime stable signatures, library retained.
         unsafe {
             let lib = Library::new("libcudart.so.13")?;
             let set: libloading::Symbol<unsafe extern "C" fn(i32) -> i32> =
                 lib.get(b"cudaSetDevice\0")?;
+            if blocking {
+                let flags: libloading::Symbol<unsafe extern "C" fn(u32) -> i32> =
+                    lib.get(b"cudaSetDeviceFlags\0")?;
+                // cudaDeviceScheduleBlockingSync: let the host sleep while
+                // the device executes instead of burning a compiler core.
+                check(flags(4), "cudaSetDeviceFlags(blocking)")?;
+            }
             check(set(0), "cudaSetDevice")?;
             let malloc = *lib.get(b"cudaMalloc\0")?;
             let free = *lib.get(b"cudaFree\0")?;
@@ -199,6 +229,8 @@ impl<'a, C: Copy, D: Copy> Codec<'a, C, D> {
         }
     }
     fn measure(&self, cuda: &Cuda, parts: &[&[u8]], zstd: Option<&Library>) -> Result<Measure> {
+        let cpu_start = cpu_ms()?;
+        let prep_start = Instant::now();
         let count = parts.len();
         let size = parts.iter().map(|p| p.len()).max().ok_or("empty batch")?;
         let raw: usize = parts.iter().map(|p| p.len()).sum();
@@ -241,6 +273,7 @@ impl<'a, C: Copy, D: Copy> Codec<'a, C, D> {
         for (i, p) in parts.iter().enumerate() {
             host[i * in_stride..i * in_stride + p.len()].copy_from_slice(p);
         }
+        let preparation = prep_start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
         let input = cuda.upload(&host)?;
         let output = cuda.alloc(count * out_stride)?;
@@ -288,7 +321,13 @@ impl<'a, C: Copy, D: Copy> Codec<'a, C, D> {
         // PCIe accounting); each frame's logical bytes alone are stored.
         let compressed = output.read::<u8>(count * out_stride)?;
         let encode_cold = start.elapsed().as_secs_f64() * 1000.0;
-        let stored = output_lengths.iter().sum::<usize>() + 8 * count;
+        let encode_cpu = cpu_ms()? - cpu_start;
+        let stored = output_lengths
+            .iter()
+            .zip(&sizes)
+            .map(|(encoded, raw)| (*encoded).min(*raw))
+            .sum::<usize>()
+            + 8 * count;
         if let Some(zstd) = zstd {
             // SAFETY: libzstd stable C ABI; each output slice valid and exact
             // lengths supplied; cross-check independent standard frame decoder.
@@ -308,45 +347,93 @@ impl<'a, C: Copy, D: Copy> Codec<'a, C, D> {
                 }
             }
         }
-        let start = Instant::now();
-        // Re-upload compressed slots to model a cache read rather than reuse
-        // of the compressor's already resident buffers.
-        output.write(&compressed)?;
-        let t = Instant::now();
-        // SAFETY: data was compressed successfully by the same codec, sizes
-        // validated, output buffers have the exact expected capacity.
-        unsafe {
-            check(
-                (self.decompress)(
-                    output_ptrs.p(),
-                    output_sizes.p(),
-                    input_sizes.p(),
-                    actual.p(),
-                    count,
-                    temp.p(),
-                    dtemp,
-                    restored_ptrs.p(),
-                    self.d,
-                    statuses.p(),
-                    std::ptr::null_mut(),
-                ),
-                "nvCOMP decompress",
-            )?;
-        }
-        cuda.sync()?;
-        let decode_kernel = t.elapsed().as_secs_f64() * 1000.0;
-        let lengths = actual.read::<usize>(count)?;
-        let status = statuses.read::<i32>(count)?;
-        let decoded = restored.read::<u8>(count * in_stride)?;
-        let decode_cold = start.elapsed().as_secs_f64() * 1000.0;
-        if lengths != sizes || status.iter().any(|s| *s != 0) {
-            return Err(format!("decode failure statuses={status:?}").into());
-        }
-        for (i, p) in parts.iter().enumerate() {
-            if decoded[i * in_stride..i * in_stride + p.len()] != **p {
-                return Err("GPU roundtrip mismatch".into());
+        let decode_frames =
+            |compressed: &[u8], output_lengths: &[usize]| -> Result<(f64, f64, f64)> {
+                let cpu_start = cpu_ms()?;
+                let start = Instant::now();
+                // The receiver needs both compressed contents and frame lengths.
+                output.write(compressed)?;
+                output_sizes.write(output_lengths)?;
+                let t = Instant::now();
+                // SAFETY: generated frames, checked sizes, disjoint output
+                // allocations of exactly the declared decompressed lengths.
+                unsafe {
+                    check(
+                        (self.decompress)(
+                            output_ptrs.p(),
+                            output_sizes.p(),
+                            input_sizes.p(),
+                            actual.p(),
+                            count,
+                            temp.p(),
+                            dtemp,
+                            restored_ptrs.p(),
+                            self.d,
+                            statuses.p(),
+                            std::ptr::null_mut(),
+                        ),
+                        "nvCOMP decompress",
+                    )?;
+                }
+                cuda.sync()?;
+                let kernel = t.elapsed().as_secs_f64() * 1000.0;
+                let lengths = actual.read::<usize>(count)?;
+                let status = statuses.read::<i32>(count)?;
+                let decoded = restored.read::<u8>(count * in_stride)?;
+                let wall = start.elapsed().as_secs_f64() * 1000.0;
+                let cpu = cpu_ms()? - cpu_start;
+                if lengths != sizes || status.iter().any(|s| *s != 0) {
+                    return Err(format!("decode failure statuses={status:?}").into());
+                }
+                for (i, p) in parts.iter().enumerate() {
+                    if decoded[i * in_stride..i * in_stride + p.len()] != **p {
+                        return Err("GPU roundtrip mismatch".into());
+                    }
+                }
+                Ok((kernel, wall, cpu))
+            };
+        let (decode_kernel, decode_cold, decode_cpu) = decode_frames(&compressed, &output_lengths)?;
+        // The sender may be a CPU-only host. Test the GPU decoder against
+        // actual standard Zstd L1 frames too, excluding CPU generation.
+        let (cpu_decode_kernel, cpu_decode_cold, cpu_decode_cpu) = if let Some(zstd) = zstd {
+            let mut cpu_frames = vec![0u8; count * out_stride];
+            let mut lengths = Vec::with_capacity(count);
+            // SAFETY: libzstd C ABI, source and destination ranges valid.
+            unsafe {
+                let compress: libloading::Symbol<
+                    unsafe extern "C" fn(*mut u8, usize, *const u8, usize, i32) -> usize,
+                > = zstd.get(b"ZSTD_compress\0")?;
+                let is_error: libloading::Symbol<unsafe extern "C" fn(usize) -> u32> =
+                    zstd.get(b"ZSTD_isError\0")?;
+                for (i, part) in parts.iter().enumerate() {
+                    let slot = &mut cpu_frames[i * out_stride..(i + 1) * out_stride];
+                    let n = compress(slot.as_mut_ptr(), slot.len(), part.as_ptr(), part.len(), 1);
+                    if is_error(n) != 0 || n > slot.len() {
+                        return Err("CPU frame exceeds GPU slot".into());
+                    }
+                    lengths.push(n);
+                }
             }
-        }
+            decode_frames(&cpu_frames, &lengths)?
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        // Count CUDA release overhead separately, not reference-validation CPU.
+        let cleanup_start = cpu_ms()?;
+        drop((
+            statuses,
+            actual,
+            output_sizes,
+            input_sizes,
+            restored_ptrs,
+            output_ptrs,
+            input_ptrs,
+            temp,
+            restored,
+            output,
+            input,
+        ));
+        let cleanup_cpu = cpu_ms()? - cleanup_start;
         Ok(Measure {
             stored,
             raw,
@@ -355,6 +442,13 @@ impl<'a, C: Copy, D: Copy> Codec<'a, C, D> {
             encode_cold,
             decode_kernel,
             decode_cold,
+            preparation,
+            encode_cpu,
+            decode_cpu,
+            cpu_decode_kernel,
+            cpu_decode_cold,
+            cpu_decode_cpu,
+            cleanup_cpu,
             scratch,
         })
     }
@@ -368,6 +462,13 @@ struct Measure {
     encode_cold: f64,
     decode_kernel: f64,
     decode_cold: f64,
+    preparation: f64,
+    encode_cpu: f64,
+    decode_cpu: f64,
+    cpu_decode_kernel: f64,
+    cpu_decode_cold: f64,
+    cpu_decode_cpu: f64,
+    cleanup_cpu: f64,
     scratch: usize,
 }
 impl Measure {
@@ -379,6 +480,13 @@ impl Measure {
         self.encode_cold += x.encode_cold;
         self.decode_kernel += x.decode_kernel;
         self.decode_cold += x.decode_cold;
+        self.preparation += x.preparation;
+        self.encode_cpu += x.encode_cpu;
+        self.decode_cpu += x.decode_cpu;
+        self.cpu_decode_kernel += x.cpu_decode_kernel;
+        self.cpu_decode_cold += x.cpu_decode_cold;
+        self.cpu_decode_cpu += x.cpu_decode_cpu;
+        self.cleanup_cpu += x.cleanup_cpu;
         self.scratch = self.scratch.max(x.scratch);
     }
 }
@@ -387,13 +495,14 @@ fn run<C: Copy, D: Copy>(
     cuda: &Cuda,
     parts: &[&[u8]],
     zstd: Option<&Library>,
+    max_frames: usize,
 ) -> Result<Measure> {
     let mut total = Measure::default();
     let mut start = 0;
     while start < parts.len() {
         let mut end = start;
         let mut sum = 0;
-        while end < parts.len() && sum + parts[end].len() <= BATCH {
+        while end < parts.len() && end - start < max_frames && sum + parts[end].len() <= BATCH {
             sum += parts[end].len();
             end += 1;
         }
@@ -415,6 +524,11 @@ fn main() -> Result<()> {
         .next()
         .unwrap_or_else(|| "zstd,gdeflate1,gdeflate4,deflate1,deflate4".into());
     let packing = args.next().unwrap_or_else(|| "independent".into());
+    let max_frames: usize = args.next().map_or(Ok(usize::MAX), |s| s.parse())?;
+    let sync_mode = args.next().unwrap_or_else(|| "blocking".into());
+    if max_frames == 0 || !matches!(sync_mode.as_str(), "blocking" | "auto") {
+        return Err("invalid max_frames/sync mode".into());
+    }
     if !matches!(chunk, 16384 | 65536 | 262144 | 1048576) || rounds == 0 {
         return Err("unsupported chunk/rounds".into());
     }
@@ -445,7 +559,7 @@ fn main() -> Result<()> {
     } else {
         data.iter().flat_map(|bytes| bytes.chunks(chunk)).collect()
     };
-    let cuda = Cuda::new()?;
+    let cuda = Cuda::new(sync_mode == "blocking")?;
     // SAFETY: explicitly selected vendor library, retained through measurements.
     let lib = unsafe { Library::new(libpath)? };
     let zstd = unsafe { Library::new("libzstd.so.1")? };
@@ -459,13 +573,13 @@ fn main() -> Result<()> {
         reserved: [0; 56],
     };
     println!(
-        "profile,packing,chunk,round,blobs,frames,raw_bytes,stored_bytes,encode_kernel_ms,encode_cold_ms,decode_kernel_ms,decode_cold_ms,peak_scratch_bytes"
+        "profile,packing,chunk,round,blobs,frames,raw_bytes,stored_bytes,encode_kernel_ms,encode_cold_ms,decode_kernel_ms,decode_cold_ms,peak_scratch_bytes,max_frames,sync_mode,prepare_ms,encode_cpu_ms,decode_cpu_ms,cpu_frame_decode_kernel_ms,cpu_frame_decode_cold_ms,cpu_frame_decode_cpu_ms,cleanup_cpu_ms"
     );
     for round in 0..rounds {
         for profile in profiles.split(',') {
             let m = if profile == "zstd" {
                 let codec = Codec::new(&lib, "Zstd", ZstdCompress { reserved: [0; 64] }, decode)?;
-                run(&codec, &cuda, &parts, Some(&zstd))?
+                run(&codec, &cuda, &parts, Some(&zstd), max_frames)?
             } else if let Some(level) = profile.strip_prefix("gdeflate") {
                 let codec = Codec::new(
                     &lib,
@@ -476,7 +590,7 @@ fn main() -> Result<()> {
                     },
                     decode,
                 )?;
-                run(&codec, &cuda, &parts, None)?
+                run(&codec, &cuda, &parts, None, max_frames)?
             } else if let Some(level) = profile.strip_prefix("deflate") {
                 let codec = Codec::new(
                     &lib,
@@ -487,20 +601,27 @@ fn main() -> Result<()> {
                     },
                     deflate_decode,
                 )?;
-                run(&codec, &cuda, &parts, None)?
+                run(&codec, &cuda, &parts, None, max_frames)?
             } else {
                 return Err("unknown codec".into());
             };
             println!(
-                "{profile},{packing},{chunk},{round},{blobs},{},{},{},{:.3},{:.3},{:.3},{:.3},{}",
+                "{profile},{packing},{chunk},{round},{blobs},{},{},{},{:.3},{:.3},{:.3},{:.3},{},{max_frames},{sync_mode},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
                 m.frames,
                 m.raw,
-                m.stored,
+                m.stored + 32 * blobs,
                 m.encode_kernel,
                 m.encode_cold,
                 m.decode_kernel,
                 m.decode_cold,
-                m.scratch
+                m.scratch,
+                m.preparation,
+                m.encode_cpu,
+                m.decode_cpu,
+                m.cpu_decode_kernel,
+                m.cpu_decode_cold,
+                m.cpu_decode_cpu,
+                m.cleanup_cpu
             );
         }
     }
