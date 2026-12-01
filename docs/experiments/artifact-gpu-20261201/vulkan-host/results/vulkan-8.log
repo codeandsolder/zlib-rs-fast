@@ -1,0 +1,7 @@
+GPU AMD Radeon Graphics (RADV RENOIR), min import alignment 4096, buffer import flags IMPORTABLE
+imported buffer memory type 5, flags HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, bytes 8388608
+imported buffer memory type 5, flags HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, bytes 8388608
+verified 146139781 bytes in 18 dispatches (imported)
+mapped buffer memory type 5, flags HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, bytes 8388608
+mapped buffer memory type 5, flags HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, bytes 8388608
+verified 146139781 bytes in 18 dispatches (mapped)
