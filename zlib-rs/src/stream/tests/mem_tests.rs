@@ -143,7 +143,57 @@ fn test_error_message() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("expected an error")?;
 
     assert_eq!(err.message(), Some("invalid stored block lengths"));
+    assert_eq!(
+        std::error::Error::source(&err)
+            .and_then(|source| source.downcast_ref::<crate::InflateError>()),
+        Some(&crate::InflateError::DataError),
+    );
 
+    Ok(())
+}
+
+#[test]
+fn compression_errors_retain_native_source() -> Result<(), Box<dyn std::error::Error>> {
+    let mut compressor = Compress::new(Compression::new(u32::MAX), true);
+    let mut output = [0; 128];
+    let error = compressor
+        .compress(b"input", &mut output, FlushCompress::Finish)
+        .err()
+        .ok_or("expected invalid compression configuration")?;
+    assert_eq!(
+        std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<crate::DeflateError>()),
+        Some(&crate::DeflateError::InvalidStream),
+    );
+    let error = std::io::Error::from(error);
+    let source = error
+        .get_ref()
+        .and_then(std::error::Error::source)
+        .and_then(|source| source.downcast_ref::<crate::DeflateError>());
+    assert_eq!(source, Some(&crate::DeflateError::InvalidStream));
+    Ok(())
+}
+
+#[test]
+fn dictionary_errors_retain_checksum_in_native_source() -> Result<(), Box<dyn std::error::Error>> {
+    let mut compressor = Compress::new(Compression::default(), true);
+    let dictionary = b"dictionary";
+    let checksum = compressor.set_dictionary(dictionary)?;
+    let mut compressed = Vec::with_capacity(128);
+    compressor.compress_vec(b"dictionary input", &mut compressed, FlushCompress::Finish)?;
+
+    let mut decompressor = Decompress::new(true);
+    let mut output = [0; 128];
+    let error = decompressor
+        .decompress(&compressed, &mut output, FlushDecompress::Finish)
+        .err()
+        .ok_or("expected dictionary request")?;
+    assert_eq!(error.needs_dictionary(), Some(checksum));
+    assert_eq!(
+        std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<crate::InflateError>()),
+        Some(&crate::InflateError::NeedDict { dict_id: checksum }),
+    );
     Ok(())
 }
 

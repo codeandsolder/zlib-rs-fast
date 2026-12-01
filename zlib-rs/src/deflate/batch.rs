@@ -330,6 +330,14 @@ fn compress_resident_job(
             ) {
                 Ok((bytes, code)) => {
                     let written = bytes.len();
+                    if written > output.len() {
+                        return (
+                            0,
+                            Err(GpuMatchError(
+                                "resident CUDA output exceeds destination".into(),
+                            )),
+                        );
+                    }
                     core::ptr::copy_nonoverlapping(bytes.as_ptr(), output.byte_ptr(), written);
                     (written, Ok(BatchCompressResult { written, code }))
                 }

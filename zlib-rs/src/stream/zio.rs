@@ -17,7 +17,7 @@ pub struct Writer<W: Write, D: Ops> {
 }
 
 pub trait Ops {
-    type Error: Into<io::Error>;
+    type Error: Into<io::Error> + core::error::Error + Send + Sync + 'static;
     type Flush: Flush;
     /// Whether running out of input before `Status::StreamEnd` means the
     /// stream is incomplete, as is the case for decompression.
@@ -194,12 +194,7 @@ where
             }
             Ok(Status::Ok | Status::BufError | Status::StreamEnd) => return Ok(read),
 
-            Err(..) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "corrupt deflate stream",
-                ))
-            }
+            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
         }
     }
 }
@@ -320,10 +315,7 @@ impl<W: Write, D: Ops> Writer<W, D> {
                 Ok(st) => match st {
                     Status::Ok | Status::BufError | Status::StreamEnd => Ok((written, st)),
                 },
-                Err(..) => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "corrupt deflate stream",
-                )),
+                Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
             };
         }
     }

@@ -1,4 +1,4 @@
-use core::{ffi::c_uint, mem::MaybeUninit};
+use core::{ffi::c_uint, fmt, mem::MaybeUninit};
 
 use crate::deflate::DeflateConfig;
 use crate::inflate::InflateConfig;
@@ -81,6 +81,17 @@ impl InflateError {
     }
 }
 
+impl fmt::Display for InflateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NeedDict { dict_id } => write!(f, "need dictionary (Adler-32 {dict_id:08x})"),
+            _ => f.write_str(self.as_str()),
+        }
+    }
+}
+
+impl core::error::Error for InflateError {}
+
 // Both owned streams expose the same progress and error contract.
 macro_rules! stream_accessors {
     () => {
@@ -112,12 +123,34 @@ macro_rules! stream_accessors {
     };
 }
 
+// A caller-owned buffer must never remain attached to the persistent ABI
+// stream, including when a codec operation unwinds.
+struct BufferAttachment<'a, S> {
+    stream: &'a mut S,
+    detach: fn(&mut S),
+}
+
+impl<S> Drop for BufferAttachment<'_, S> {
+    fn drop(&mut self) {
+        (self.detach)(self.stream);
+    }
+}
+
 // Both high-level streams use the exact zlib ABI input/output cursor fields.
 // Centralizing the attachment/detachment is a correctness invariant: no caller
 // buffer pointer may survive the end of any compress/decompress operation.
 macro_rules! with_stream_buffers {
     ($stream:ident, $input:expr, $output:expr, $operation:expr) => {{
-        let stream = &mut *$stream;
+        let attachment = BufferAttachment {
+            stream: &mut *$stream,
+            detach: |stream| {
+                stream.next_in = core::ptr::null_mut();
+                stream.next_out = core::ptr::null_mut();
+                stream.avail_in = 0;
+                stream.avail_out = 0;
+            },
+        };
+        let stream = &mut *attachment.stream;
         // ABI avail is a u32, even when a caller passes a larger slice.
         stream.avail_in = abi_avail($input.len());
         stream.avail_out = abi_avail($output.len());
@@ -127,14 +160,11 @@ macro_rules! with_stream_buffers {
 
         let initial_in = stream.avail_in;
         let initial_out = stream.avail_out;
-        let result = ($operation)(stream);
+        let result = ($operation)(&mut *stream);
 
         let consumed = transferred(initial_in, stream.avail_in);
         let produced = transferred(initial_out, stream.avail_out);
-        stream.next_in = core::ptr::null_mut();
-        stream.next_out = core::ptr::null_mut();
-        stream.avail_in = 0;
-        stream.avail_out = 0;
+        drop(attachment);
 
         (result, consumed, produced)
     }};
@@ -353,19 +383,26 @@ impl DeflateError {
     }
 }
 
-impl From<ReturnCode> for Result<Status, DeflateError> {
-    fn from(value: ReturnCode) -> Self {
-        match value {
-            ReturnCode::Ok => Ok(Status::Ok),
-            ReturnCode::StreamEnd => Ok(Status::StreamEnd),
-            ReturnCode::NeedDict => unreachable!("compression does not use dictionary"),
-            ReturnCode::ErrNo => unreachable!("the rust API does not use files"),
-            ReturnCode::StreamError => Err(DeflateError::InvalidStream),
-            ReturnCode::DataError => Err(DeflateError::InvalidData),
-            ReturnCode::MemError => Err(DeflateError::OutOfMemory),
-            ReturnCode::BufError => Ok(Status::BufError),
-            ReturnCode::VersionError => unreachable!("the rust API does not use the version"),
-        }
+impl fmt::Display for DeflateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl core::error::Error for DeflateError {}
+
+// Translate the native compression operation, not arbitrary public ABI conversions.
+fn deflate_status(value: ReturnCode) -> Result<Status, DeflateError> {
+    match value {
+        ReturnCode::Ok => Ok(Status::Ok),
+        ReturnCode::StreamEnd => Ok(Status::StreamEnd),
+        ReturnCode::BufError => Ok(Status::BufError),
+        ReturnCode::DataError => Err(DeflateError::InvalidData),
+        ReturnCode::MemError => Err(DeflateError::OutOfMemory),
+        ReturnCode::StreamError
+        | ReturnCode::NeedDict
+        | ReturnCode::ErrNo
+        | ReturnCode::VersionError => Err(DeflateError::InvalidStream),
     }
 }
 
@@ -486,7 +523,7 @@ impl Deflate {
     ) -> Result<Status, DeflateError> {
         let inner = self.inner.as_mut().map_err(|error| *error)?;
         let (ret, consumed, produced) = with_stream_buffers!(inner, input, output, |stream| {
-            Result::<Status, DeflateError>::from(crate::deflate::deflate(stream, flush))
+            deflate_status(crate::deflate::deflate(stream, flush))
         });
 
         let (Some(consumed), Some(produced)) = (consumed, produced) else {
@@ -550,6 +587,52 @@ impl Deflate {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "std")]
+    #[test]
+    fn caller_buffers_detach_during_unwind() -> Result<(), DeflateError> {
+        let mut deflate = Deflate::new(6, true, 15);
+        let inner = deflate.inner.as_mut().map_err(|error| *error)?;
+        let mut output = [0; 64];
+        let input = b"data";
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: ((), _, _) = with_stream_buffers!(
+                inner,
+                input,
+                output.as_mut_slice(),
+                |stream: &mut crate::deflate::DeflateStream<'_>| {
+                    assert!(stream.next_in.is_null(), "injected operation failure");
+                }
+            );
+        }));
+        assert!(result.is_err());
+        assert!(inner.next_in.is_null());
+        assert!(inner.next_out.is_null());
+        assert_eq!(inner.avail_in, 0);
+        assert_eq!(inner.avail_out, 0);
+        assert_eq!(
+            deflate.compress(input, &mut output, DeflateFlush::Finish),
+            Ok(Status::StreamEnd)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deflate_status_covers_every_abi_return_code() {
+        for (code, expected) in [
+            (ReturnCode::Ok, Ok(Status::Ok)),
+            (ReturnCode::StreamEnd, Ok(Status::StreamEnd)),
+            (ReturnCode::BufError, Ok(Status::BufError)),
+            (ReturnCode::DataError, Err(DeflateError::InvalidData)),
+            (ReturnCode::MemError, Err(DeflateError::OutOfMemory)),
+            (ReturnCode::StreamError, Err(DeflateError::InvalidStream)),
+            (ReturnCode::NeedDict, Err(DeflateError::InvalidStream)),
+            (ReturnCode::ErrNo, Err(DeflateError::InvalidStream)),
+            (ReturnCode::VersionError, Err(DeflateError::InvalidStream)),
+        ] {
+            assert_eq!(deflate_status(code), expected);
+        }
+    }
+
     #[test]
     fn invalid_streams_report_initialization_errors_without_panicking() {
         let mut inflate = Inflate::new(false, 0);

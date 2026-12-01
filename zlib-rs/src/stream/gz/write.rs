@@ -48,6 +48,8 @@ pub struct GzEncoder<W: Write> {
     crc: Crc,
     crc_bytes_written: usize,
     header: Vec<u8>,
+    header_pos: usize,
+    finishing: bool,
 }
 
 pub fn gz_encoder<W: Write>(header: Vec<u8>, w: W, lvl: Compression) -> GzEncoder<W> {
@@ -56,6 +58,8 @@ pub fn gz_encoder<W: Write>(header: Vec<u8>, w: W, lvl: Compression) -> GzEncode
         crc: Crc::new(),
         header,
         crc_bytes_written: 0,
+        header_pos: 0,
+        finishing: false,
     }
 }
 
@@ -96,20 +100,16 @@ impl<W: Write> GzEncoder<W> {
 
     /// Attempt to finish this output stream, writing out final chunks of data.
     ///
-    /// Note that this function can only be used once data has finished being
-    /// written to the output stream. After this function is called then further
-    /// calls to `write` may result in a panic.
-    ///
-    /// # Panics
-    ///
-    /// Attempts to write data to this stream may result in a panic after this
-    /// function is called.
+    /// Once finishing starts, nonempty writes return `BrokenPipe`.
+    /// If an underlying write fails, retry this method or `flush` to resume
+    /// emitting the same stream without duplicating its header or footer.
     ///
     /// # Errors
     ///
     /// This function will perform I/O to complete this stream, and any I/O
     /// errors which occur will be returned from this function.
     pub fn try_finish(&mut self) -> io::Result<()> {
+        self.finishing = true;
         self.write_header()?;
         self.inner.finish()?;
 
@@ -141,17 +141,25 @@ impl<W: Write> GzEncoder<W> {
     }
 
     fn write_header(&mut self) -> io::Result<()> {
-        while !self.header.is_empty() {
-            let n = write_nonzero(self.inner.get_mut(), &self.header)?;
-            self.header.drain(..n);
+        while self.header_pos < self.header.len() {
+            let n = write_nonzero(self.inner.get_mut(), &self.header[self.header_pos..])?;
+            self.header_pos += n;
         }
+        self.header.clear();
+        self.header_pos = 0;
         Ok(())
     }
 }
 
 impl<W: Write> Write for GzEncoder<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        assert_eq!(self.crc_bytes_written, 0);
+        if self.finishing {
+            return if buf.is_empty() {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::BrokenPipe.into())
+            };
+        }
         self.write_header()?;
         let n = self.inner.write(buf)?;
         self.crc.update(&buf[..n]);
@@ -159,7 +167,10 @@ impl<W: Write> Write for GzEncoder<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        assert_eq!(self.crc_bytes_written, 0);
+        if self.finishing {
+            self.try_finish()?;
+            return self.inner.get_mut().flush();
+        }
         self.write_header()?;
         self.inner.flush()
     }

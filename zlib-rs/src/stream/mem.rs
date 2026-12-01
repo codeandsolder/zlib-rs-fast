@@ -4,9 +4,9 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::mem::MaybeUninit;
 
-use super::codec::{self, Deflate, ErrorMessage, Inflate};
+use super::codec::{self, Deflate, Inflate};
 use crate::stream::Compression;
-use crate::Status;
+use crate::{DeflateError, InflateError, Status};
 
 /// Raw in-memory compression stream for blocks of data.
 ///
@@ -111,17 +111,12 @@ pub enum FlushDecompress {
     Finish = codec::MZ_FINISH,
 }
 
-/// The inner state for an error when decompressing
+/// Failure to decompress input, including invalid data, stream state, and allocation errors.
 #[derive(Clone, Debug)]
-pub(super) enum DecompressErrorInner {
-    General { msg: ErrorMessage },
-    NeedsDictionary(u32),
+pub struct DecompressError {
+    pub(super) source: InflateError,
+    pub(super) msg: Option<&'static str>,
 }
-
-/// Error returned when a decompression object finds that the input stream of
-/// bytes was not a valid input stream of bytes.
-#[derive(Clone, Debug)]
-pub struct DecompressError(pub(super) DecompressErrorInner);
 
 impl DecompressError {
     /// Indicates whether decompression failed due to requiring a dictionary.
@@ -130,35 +125,27 @@ impl DecompressError {
     /// required.
     #[must_use = "The returned value conveys the requested stream state or configured adapter."]
     pub const fn needs_dictionary(&self) -> Option<u32> {
-        match self.0 {
-            DecompressErrorInner::NeedsDictionary(adler) => Some(adler),
-            DecompressErrorInner::General { .. } => None,
+        match self.source {
+            InflateError::NeedDict { dict_id } => Some(dict_id),
+            _ => None,
         }
     }
 }
 
-#[inline]
-pub(super) const fn decompress_failed<T>(msg: ErrorMessage) -> Result<T, DecompressError> {
-    Err(DecompressError(DecompressErrorInner::General { msg }))
-}
-
-#[inline]
-pub(super) const fn decompress_need_dict<T>(adler: u32) -> Result<T, DecompressError> {
-    Err(DecompressError(DecompressErrorInner::NeedsDictionary(
-        adler,
-    )))
-}
-
-/// Error returned when a compression object is used incorrectly or otherwise
-/// generates an error.
+/// Error returned by a compression operation.
 #[derive(Clone, Debug)]
-pub struct CompressError {
-    pub(super) msg: ErrorMessage,
-}
-
-#[inline]
-pub(super) const fn compress_failed<T>(msg: ErrorMessage) -> Result<T, CompressError> {
-    Err(CompressError { msg })
+pub enum CompressError {
+    /// A native codec failure, with optional implementation-specific detail.
+    Codec {
+        /// The underlying codec error.
+        source: DeflateError,
+        /// Additional detail provided by the codec.
+        message: Option<&'static str>,
+    },
+    /// Changing the compression level needs more output space.
+    InsufficientSpace,
+    /// Changing the compression level unexpectedly reported stream completion.
+    UnexpectedStreamEnd,
 }
 
 // Both codec directions expose exactly the same bounded-output contract.
@@ -430,16 +417,17 @@ impl Decompress {
     }
 }
 
-impl Error for DecompressError {}
+impl Error for DecompressError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 impl DecompressError {
     /// Retrieve the implementation's message about why the operation failed, if one exists.
     #[must_use = "The returned value conveys the requested stream state or configured adapter."]
     pub const fn message(&self) -> Option<&str> {
-        match &self.0 {
-            DecompressErrorInner::General { msg } => msg.get(),
-            DecompressErrorInner::NeedsDictionary { .. } => None,
-        }
+        self.msg
     }
 }
 
@@ -451,24 +439,31 @@ impl From<DecompressError> for io::Error {
 
 impl fmt::Display for DecompressError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let msg = match &self.0 {
-            DecompressErrorInner::General { msg } => msg.get(),
-            DecompressErrorInner::NeedsDictionary { .. } => Some("requires a dictionary"),
-        };
-        match msg {
+        match self.msg {
             Some(msg) => write!(f, "deflate decompression error: {msg}"),
-            None => write!(f, "deflate decompression error"),
+            None => write!(f, "deflate decompression error: {}", self.source),
         }
     }
 }
 
-impl Error for CompressError {}
+impl Error for CompressError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Codec { source, .. } => Some(source),
+            Self::InsufficientSpace | Self::UnexpectedStreamEnd => None,
+        }
+    }
+}
 
 impl CompressError {
     /// Retrieve the implementation's message about why the operation failed, if one exists.
     #[must_use = "The returned value conveys the requested stream state or configured adapter."]
     pub const fn message(&self) -> Option<&str> {
-        self.msg.get()
+        match self {
+            Self::Codec { message, .. } => *message,
+            Self::InsufficientSpace => Some("insufficient space"),
+            Self::UnexpectedStreamEnd => Some("unexpected stream end"),
+        }
     }
 }
 
@@ -480,9 +475,18 @@ impl From<CompressError> for io::Error {
 
 impl fmt::Display for CompressError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self.msg.get() {
-            Some(msg) => write!(f, "deflate compression error: {msg}"),
-            None => write!(f, "deflate compression error"),
+        match self {
+            Self::Codec {
+                source,
+                message: None,
+            } => write!(f, "deflate compression error: {source}"),
+            Self::Codec {
+                message: Some(msg), ..
+            } => write!(f, "deflate compression error: {msg}"),
+            Self::InsufficientSpace => f.write_str("deflate compression error: insufficient space"),
+            Self::UnexpectedStreamEnd => {
+                f.write_str("deflate compression error: unexpected stream end")
+            }
         }
     }
 }

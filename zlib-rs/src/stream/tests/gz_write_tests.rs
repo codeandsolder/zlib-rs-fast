@@ -195,3 +195,66 @@ fn decode_extra_data() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+#[test]
+fn finishing_retries_every_output_boundary_without_duplicate_bytes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Default)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        fail_at: Option<usize>,
+    }
+
+    impl std::io::Write for ShortWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.fail_at == Some(self.bytes.len()) {
+                self.fail_at = None;
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            if let Some(&byte) = data.first() {
+                self.bytes.push(byte);
+                Ok(1)
+            } else {
+                Ok(0)
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for input in [b"".as_slice(), STR.as_bytes()] {
+        let mut reference = GzBuilder::new()
+            .filename("test.txt")
+            .write(Vec::new(), Compression::default());
+        reference.write_all(input)?;
+        let expected = reference.finish()?;
+
+        for offset in 0..expected.len() {
+            let mut encoder = GzBuilder::new()
+                .filename("test.txt")
+                .write(ShortWriter::default(), Compression::default());
+            encoder.write_all(input)?;
+            if offset < encoder.get_ref().bytes.len() {
+                continue;
+            }
+            encoder.get_mut().fail_at = Some(offset);
+            let error = encoder
+                .try_finish()
+                .err()
+                .ok_or("expected injected failure")?;
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            let error = encoder
+                .write(b"more")
+                .err()
+                .ok_or("accepted data after finishing began")?;
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            assert_eq!(encoder.write(b"")?, 0);
+            encoder.flush()?;
+            encoder.try_finish()?;
+            assert_eq!(encoder.finish()?.bytes, expected, "failed at byte {offset}");
+        }
+    }
+    Ok(())
+}

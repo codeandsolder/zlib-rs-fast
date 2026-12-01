@@ -142,7 +142,14 @@ mod tests {
         let mut w = write::ZlibDecoder::new(&mut out);
         match w.write_all(&data[..]) {
             Ok(()) => return Err("expected invalid input".into()),
-            Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+            Err(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+                assert!(e
+                    .get_ref()
+                    .and_then(|error| error.source())
+                    .and_then(|source| source.downcast_ref::<crate::InflateError>())
+                    .is_some());
+            }
         }
 
         Ok(())

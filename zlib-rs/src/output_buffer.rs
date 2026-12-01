@@ -5,7 +5,13 @@ use core::mem::MaybeUninit;
 /// Both initialized and potentially-uninitialized byte slices are valid destinations. Keeping
 /// their types distinct until the caller-visible boundary avoids manufacturing a
 /// `MaybeUninit` view over memory that Rust already knows is initialized.
-pub trait WritableBytes {
+///
+/// # Safety
+/// Implementors must provide a valid exclusively writable span of at least
+/// `len()` bytes through `byte_ptr()`, for the lifetime of the mutable borrow.
+/// The span must remain valid while the codec uses it; `discards_tail()` may
+/// be true only if bytes beyond the initialized prefix will never be exposed.
+pub(crate) unsafe trait WritableBytes {
     fn byte_ptr(&mut self) -> *mut u8;
     fn len(&self) -> usize;
 
@@ -17,7 +23,8 @@ pub trait WritableBytes {
     }
 }
 
-impl WritableBytes for [u8] {
+// SAFETY: the exclusive slice supplies exactly its initialized byte extent.
+unsafe impl WritableBytes for [u8] {
     #[inline]
     fn byte_ptr(&mut self) -> *mut u8 {
         self.as_mut_ptr()
@@ -29,7 +36,9 @@ impl WritableBytes for [u8] {
     }
 }
 
-impl WritableBytes for [MaybeUninit<u8>] {
+// SAFETY: MaybeUninit<u8> has the same size and alignment as u8; the slice
+// exclusively owns the full writable byte span.
+unsafe impl WritableBytes for [MaybeUninit<u8>] {
     #[inline]
     fn byte_ptr(&mut self) -> *mut u8 {
         self.as_mut_ptr().cast()
