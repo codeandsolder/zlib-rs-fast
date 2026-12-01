@@ -8663,6 +8663,48 @@ mod test {
         Ok(())
     }
 
+    fn drive_to_detached_search(
+        stream: &mut DeflateStream<'_>,
+        bytes: &[u8],
+        algorithm: algorithm::Algorithm,
+    ) -> Result<(algorithm::StandardCore, longest_match::MatchSearchWork), SchedulerFixtureError>
+    {
+        let mut input = InputCursor::from_slice(bytes, stream.total_in).ok_or(
+            SchedulerFixtureError::Invariant("test input exceeds C uInt"),
+        )?;
+        let mut checksum = StreamChecksum::from_stream(stream);
+        let mut core = algorithm::StandardCore::for_algorithm(algorithm, &stream.state).ok_or(
+            SchedulerFixtureError::Invariant("standard core unavailable"),
+        )?;
+        let search = loop {
+            match core.next_event(&mut stream.state) {
+                algorithm::CoreEvent::NeedInput(demand) => {
+                    let outcome = core.satisfy_input(
+                        &mut stream.state,
+                        &mut input,
+                        &mut checksum,
+                        demand,
+                        algorithm::InputCompletion::EndOfSegment,
+                    );
+                    assert!(matches!(
+                        outcome,
+                        algorithm::RefillOutcome::Ready | algorithm::RefillOutcome::FinalTail
+                    ));
+                }
+                algorithm::CoreEvent::MatchSearch(work) => break work,
+                algorithm::CoreEvent::MatchSearchError(error) => return Err(error.into()),
+                algorithm::CoreEvent::TokenBlockReady(_) | algorithm::CoreEvent::EndOfInput(_) => {
+                    return Err(SchedulerFixtureError::Invariant(
+                        "producer finished before yielding detached work",
+                    ));
+                }
+            }
+        };
+        stream.total_in = input.total_in;
+        checksum.apply(stream);
+        Ok((core, search))
+    }
+
     #[test]
     fn tuned_medium_long_chain_still_yields_detached_match_search(
     ) -> Result<(), SchedulerFixtureError> {
@@ -8674,55 +8716,10 @@ mod test {
             mem_level: 1,
             strategy: Strategy::Default,
         };
-        let mut raw = z_stream::default();
-        let mut owned = ScopedDeflateStream::new(&mut raw, config)?;
-        let stream = owned.stream()?;
-        assert_eq!(tune(stream, 8, 16, 128, 129), ReturnCode::Ok);
-        stream.next_in = input_bytes.as_ptr().cast_mut();
-        stream.avail_in = crate::c_api::uInt::try_from(input_bytes.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("test input exceeds C uInt"))?;
-        let mut core =
-            algorithm::StandardCore::for_algorithm(algorithm::Algorithm::Medium, &stream.state)
-                .ok_or(SchedulerFixtureError::Invariant(
-                    "standard core unavailable",
-                ))?;
-
-        let search = loop {
-            match core.next_event(&mut stream.state) {
-                algorithm::CoreEvent::NeedInput(demand) => {
-                    let mut input = {
-                        // SAFETY: the fixture retains readable input storage for the cursor.
-                        unsafe { InputCursor::from_stream(stream) }
-                    };
-                    let mut checksum = StreamChecksum::from_stream(stream);
-                    let outcome = core.satisfy_input(
-                        &mut stream.state,
-                        &mut input,
-                        &mut checksum,
-                        demand,
-                        algorithm::InputCompletion::EndOfSegment,
-                    );
-                    input.apply(stream);
-                    checksum.apply(stream);
-                    assert!(matches!(
-                        outcome,
-                        algorithm::RefillOutcome::Ready | algorithm::RefillOutcome::FinalTail
-                    ));
-                }
-                algorithm::CoreEvent::MatchSearch(work) => break work,
-                algorithm::CoreEvent::MatchSearchError(error) => return Err(error.into()),
-                algorithm::CoreEvent::TokenBlockReady(_) => {
-                    return Err(SchedulerFixtureError::Invariant(
-                        "tuned Medium filled a token block before yielding work",
-                    ));
-                }
-                algorithm::CoreEvent::EndOfInput(_) => {
-                    return Err(SchedulerFixtureError::Invariant(
-                        "tuned Medium exhausted input before yielding work",
-                    ));
-                }
-            }
-        };
+        let mut stream = DeflateStream::new(config)?;
+        assert_eq!(tune(&mut stream, 8, 16, 128, 129), ReturnCode::Ok);
+        let (mut core, search) =
+            drive_to_detached_search(&mut stream, &input_bytes, algorithm::Algorithm::Medium)?;
 
         let result = search.request(&stream.state)?.execute();
         core.complete_match_search(&mut stream.state, result)?;
@@ -8740,54 +8737,9 @@ mod test {
             mem_level: 1,
             strategy: Strategy::Default,
         };
-        let mut raw = z_stream::default();
-        let mut owned = ScopedDeflateStream::new(&mut raw, config)?;
-        let stream = owned.stream()?;
-        stream.next_in = input_bytes.as_ptr().cast_mut();
-        stream.avail_in = crate::c_api::uInt::try_from(input_bytes.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("test input exceeds C uInt"))?;
-        let mut core =
-            algorithm::StandardCore::for_algorithm(algorithm::Algorithm::Slow, &stream.state)
-                .ok_or(SchedulerFixtureError::Invariant(
-                    "standard core unavailable",
-                ))?;
-
-        let search = loop {
-            match core.next_event(&mut stream.state) {
-                algorithm::CoreEvent::NeedInput(demand) => {
-                    let mut input = {
-                        // SAFETY: the fixture retains readable input storage for the cursor.
-                        unsafe { InputCursor::from_stream(stream) }
-                    };
-                    let mut checksum = StreamChecksum::from_stream(stream);
-                    let outcome = core.satisfy_input(
-                        &mut stream.state,
-                        &mut input,
-                        &mut checksum,
-                        demand,
-                        algorithm::InputCompletion::EndOfSegment,
-                    );
-                    input.apply(stream);
-                    checksum.apply(stream);
-                    assert!(matches!(
-                        outcome,
-                        algorithm::RefillOutcome::Ready | algorithm::RefillOutcome::FinalTail
-                    ));
-                }
-                algorithm::CoreEvent::MatchSearch(work) => break work,
-                algorithm::CoreEvent::MatchSearchError(error) => return Err(error.into()),
-                algorithm::CoreEvent::TokenBlockReady(_) => {
-                    return Err(SchedulerFixtureError::Invariant(
-                        "Slow emitted a token block before yielding work",
-                    ));
-                }
-                algorithm::CoreEvent::EndOfInput(_) => {
-                    return Err(SchedulerFixtureError::Invariant(
-                        "Slow exhausted input before yielding work",
-                    ));
-                }
-            }
-        };
+        let mut stream = DeflateStream::new(config)?;
+        let (mut core, search) =
+            drive_to_detached_search(&mut stream, &input_bytes, algorithm::Algorithm::Slow)?;
 
         let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = core.next_event(&mut stream.state);
@@ -9198,6 +9150,30 @@ mod test {
         );
     }
 
+    fn finish_header_fixture(
+        stream: &mut DeflateStream<'_>,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, SchedulerFixtureError> {
+        let (written, code) = compress_into_stream(stream, output, input, DeflateFlush::Finish);
+        if code != ReturnCode::Ok {
+            return Err(code.into());
+        }
+        assert_eq!(
+            stream.total_in,
+            crate::c_api::z_size::try_from(input.len()).map_err(|_| {
+                SchedulerFixtureError::Invariant("gzip input count exceeds ABI width")
+            })?
+        );
+        assert_eq!(
+            stream.total_out,
+            crate::c_api::z_size::try_from(written).map_err(|_| {
+                SchedulerFixtureError::Invariant("gzip output count exceeds ABI width")
+            })?
+        );
+        Ok(written)
+    }
+
     #[test]
     fn reset_preserves_custom_gzip_header() -> Result<(), SchedulerFixtureError> {
         let name = b"survives-reset\0";
@@ -9234,28 +9210,7 @@ mod test {
             assert_eq!(reset(stream), ReturnCode::Ok);
             assert!(stream.state.gzhead.is_some());
 
-            stream.next_in = input.as_ptr().cast_mut();
-            stream.avail_in = crate::c_api::uInt::try_from(input.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip input exceeds C uInt"))?;
-            stream.next_out = output.as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(output.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip output exceeds C uInt"))?;
-            assert_eq!(
-                {
-                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
-                    unsafe { deflate(stream, DeflateFlush::Finish) }
-                },
-                ReturnCode::StreamEnd
-            );
-            assert_eq!(stream.avail_in, 0);
-            let remaining = usize::try_from(stream.avail_out)
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip output cursor too large"))?;
-            output
-                .len()
-                .checked_sub(remaining)
-                .ok_or(SchedulerFixtureError::Invariant(
-                    "gzip output count exceeded buffer",
-                ))?
+            finish_header_fixture(stream, input, &mut output)?
         };
         // Release native ownership while caller header and backing arrays remain live.
         drop(owned);
@@ -9777,35 +9732,7 @@ mod test {
             // valid throughout compression and native state teardown.
             let header_status = unsafe { set_header(stream, Some(&mut header)) };
             assert_eq!(header_status, ReturnCode::Ok);
-            stream.next_in = input.as_ptr().cast_mut();
-            stream.avail_in = crate::c_api::uInt::try_from(input.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip plaintext too large"))?;
-            stream.next_out = compressed.as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(compressed.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip output capacity too large"))?;
-            assert_eq!(
-                {
-                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
-                    unsafe { deflate(stream, DeflateFlush::Finish) }
-                },
-                ReturnCode::StreamEnd
-            );
-            assert_eq!(stream.avail_in, 0);
-            let remaining = usize::try_from(stream.avail_out)
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip output cursor too large"))?;
-            let written =
-                compressed
-                    .len()
-                    .checked_sub(remaining)
-                    .ok_or(SchedulerFixtureError::Invariant(
-                        "gzip output crossed buffer boundary",
-                    ))?;
-            assert_eq!(
-                stream.total_out,
-                crate::c_api::z_size::try_from(written)
-                    .map_err(|_| SchedulerFixtureError::Invariant("gzip output count too large"))?
-            );
-            written
+            finish_header_fixture(stream, input, &mut compressed)?
         };
         drop(encoder);
         Ok((compressed, encoded_len))
