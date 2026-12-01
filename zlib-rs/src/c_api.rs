@@ -84,12 +84,27 @@ pub struct z_stream {
 #[cfg(feature = "__internal-api")]
 pub type z_streamp = *mut z_stream;
 
-/// Inspect only the initialized fields required to locate a live codec state.
+/// Every library-owned codec state starts with this immutable one-byte tag.
+/// Its layout is asserted in the two concrete state types, independently of
+/// the public C stream layout. Never read a concrete state before checking it.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodecKind {
+    Deflate = 1,
+    Inflate = 2,
+    #[cfg(any(test, feature = "__internal-api"))]
+    Back = 3,
+}
+
+/// Check the initialized prefix of a live library-owned state allocation.
 /// # Safety
-/// A non-null pointer must reference live aligned stream storage with initialized
-/// allocator callbacks and state pointer. Other fields may be uninitialized.
-#[must_use = "the returned state pointer must be checked before accessing codec state"]
-pub unsafe fn checked_state(stream: *const z_stream) -> Option<*mut internal_state> {
+/// A non-null stream must have initialized allocator callbacks and state
+/// pointer. A non-null state must designate a live state allocated by this
+/// library, of any codec kind. The storage and state must be readable and
+/// remain alive throughout this call, with no concurrent mutation.
+/// Other shell fields, including caller cursors, may be uninitialized.
+#[must_use = "the codec kind must be checked before accessing typed state"]
+pub(crate) unsafe fn checked_state(stream: *const z_stream, expected: CodecKind) -> Option<()> {
     if stream.is_null() {
         return None;
     }
@@ -97,10 +112,12 @@ pub unsafe fn checked_state(stream: *const z_stream) -> Option<*mut internal_sta
     // create a reference to the complete, potentially uninitialized C shell.
     let (zalloc, zfree, state) = unsafe { ((*stream).zalloc, (*stream).zfree, (*stream).state) };
     if zalloc.is_none() || zfree.is_none() || state.is_null() {
-        None
-    } else {
-        Some(state)
+        return None;
     }
+    // SAFETY: all live library-owned state allocations begin with the
+    // initialized CodecKind byte. Reading it as u8 does not assume the
+    // layout or validity of either concrete state type.
+    (unsafe { state.cast::<u8>().read() } == expected as u8).then_some(())
 }
 
 impl z_stream {

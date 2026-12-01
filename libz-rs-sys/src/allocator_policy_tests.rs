@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Codec {
     Deflate,
     Inflate,
@@ -27,9 +27,11 @@ impl Codec {
     }
 
     /// # Safety
-    /// The stream must have been successfully initialized by this codec.
+    /// A non-null stream must have initialized library-owned fields and a
+    /// null or live library-owned state pointer of any codec kind.
     unsafe fn end(self, stream: z_streamp) -> c_int {
-        // SAFETY: the caller guarantees a live state of the matching kind.
+        // SAFETY: the caller guarantees initialized shell fields and a null or
+        // live library-owned state; each end operation checks its codec kind.
         unsafe {
             match self {
                 Self::Deflate => deflateEnd(stream),
@@ -252,6 +254,161 @@ mod partial_abi {
                 }
                 assert_eq!(codec.end(raw), Z_OK);
             }
+        }
+    }
+
+    /// Exercise both const and mutable ABI conversions, including operations
+    /// that would read uninitialized cursors or free an incompatible state
+    /// if validation were performed after casting to the concrete codec type.
+    /// # Safety
+    /// A non-null stream must have initialized library-owned fields and a
+    /// null state or a live state of a different codec kind than requested.
+    unsafe fn assert_rejected(raw: z_streamp, requested: Codec) {
+        let mut destination = z_stream::default();
+        let mut length = 137;
+        let mut bits = 29;
+        let mut input: Option<&'static [u8]> = Some(&[3, 0]);
+        // SAFETY: the source satisfies the cross-kind stream contract; the
+        // destination and optional outputs are independent, writable storage.
+        unsafe {
+            match requested {
+                Codec::Deflate => {
+                    assert_eq!(deflate(raw, Z_FINISH), Z_STREAM_ERROR);
+                    assert_eq!(deflateReset(raw), Z_STREAM_ERROR);
+                    assert_eq!(deflateResetKeep(raw), Z_STREAM_ERROR);
+                    assert_eq!(deflateParams(raw, 6, Z_DEFAULT_STRATEGY), Z_STREAM_ERROR);
+                    assert_eq!(deflatePrime(raw, 0, 0), Z_STREAM_ERROR);
+                    assert_eq!(
+                        deflatePending(raw, &raw mut length, &raw mut bits),
+                        Z_STREAM_ERROR
+                    );
+                    assert_eq!(deflateUsed(raw, &raw mut bits), Z_STREAM_ERROR);
+                    assert_eq!(
+                        deflateGetDictionary(raw, null_mut(), &raw mut length),
+                        Z_STREAM_ERROR
+                    );
+                    assert_eq!(deflateSetHeader(raw, null_mut()), Z_STREAM_ERROR);
+                    assert_eq!(deflateSetDictionary(raw, b"x".as_ptr(), 1), Z_STREAM_ERROR);
+                    assert_eq!(deflateTune(raw, 4, 4, 8, 4), Z_STREAM_ERROR);
+                    assert_eq!(deflateCopy(&raw mut destination, raw), Z_STREAM_ERROR);
+                    // Bounds deliberately return the conservative null-state
+                    // result, not a signed error code.
+                    assert_eq!(deflateBound_z(raw, 1000), deflateBound_z(null_mut(), 1000));
+                    assert_eq!(deflateBound(raw, 1000), deflateBound(null_mut(), 1000));
+                }
+                Codec::Inflate => {
+                    assert_eq!(inflate(raw, Z_FINISH), Z_STREAM_ERROR);
+                    assert_eq!(inflateReset(raw), Z_STREAM_ERROR);
+                    assert_eq!(inflateResetKeep(raw), Z_STREAM_ERROR);
+                    assert_eq!(inflateReset2(raw, 15), Z_STREAM_ERROR);
+                    assert_eq!(inflateSync(raw), Z_STREAM_ERROR);
+                    assert_eq!(inflateSyncPoint(raw), Z_STREAM_ERROR);
+                    assert_eq!(inflatePrime(raw, 0, 0), Z_STREAM_ERROR);
+                    assert_eq!(
+                        inflateGetDictionary(raw, null_mut(), &raw mut length),
+                        Z_STREAM_ERROR
+                    );
+                    assert_eq!(inflateSetDictionary(raw, b"x".as_ptr(), 1), Z_STREAM_ERROR);
+                    assert_eq!(inflateGetHeader(raw, null_mut()), Z_STREAM_ERROR);
+                    assert_eq!(inflateValidate(raw, 1), Z_STREAM_ERROR);
+                    assert_eq!(inflateUndermine(raw, 0), Z_STREAM_ERROR);
+                    assert_eq!(inflateMark(raw), -65536);
+                    assert_eq!(inflateCodesUsed(raw), c_ulong::MAX);
+                    assert_eq!(inflateCopy(&raw mut destination, raw), Z_STREAM_ERROR);
+                }
+                Codec::Back => {
+                    assert_eq!(
+                        inflateBack(
+                            raw,
+                            Some(supply_empty_block),
+                            (&raw mut input).cast(),
+                            Some(discard_output),
+                            null_mut()
+                        ),
+                        Z_STREAM_ERROR
+                    );
+                }
+            }
+            assert_eq!(requested.end(raw), Z_STREAM_ERROR);
+        }
+        assert!(destination.state.is_null());
+        assert_eq!((length, bits), (137, 29));
+        assert_eq!(input, Some(&[3, 0][..]));
+    }
+
+    #[test]
+    fn partial_abi_rejects_all_cross_codec_operations() {
+        for actual in CODECS {
+            let mut storage = fresh_storage();
+            let raw = storage.as_mut_ptr();
+            let mut window = [0; 256];
+            // SAFETY: allocator fields and inflate's required input fields
+            // are initialized, and all owned storage stays live. Wrong-kind
+            // operations reject before reading any unused cursor fields.
+            unsafe {
+                if actual == Codec::Inflate {
+                    (&raw mut (*raw).next_in).write(null());
+                    (&raw mut (*raw).avail_in).write(0);
+                }
+                assert_eq!(actual.init(raw, &mut window), Z_OK);
+                let state = (*raw).state;
+                let original = (
+                    (*raw).total_in,
+                    (*raw).total_out,
+                    (*raw).adler,
+                    (*raw).data_type,
+                    (*raw).msg,
+                );
+                for requested in CODECS {
+                    if requested != actual {
+                        assert_rejected(raw, requested);
+                        assert_eq!((*raw).state, state);
+                        assert_eq!(
+                            (
+                                (*raw).total_in,
+                                (*raw).total_out,
+                                (*raw).adler,
+                                (*raw).data_type,
+                                (*raw).msg
+                            ),
+                            original
+                        );
+                    }
+                }
+                // A failed cross-codec call must leave the legitimate state
+                // usable. Reset and copy must preserve its discriminator.
+                let mut copied = MaybeUninit::<z_stream>::uninit();
+                let copy = copied.as_mut_ptr();
+                match actual {
+                    Codec::Deflate => {
+                        assert_eq!(deflateReset(raw), Z_OK);
+                        assert_eq!(deflateCopy(copy, raw), Z_OK);
+                    }
+                    Codec::Inflate => {
+                        assert_eq!(inflateReset(raw), Z_OK);
+                        assert_eq!(inflateCopy(copy, raw), Z_OK);
+                    }
+                    Codec::Back => {}
+                }
+                if actual != Codec::Back {
+                    for requested in CODECS {
+                        if requested != actual {
+                            assert_rejected(copy, requested);
+                        }
+                    }
+                    assert_eq!(actual.end(copy), Z_OK);
+                }
+                assert_eq!(actual.end(raw), Z_OK);
+                assert!((*raw).state.is_null());
+                for requested in CODECS {
+                    assert_rejected(raw, requested);
+                }
+            }
+        }
+        for requested in CODECS {
+            // SAFETY: null stream pointers are valid rejected inputs for every
+            // operation exercised by this fixture.
+            unsafe { assert_rejected(null_mut(), requested) };
         }
     }
 

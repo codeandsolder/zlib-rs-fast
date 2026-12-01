@@ -31,7 +31,7 @@ use crate::state_ptr::StatePtr;
 use crate::{
     Code, DEF_WBITS, InflateFlush, MAX_WBITS, ReturnCode,
     adler32::adler32,
-    c_api::{Z_DEFLATED, gz_header, z_checksum, z_size, z_stream},
+    c_api::{CodecKind, Z_DEFLATED, gz_header, z_checksum, z_size, z_stream},
     inflate::writer::Writer,
 };
 
@@ -135,7 +135,7 @@ pub unsafe fn back(
     out: out_func,
     out_desc: *mut c_void,
 ) -> ReturnCode {
-    if strm.state.kind != InflateStateKind::Back {
+    if strm.state.kind != CodecKind::Back {
         return ReturnCode::StreamError;
     }
 
@@ -211,44 +211,11 @@ pub unsafe fn set_mode_sync(strm: *mut z_stream) {
 }
 
 impl<'a> InflateStream<'a> {
-    /// # Safety
-    ///
-    /// Behavior is undefined if any of the following conditions are violated:
-    ///
-    /// - `strm` satisfies the conditions of [`pointer::as_ref`]
-    /// - if not `NULL`, `strm` was initialized using [`init`] or the C ABI initializer;
-    ///   the caller cursor fields need not be initialized.
-    ///
-    /// [`pointer::as_ref`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_ref
     #[inline]
-    unsafe fn from_stream_ref_kind(
-        strm: *const z_stream,
-        kind: InflateStateKind,
-    ) -> Option<&'a Self> {
-        // SAFETY: the caller guarantees initialized allocator and state fields.
-        let state = unsafe { crate::c_api::checked_state(strm)? };
-
-        // SAFETY: initialized inflate streams store a `State` behind the ABI `internal_state`
-        // pointer. Checking the kind before materializing `InflateStream` keeps the regular and
-        // callback-driven APIs from accidentally sharing incompatible window/storage invariants.
-        let state = unsafe { state.cast::<State>().as_ref() }?;
-        if state.kind != kind {
-            return None;
-        }
-
-        // SAFETY: InflateStream has an equivalent layout as z_stream.
-        unsafe { strm.cast::<InflateStream>().as_ref() }
-    }
-
-    #[inline]
-    unsafe fn from_stream_mut_kind(
-        strm: *mut z_stream,
-        kind: InflateStateKind,
-    ) -> Option<&'a mut Self> {
-        // SAFETY: the caller guarantees a live initialized stream and
-        // exclusive ownership; temporarily inspect its kind through a
-        // shared borrow before constructing the mutable ABI view.
-        unsafe { Self::from_stream_ref_kind(strm.cast_const(), kind)? };
+    unsafe fn from_stream_mut_kind(strm: *mut z_stream, kind: CodecKind) -> Option<&'a mut Self> {
+        // SAFETY: inspect only initialized shell fields and the common kind
+        // byte before creating any typed reference to the exclusive stream.
+        unsafe { crate::c_api::checked_state(strm.cast_const(), kind)? };
         // SAFETY: InflateStream has an equivalent layout as z_stream and the caller supplied a
         // mutable raw pointer satisfying `pointer::as_mut`.
         unsafe { strm.cast::<InflateStream>().as_mut() }
@@ -258,42 +225,48 @@ impl<'a> InflateStream<'a> {
     #[inline]
     /// # Safety
     ///
-    /// If non-null, the stream pointer must be valid, initialized for inflate,
-    /// and remain alive for the returned lifetime. There must be no concurrent
-    /// exclusive access to the returned stream view.
+    /// A non-null pointer must reference live stream storage with initialized
+    /// library-owned fields and a null or live library-owned state pointer of
+    /// any codec kind. Preserve these lifetimes without concurrent mutation.
+    /// Caller cursor fields need not be initialized.
     #[must_use = "The returned option indicates whether the stream has the requested state."]
     #[cfg(feature = "__internal-api")]
     pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
-        // SAFETY: the caller's validity and lifetime contract is passed
-        // unchanged to the kind-checking regular-inflate constructor.
-        unsafe { Self::from_stream_ref_kind(strm, InflateStateKind::Regular) }
+        // SAFETY: the caller guarantees live initialized library-owned fields.
+        unsafe { crate::c_api::checked_state(strm, CodecKind::Inflate)? };
+        // SAFETY: the checked codec kind and equivalent ABI layout permit
+        // the typed shared view; caller cursors can remain uninitialized.
+        unsafe { strm.cast::<InflateStream>().as_ref() }
     }
 
     /// Convert a regular `inflateInit*` stream. `BackInit` streams are deliberately rejected.
     #[inline]
     /// # Safety
     ///
-    /// If non-null, the stream pointer must reference a live, initialized
-    /// inflate stream for which the caller guarantees exclusive access
-    /// throughout the returned lifetime.
+    /// A non-null pointer must reference live stream storage with initialized
+    /// library-owned fields and a null or live library-owned state pointer of
+    /// any codec kind. Preserve these lifetimes and exclusive access for the
+    /// returned borrow; caller cursor fields need not be initialized.
     pub unsafe fn from_stream_mut(strm: *mut z_stream) -> Option<&'a mut Self> {
         // SAFETY: the caller supplies an exclusive live stream for this
         // borrow, and the kind-specific constructor rejects BackInit state.
-        unsafe { Self::from_stream_mut_kind(strm, InflateStateKind::Regular) }
+        unsafe { Self::from_stream_mut_kind(strm, CodecKind::Inflate) }
     }
 
     /// Convert an `inflateBackInit*` stream. Regular inflate streams are rejected.
     #[inline]
     /// # Safety
     ///
-    /// If non-null, the pointer must reference a valid initialized `BackInit`
-    /// stream and callback-owned window. The caller must preserve both
-    /// lifetimes and exclusive access while the returned view is borrowed.
+    /// A non-null pointer must reference live stream storage with initialized
+    /// library-owned fields and a null or live library-owned state pointer of
+    /// any codec kind. For callback inflate, the window must remain live and
+    /// exclusive. Preserve the stream and state lifetimes and exclusive access
+    /// for the returned borrow; caller cursor fields need not be initialized.
     #[cfg(any(test, feature = "__internal-api"))]
     pub unsafe fn from_back_stream_mut(strm: *mut z_stream) -> Option<&'a mut Self> {
         // SAFETY: the caller owns the live BackInit state and window for the
         // returned borrow; the constructor checks the matching state kind.
-        unsafe { Self::from_stream_mut_kind(strm, InflateStateKind::Back) }
+        unsafe { Self::from_stream_mut_kind(strm, CodecKind::Back) }
     }
 
     /// Allocate and initialize a regular inflate stream.
@@ -432,7 +405,7 @@ pub fn uncompress2_into<O: WritableBytes + ?Sized>(
     let Some(window) = parse_inflate_window_bits(config.window_bits) else {
         return (0, 0, ReturnCode::StreamError);
     };
-    let mut state = State::new(InflateStateKind::Regular);
+    let mut state = State::new(CodecKind::Inflate);
     state.wrap = window.wrap;
     state.wbits = window.wbits;
     state.reset_decode();
@@ -452,7 +425,7 @@ impl WholeDecoder {
     pub(crate) fn new(config: InflateConfig) -> Option<Self> {
         Some(Self {
             window: parse_inflate_window_bits(config.window_bits)?,
-            state: State::new(InflateStateKind::Regular),
+            state: State::new(CodecKind::Inflate),
         })
     }
 
@@ -605,14 +578,6 @@ impl Flags {
             *self = Self(self.0 & !other.0);
         }
     }
-}
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InflateStateKind {
-    Regular,
-    #[cfg(any(test, feature = "__internal-api"))]
-    Back,
 }
 
 #[derive(Clone, Copy)]
@@ -786,7 +751,7 @@ fn consume_gzip_header_string(
 
 #[repr(C, align(64))]
 pub struct State<'a> {
-    kind: InflateStateKind,
+    kind: CodecKind,
     /// Current inflate mode
     mode: Mode,
 
@@ -876,8 +841,10 @@ pub struct State<'a> {
     back_window: BackWindow<'a>,
 }
 
+const _: () = assert!(core::mem::offset_of!(State<'static>, kind) == 0);
+
 impl State<'_> {
-    fn new(kind: InflateStateKind) -> Self {
+    fn new(kind: CodecKind) -> Self {
         Self {
             kind,
             flags: Flags::default(),
@@ -2995,7 +2962,7 @@ impl InflateAllocOffsets {
         // The clone below reads the source history through a raw allocation-backed view.
         // Reject inconsistent state before acquiring destination storage or copying bytes.
         let window_pos = self.window_pos.ok_or(ReturnCode::StreamError)?;
-        if source.kind != InflateStateKind::Regular
+        if source.kind != CodecKind::Inflate
             || source.total_allocation_size != self.total_size
             || !source.back_window.is_empty()
             || source.window.capacity() != 1 << MAX_WBITS
@@ -3093,7 +3060,7 @@ pub unsafe fn init(stream: &mut z_stream, config: InflateConfig) -> ReturnCode {
         return ReturnCode::StreamError;
     };
 
-    let state = State::new(InflateStateKind::Regular);
+    let state = State::new(CodecKind::Inflate);
     let allocs = InflateAllocOffsets::with_window();
     let Some(state_allocation) = allocs.allocate_state(&alloc, state) else {
         return ReturnCode::MemError;
@@ -3416,7 +3383,7 @@ pub fn copy<'a>(
     dest: &mut MaybeUninit<InflateStream<'a>>,
     source: &InflateStream<'a>,
 ) -> ReturnCode {
-    if source.state.kind != InflateStateKind::Regular {
+    if source.state.kind != CodecKind::Inflate {
         return ReturnCode::StreamError;
     }
 
@@ -3626,7 +3593,7 @@ mod tests {
         let mut output_bytes = [core::mem::MaybeUninit::<u8>::uninit(); 260];
 
         for (len_bits, dist_bits) in [(16, 5), (9, 16), (usize::MAX, 5)] {
-            let mut state = State::new(InflateStateKind::Regular);
+            let mut state = State::new(CodecKind::Inflate);
             state.len_table = Table {
                 codes: Codes::Fixed,
                 bits: len_bits,
@@ -3662,7 +3629,7 @@ mod tests {
         // First literal, second consecutive literal, and an indirect literal
         // reached through a subtable all must reject out-of-byte-range values.
         for (case, invalid_literal) in [(0, 256), (0, u16::MAX), (1, 256), (2, u16::MAX)] {
-            let mut state = State::new(InflateStateKind::Regular);
+            let mut state = State::new(CodecKind::Inflate);
             state.len_table = Table {
                 codes: Codes::Len,
                 bits: 1,
@@ -3785,7 +3752,7 @@ mod tests {
         for size in [0usize, 1, 3, 257, 65_535] {
             let source: Vec<u8> = (0u8..=250).cycle().take(size).collect();
             for chunk in [1usize, 2, 7, 53, 4096] {
-                let mut state = State::new(InflateStateKind::Regular);
+                let mut state = State::new(CodecKind::Inflate);
                 state.length = size;
                 let mut copied = Vec::with_capacity(size);
                 loop {
@@ -3821,7 +3788,7 @@ mod tests {
 
     #[test]
     fn dynamic_table_header_requires_complete_bits_before_updating_counts() {
-        let mut state = State::new(InflateStateKind::Regular);
+        let mut state = State::new(CodecKind::Inflate);
         state.nlen = 999;
         state.ndist = 999;
         state.ncode = 999;
@@ -3874,7 +3841,7 @@ mod tests {
             (Mode::Name, 0x0800, 0, &b"header"[..], &b"\0"[..]),
             (Mode::Comment, 0x1000, 0, &b"comment"[..], &b"\0"[..]),
         ] {
-            let mut state = State::new(InflateStateKind::Regular);
+            let mut state = State::new(CodecKind::Inflate);
             state.gzip_flags = flag;
             state.length = remaining;
             let mut first_reader = BitReader::from_buffer(BitBuffer::default(), first);
@@ -3902,7 +3869,7 @@ mod tests {
 
     #[test]
     fn dictionary_identifier_split_preserves_previous_checksum_until_complete() {
-        let mut state = State::new(InflateStateKind::Regular);
+        let mut state = State::new(CodecKind::Inflate);
         state.checksum = 0xfeed_cafe;
         let first_bytes = [0x12, 0x34, 0x56];
         let mut first = BitReader::from_buffer(BitBuffer::default(), &first_bytes);
@@ -3931,7 +3898,7 @@ mod tests {
         let total = 0x1234_5678usize;
         let first_bytes = [0x78, 0x56];
         let second_bytes = [0x34, 0x12];
-        let mut state = State::new(InflateStateKind::Regular);
+        let mut state = State::new(CodecKind::Inflate);
         state.wrap = 4;
         state.gzip_flags = 1;
         state.total = total;
@@ -3988,7 +3955,7 @@ mod tests {
     #[test]
     fn trees_flush_resumes_stored_payload_after_length_header() {
         let input = [3, 0, 0xfc, 0xff, b'a', b'b', b'c'];
-        let mut state = State::new(InflateStateKind::Regular);
+        let mut state = State::new(CodecKind::Inflate);
         state.mode = Mode::Stored;
         let mut reader = BitReader::from_buffer(BitBuffer::default(), &input);
         let mut destination = [0u8; 8];
@@ -4085,7 +4052,7 @@ mod tests {
 
     #[test]
     fn dynamic_code_length_runs_validate_without_partial_writes() -> Result<(), &'static str> {
-        let mut state = State::new(InflateStateKind::Regular);
+        let mut state = State::new(CodecKind::Inflate);
         state.nlen = 257;
         state.ndist = 1;
         state.lens[0] = 7;

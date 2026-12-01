@@ -30,6 +30,11 @@
 //! A C stream may retain uninitialized caller-owned cursor fields until the operation
 //! that consumes them. State-only operations do not read cursor storage.
 //! Output-only pointers may point to uninitialized storage.
+//! Every non-initialization stream operation requires live, aligned shell
+//! storage with initialized library-owned fields and a null or live state
+//! allocated by this library. A state of the wrong codec kind is rejected
+//! before interpreting it or consuming caller cursors. This does not validate
+//! arbitrary forged, dangling, or concurrently mutated pointers.
 //!
 //! Finally, some functions accept a string argument, which must either be `NULL` or satisfy the
 //! requirements of [`core::ffi::CStr::from_ptr`].
@@ -822,11 +827,12 @@ pub unsafe extern "C" fn uncompress2(
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-/// * Either
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
+/// * For a matching codec state, either
 ///     - `strm.next_out` is `NULL`
 ///     - `strm.next_out` and `strm.avail_out` satisfy the requirements of [`core::slice::from_raw_parts_mut::<MaybeUninit<u8>>`]
-/// * Either
+/// * For a matching codec state, either
 ///     - `strm.next_in` is `NULL`
 ///     - `strm.next_in` and `strm.avail_in` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
 /// * Any non-empty input/output spans must not overlap each other, `strm`, or the live inflate
@@ -834,7 +840,7 @@ pub unsafe extern "C" fn uncompress2(
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflate)))]
 pub unsafe extern "C" fn inflate(strm: *mut z_stream, flush: i32) -> i32 {
-    // SAFETY: the `inflate` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflate` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -856,11 +862,12 @@ pub unsafe extern "C" fn inflate(strm: *mut z_stream, flush: i32) -> i32 {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateEnd)))]
 pub unsafe extern "C" fn inflateEnd(strm: *mut z_stream) -> i32 {
-    // SAFETY: the `inflateEnd` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateEnd` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -938,8 +945,10 @@ pub unsafe extern "C" fn inflateBackInit_(
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateBackInit_`]
-/// * Initialize `strm.next_in`. If non-null, initialize `strm.avail_in` and supply that many
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
+/// * For a matching callback state, initialize `strm.next_in`. If non-null, initialize
+///   `strm.avail_in` and supply that many
 ///   readable bytes. If null, `strm.avail_in` need not be initialized.
 /// * If `in_` is present, every non-zero callback result supplies a non-null readable span that
 ///   remains unchanged until the next input callback or this function returns; `in_desc` remains
@@ -955,7 +964,7 @@ pub unsafe extern "C" fn inflateBack(
     out: Option<out_func>,
     out_desc: *mut c_void,
 ) -> c_int {
-    // SAFETY: The callback stream was initialized by inflateBackInit and is exclusively held for this call, or null.
+    // SAFETY: The caller supplies exclusive library-initialized stream storage or null; the converter checks the callback codec kind.
     let Some(strm) = (unsafe { InflateStream::from_back_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -987,11 +996,12 @@ pub unsafe extern "C" fn inflateBack(
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateBackInit_`]
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateBackEnd)))]
 pub unsafe extern "C" fn inflateBackEnd(strm: z_streamp) -> c_int {
-    // SAFETY: A non-null back-inflate stream is initialized and exclusively owned by the caller; the converter handles null.
+    // SAFETY: Non-null stream storage has initialized library-owned fields and is exclusive; the converter checks the callback codec kind.
     let Some(stream) = (unsafe { InflateStream::from_back_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1024,7 +1034,8 @@ pub unsafe extern "C" fn inflateBackEnd(strm: z_streamp) -> c_int {
 ///     - `dest` satisfies the requirements of `&mut *(dest as *mut MaybeUninit<z_stream>)`
 /// * Either
 ///     - `source` is `NULL`
-///     - `source` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `source` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateCopy)))]
 pub unsafe extern "C" fn inflateCopy(dest: *mut z_stream, source: *const z_stream) -> i32 {
@@ -1033,7 +1044,7 @@ pub unsafe extern "C" fn inflateCopy(dest: *mut z_stream, source: *const z_strea
         return ReturnCode::StreamError as _;
     };
 
-    // SAFETY: source identifies a live initialized inflate stream, disjoint from the destination; the conversion handles null.
+    // SAFETY: source identifies live library-initialized stream storage disjoint from the destination; the converter checks null and codec kind.
     let Some(source) = (unsafe { InflateStream::from_stream_ref(source) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1062,12 +1073,13 @@ pub unsafe extern "C" fn inflateCopy(dest: *mut z_stream, source: *const z_strea
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateMark)))]
 #[must_use = "The returned mark describes the current inflate position."]
 pub unsafe extern "C" fn inflateMark(strm: *const z_stream) -> c_long {
-    // SAFETY: the `inflateMark` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateMark` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_ref(strm) }) else {
         return -65536;
     };
@@ -1098,13 +1110,14 @@ pub unsafe extern "C" fn inflateMark(strm: *const z_stream) -> c_long {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
-/// * If `strm` is non-null and `strm.avail_in != 0`, `strm.next_in` must point to a readable span
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
+/// * For a matching inflate state, if `strm.avail_in != 0`, `strm.next_in` must point to a readable span
 ///   of at least `strm.avail_in` bytes.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateSync)))]
 pub unsafe extern "C" fn inflateSync(strm: *mut z_stream) -> i32 {
-    // SAFETY: the `inflateSync` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateSync` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1119,11 +1132,12 @@ pub unsafe extern "C" fn inflateSync(strm: *mut z_stream) -> i32 {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, readable stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, readable stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateSyncPoint)))]
 pub unsafe extern "C" fn inflateSyncPoint(strm: *mut z_stream) -> i32 {
-    // SAFETY: the `inflateSyncPoint` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateSyncPoint` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_ref(strm.cast_const()) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1257,11 +1271,12 @@ unsafe extern "C" fn inflateInit2(strm: z_streamp, windowBits: c_int) -> c_int {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflatePrime)))]
 pub unsafe extern "C" fn inflatePrime(strm: *mut z_stream, bits: i32, value: i32) -> i32 {
-    // SAFETY: the `inflatePrime` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflatePrime` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1284,11 +1299,12 @@ pub unsafe extern "C" fn inflatePrime(strm: *mut z_stream, bits: i32, value: i32
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateReset)))]
 pub unsafe extern "C" fn inflateReset(strm: *mut z_stream) -> i32 {
-    // SAFETY: the `inflateReset` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateReset` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1312,11 +1328,12 @@ pub unsafe extern "C" fn inflateReset(strm: *mut z_stream) -> i32 {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateReset2)))]
 pub unsafe extern "C" fn inflateReset2(strm: *mut z_stream, windowBits: c_int) -> i32 {
-    // SAFETY: the `inflateReset2` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateReset2` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1349,7 +1366,8 @@ pub unsafe extern "C" fn inflateReset2(strm: *mut z_stream, windowBits: c_int) -
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 /// * Either
 ///     - `dictionary` is `NULL`
 ///     - `dictionary` and `dictLength` satisfy the requirements of [`core::slice::from_raw_parts_mut::<u8>`]
@@ -1360,7 +1378,7 @@ pub unsafe extern "C" fn inflateSetDictionary(
     dictionary: *const u8,
     dictLength: c_uint,
 ) -> c_int {
-    // SAFETY: the `inflateSetDictionary` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateSetDictionary` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1413,7 +1431,8 @@ pub unsafe extern "C" fn inflateSetDictionary(
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 /// * Either
 ///     - `head` is `NULL`
 ///     - `head` remains valid and exclusively writable while the stream or any copy may still
@@ -1430,7 +1449,7 @@ pub unsafe extern "C" fn inflateSetDictionary(
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateGetHeader)))]
 pub unsafe extern "C" fn inflateGetHeader(strm: z_streamp, head: gz_headerp) -> c_int {
-    // SAFETY: The caller provides a live, initialized inflate stream for non-null strm; the converter handles null.
+    // SAFETY: The caller supplies library-initialized stream storage; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1446,11 +1465,12 @@ pub unsafe extern "C" fn inflateGetHeader(strm: z_streamp, head: gz_headerp) -> 
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateUndermine)))]
 pub unsafe extern "C" fn inflateUndermine(strm: *mut z_stream, subvert: i32) -> c_int {
-    // SAFETY: the `inflateUndermine` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateUndermine` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1464,11 +1484,12 @@ pub unsafe extern "C" fn inflateUndermine(strm: *mut z_stream, subvert: i32) -> 
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateValidate)))]
 pub unsafe extern "C" fn inflateValidate(strm: *mut z_stream, check: i32) -> c_int {
-    // SAFETY: the `inflateValidate` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateValidate` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1483,11 +1504,12 @@ pub unsafe extern "C" fn inflateValidate(strm: *mut z_stream, check: i32) -> c_i
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`inflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateResetKeep)))]
 pub unsafe extern "C" fn inflateResetKeep(strm: *mut z_stream) -> c_int {
-    // SAFETY: the `inflateResetKeep` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateResetKeep` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1503,11 +1525,12 @@ pub unsafe extern "C" fn inflateResetKeep(strm: *mut z_stream) -> c_int {
 /// The caller must guarantee that either:
 ///
 /// - `strm` is `NULL`, or
-/// - `strm` points to aligned, readable stream storage and was initialized with [`inflateInit_`] or similar.
+/// - `strm` points to aligned, readable stream storage
+///   with the initialized library-owned fields described in the module safety contract.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflateCodesUsed)))]
 pub unsafe extern "C" fn inflateCodesUsed(strm: *mut z_stream) -> c_ulong {
-    // SAFETY: the `inflateCodesUsed` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateCodesUsed` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_ref(strm.cast_const()) }) else {
         return c_ulong::MAX;
     };
@@ -1529,18 +1552,19 @@ pub unsafe extern "C" fn inflateCodesUsed(strm: *mut z_stream) -> c_ulong {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
-/// * Either
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
+/// * For a matching codec state, either
 ///     - `strm.next_out` is `NULL`
 ///     - `strm.next_out` and `strm.avail_out` satisfy the requirements of [`core::slice::from_raw_parts_mut::<MaybeUninit<u8>>`]
-/// * Either
+/// * For a matching codec state, either
 ///     - `strm.next_in` is `NULL`
 ///     - `strm.next_in` and `strm.avail_in` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
 /// * The input and output spans must be disjoint from each other, the codec state, and header storage.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflate)))]
 pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
-    // SAFETY: the `deflate` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `deflate` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1569,7 +1593,8 @@ pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 /// * Either
 ///     - `head` is `NULL`
 ///     - `head` is aligned storage with initialized `text`, `time`, `os`, `hcrc`,
@@ -1607,12 +1632,13 @@ pub unsafe extern "C" fn deflateSetHeader(strm: *mut z_stream, head: gz_headerp)
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, readable stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, readable stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateBound_z)))]
 pub unsafe extern "C" fn deflateBound_z(strm: *mut z_stream, sourceLen: usize) -> usize {
     zlib_rs::deflate::bound(
-        // SAFETY: the `deflateBound_z` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+        // SAFETY: the `deflateBound_z` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
         unsafe { DeflateStream::from_stream_ref(strm.cast_const()) },
         sourceLen,
     )
@@ -1632,12 +1658,13 @@ pub unsafe extern "C" fn deflateBound_z(strm: *mut z_stream, sourceLen: usize) -
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, readable stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, readable stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateBound)))]
 pub unsafe extern "C" fn deflateBound(strm: *mut z_stream, sourceLen: c_ulong) -> c_ulong {
     zlib_rs::deflate::bound(
-        // SAFETY: the `deflateBound` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+        // SAFETY: the `deflateBound` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
         unsafe { DeflateStream::from_stream_ref(strm.cast_const()) },
         c_ulong_to_usize_wrapping(sourceLen),
     ) as c_ulong
@@ -1895,11 +1922,12 @@ pub const extern "C" fn compressBound(sourceLen: c_ulong) -> c_ulong {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateEnd)))]
 pub unsafe extern "C" fn deflateEnd(strm: *mut z_stream) -> i32 {
-    // SAFETY: the `deflateEnd` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `deflateEnd` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1925,11 +1953,12 @@ pub unsafe extern "C" fn deflateEnd(strm: *mut z_stream) -> i32 {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateReset)))]
 pub unsafe extern "C" fn deflateReset(strm: *mut z_stream) -> i32 {
-    // SAFETY: the `deflateReset` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `deflateReset` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1943,11 +1972,12 @@ pub unsafe extern "C" fn deflateReset(strm: *mut z_stream) -> i32 {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateResetKeep)))]
 pub unsafe extern "C" fn deflateResetKeep(strm: *mut z_stream) -> c_int {
-    // SAFETY: the `deflateResetKeep` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `deflateResetKeep` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -1976,9 +2006,10 @@ pub unsafe extern "C" fn deflateResetKeep(strm: *mut z_stream) -> c_int {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 /// * The caller must uphold the input/output buffer contract of [`deflate`] for any block flush.
-/// * If a change requires flushing an existing block, initialize the input and output
+/// * For a matching deflate state, if a change requires flushing an existing block, initialize the input and output
 ///   cursor fields and uphold the same disjoint-buffer requirements as [`deflate`].
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateParams)))]
@@ -1987,7 +2018,7 @@ pub unsafe extern "C" fn deflateParams(strm: z_streamp, level: c_int, strategy: 
         return ReturnCode::StreamError as _;
     };
 
-    // SAFETY: the `deflateParams` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `deflateParams` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2010,7 +2041,8 @@ pub unsafe extern "C" fn deflateParams(strm: z_streamp, level: c_int, strategy: 
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 /// * Either
 ///     - `dictionary` is `NULL`
 ///     - `dictionary` and `dictLength` satisfy the requirements of [`core::slice::from_raw_parts_mut::<u8>`]
@@ -2027,7 +2059,7 @@ pub unsafe extern "C" fn deflateSetDictionary(
         return ReturnCode::StreamError as _;
     };
 
-    // SAFETY: the `deflateSetDictionary` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `deflateSetDictionary` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2052,11 +2084,12 @@ pub unsafe extern "C" fn deflateSetDictionary(
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflatePrime)))]
 pub unsafe extern "C" fn deflatePrime(strm: z_streamp, bits: c_int, value: c_int) -> c_int {
-    // SAFETY: the `deflatePrime` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `deflatePrime` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2080,7 +2113,8 @@ pub unsafe extern "C" fn deflatePrime(strm: z_streamp, bits: c_int, value: c_int
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, readable stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, readable stream storage
+///       with the initialized library-owned fields described in the module safety contract
 /// * Either
 ///     - `pending` is `NULL`
 ///     - `pending` satisfies the requirements of [`core::ptr::write::<c_uint>`]
@@ -2094,7 +2128,7 @@ pub unsafe extern "C" fn deflatePending(
     pending: *mut c_uint,
     bits: *mut c_int,
 ) -> c_int {
-    // SAFETY: The deflate stream is initialized and live for non-null strm; this query takes an immutable borrow.
+    // SAFETY: The caller supplies readable library-initialized stream storage; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_ref(strm.cast_const()) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2133,14 +2167,15 @@ pub unsafe extern "C" fn deflatePending(
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, readable stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, readable stream storage
+///       with the initialized library-owned fields described in the module safety contract
 /// * Either
 ///     - `bits` is `NULL`
 ///     - `bits` satisfies the requirements of [`core::ptr::write::<c_int>`]
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateUsed)))]
 pub unsafe extern "C" fn deflateUsed(strm: z_streamp, bits: *mut c_int) -> c_int {
-    // SAFETY: The deflate stream is initialized and live for non-null strm; this query takes an immutable borrow.
+    // SAFETY: The caller supplies readable library-initialized stream storage; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_ref(strm.cast_const()) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2174,7 +2209,8 @@ pub unsafe extern "C" fn deflateUsed(strm: z_streamp, bits: *mut c_int) -> c_int
 ///     - `dest` satisfies the requirements of `&mut *(dest as *mut MaybeUninit<z_stream>)`
 /// * Either
 ///     - `source` is `NULL`
-///     - `source` points to aligned, readable stream storage and was initialized with [`deflateInit_`] or similar
+///     - `source` points to aligned, readable stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateCopy)))]
 pub unsafe extern "C" fn deflateCopy(dest: z_streamp, source: z_streamp) -> c_int {
@@ -2183,7 +2219,7 @@ pub unsafe extern "C" fn deflateCopy(dest: z_streamp, source: z_streamp) -> c_in
         return ReturnCode::StreamError as _;
     };
 
-    // SAFETY: source identifies a live initialized deflate stream, disjoint from the destination allocation.
+    // SAFETY: source identifies live library-initialized stream storage disjoint from the destination; the converter checks the codec kind.
     let Some(source) = (unsafe { DeflateStream::from_stream_ref(source.cast_const()) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2408,7 +2444,8 @@ pub unsafe extern "C" fn deflateInit2_(
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` points to aligned, exclusively accessible stream storage and was initialized with [`deflateInit_`] or similar
+///     - `strm` points to aligned, exclusively accessible stream storage
+///       with the initialized library-owned fields described in the module safety contract
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflateTune)))]
 pub unsafe extern "C" fn deflateTune(
@@ -2418,7 +2455,7 @@ pub unsafe extern "C" fn deflateTune(
     nice_length: c_int,
     max_chain: c_int,
 ) -> c_int {
-    // SAFETY: The caller provides a live initialized deflate stream when non-null; the converter handles null.
+    // SAFETY: The caller supplies exclusive library-initialized stream storage; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
@@ -2654,7 +2691,7 @@ pub unsafe extern "C" fn inflateGetDictionary(
     dictionary: *mut c_uchar,
     dictLength: *mut c_uint,
 ) -> c_int {
-    // SAFETY: the `inflateGetDictionary` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `inflateGetDictionary` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { InflateStream::from_stream_ref(strm) }) else {
         return ReturnCode::StreamError as c_int;
     };
@@ -2718,7 +2755,7 @@ pub unsafe extern "C" fn deflateGetDictionary(
     dictionary: *mut c_uchar,
     dictLength: *mut c_uint,
 ) -> c_int {
-    // SAFETY: the `deflateGetDictionary` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
+    // SAFETY: the `deflateGetDictionary` FFI contract requires any non-null stream pointer to reference a live stream storage with initialized library-owned fields; the converter checks null and codec kind.
     let Some(stream) = (unsafe { DeflateStream::from_stream_ref(strm) }) else {
         return ReturnCode::StreamError as c_int;
     };
