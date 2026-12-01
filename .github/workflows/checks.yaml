@@ -58,6 +58,7 @@ jobs:
         cargo miri test --locked -p zlib-rs --lib --features __internal-api allocate::tests
         cargo miri test --locked -p zlib-rs --lib --features __internal-api inflate::window::test
         cargo miri test --locked -p libz-rs-sys --lib partial_abi
+        cargo miri test --locked -p libz-rs-sys --lib gzip_header_abi
 
   build:
     if: ${{ github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/') }}

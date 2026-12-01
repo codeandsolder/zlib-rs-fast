@@ -2722,6 +2722,9 @@ const unsafe fn slice_from_raw_parts_uninit_mut<'a, T>(
 #[cfg(test)]
 mod allocator_policy_tests;
 
+#[cfg(all(test, any(feature = "rust-allocator", feature = "c-allocator")))]
+mod gzip_header_abi_tests;
+
 #[cfg(test)]
 mod checksum_abi_tests {
     use super::*;
