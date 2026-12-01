@@ -1,6 +1,7 @@
 //! nvCOMP 5.3 low-level batch codec experiment. Dynamic C ABI, no hard
 //! dependency in zlib-rs or system linker modifications. Host input and output
 //! times include PCIe copies, pointer-array upload and fixed-stride packing.
+mod dma;
 use libloading::Library;
 use std::{
     error::Error, ffi::c_void, fs, marker::PhantomData, path::Path, ptr::NonNull, time::Instant,
@@ -515,7 +516,11 @@ fn run<C: Copy, D: Copy>(
     Ok(total)
 }
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|s| s == "dma") {
+        args.next();
+        return dma::main_dma(args);
+    }
     let libpath = args.next().ok_or("absolute libnvcomp path")?;
     let manifest = args.next().ok_or("manifest of target file paths")?;
     let chunk: usize = args.next().ok_or("chunk bytes")?.parse()?;
