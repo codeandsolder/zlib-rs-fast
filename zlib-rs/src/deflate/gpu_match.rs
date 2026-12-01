@@ -572,10 +572,9 @@ impl GpuWorkspace {
             .recv()
             .map_err(|error| GpuMatchError::caused_by("GPU download callback was dropped", error))?
             .map_err(|error| GpuMatchError::caused_by("GPU result download failed", error))?;
-        let mapped = slice.get_mapped_range().map_err(|error| {
-            download.unmap();
-            GpuMatchError::caused_by("GPU mapped range failed", error)
-        })?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| GpuMatchError::caused_by("GPU mapped range failed", error))?;
         for dispatch in &batch.dispatches {
             let entries = mapped[dispatch.download.clone()]
                 .as_chunks::<4>()
@@ -1058,7 +1057,7 @@ struct VulkanBackend {
     queue: Queue,
     packed_pipeline: ComputePipeline,
     aligned_pipeline: ComputePipeline,
-    workspace: Mutex<GpuWorkspace>,
+    workspace: Mutex<Option<GpuWorkspace>>,
 }
 
 impl GpuMatchSearcher {
@@ -1464,7 +1463,7 @@ impl VulkanBackend {
         let packed_pipeline = create_pipeline(false);
         let aligned_pipeline = create_pipeline(true);
 
-        let workspace = Mutex::new(GpuWorkspace::new(&device));
+        let workspace = Mutex::new(Some(GpuWorkspace::new(&device)));
         Ok((
             Self {
                 device,
@@ -1478,12 +1477,19 @@ impl VulkanBackend {
     }
 
     fn execute(&self, batch: &mut GpuBatch, max_buffer_size: u64) -> Result<(), GpuMatchError> {
-        let mut workspace = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
+        let mut reusable = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
+        let mut workspace = reusable
+            .take()
+            .unwrap_or_else(|| GpuWorkspace::new(&self.device));
         workspace.ensure_batch(&self.device, &batch.layout, max_buffer_size)?;
         workspace.upload(&self.queue, &batch.dispatches);
         self.dispatch_batch(&workspace, &batch.dispatches);
+        // A failed poll, map, or readback leaves the buffer mapping state
+        // uncertain. Drop the workspace in that case: wgpu cancels/unmaps
+        // mappings on buffer drop, even if the buffer is already idle. Only
+        // publish resources for reuse after readback and unmap both complete.
         workspace.readback(&self.device, batch)?;
-        drop(workspace);
+        *reusable = Some(workspace);
         Ok(())
     }
 
