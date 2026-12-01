@@ -789,15 +789,9 @@ enum How {
 
 const GZBUFSIZE: usize = 128 * 1024;
 
-#[cfg(feature = "rust-allocator")]
-use zlib_rs::allocate::RUST as ALLOCATOR;
+use crate::ALLOCATOR;
 
-#[cfg(not(feature = "rust-allocator"))]
-#[cfg(feature = "c-allocator")]
-use zlib_rs::allocate::C as ALLOCATOR;
-
-#[cfg(not(feature = "rust-allocator"))]
-#[cfg(not(feature = "c-allocator"))]
+#[cfg(not(any(feature = "rust-allocator", feature = "c-allocator")))]
 compile_error!("Either rust-allocator or c-allocator feature is required");
 
 // The different ways to specify the source for gzopen_bound

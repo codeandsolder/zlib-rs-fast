@@ -606,26 +606,25 @@ impl<'a> DeflateStream<'a> {
     /// Returns the initialization status for invalid configuration or
     /// allocation failure, without constructing a partially initialized state.
     pub fn new(config: DeflateConfig) -> Result<Self, ReturnCode> {
-        Self::new_with_lit_bufsize(config, None)
+        Self::new_with_lit_bufsize(config, None, crate::allocate::DEFAULT_ALLOCATOR)
     }
 
     /// Construct an owned compressor with the validated optional symbol-buffer capacity.
     fn new_with_lit_bufsize(
         config: DeflateConfig,
         lit_bufsize_override: Option<usize>,
+        allocator: Option<Allocator<'a>>,
     ) -> Result<Self, ReturnCode> {
         let mut inner = crate::c_api::z_stream::default();
-        // SAFETY: the freshly constructed ABI shell uses only built-in allocator callbacks.
+        let alloc = allocator.ok_or(ReturnCode::StreamError)?;
+        inner.configure_allocator(alloc);
+        // SAFETY: the fresh ABI shell contains a validated allocator configuration.
         let status = unsafe { init_with_lit_bufsize(&mut inner, config, lit_bufsize_override) };
         if status != ReturnCode::Ok {
             return Err(status);
         }
 
-        // init guarantees callbacks and a live State on success.
-        // SAFETY: initialization succeeded with the built-in allocator selected above.
-        let Some(alloc) = (unsafe { inner.resolve_allocator() }) else {
-            return Err(ReturnCode::StreamError);
-        };
+        // Successful initialization retains the selected complete callback pair.
         if inner.state.is_null() {
             return Err(ReturnCode::StreamError);
         }
@@ -3885,6 +3884,7 @@ pub fn compress_slice_near_optimal<'a>(
     let mut stream = match DeflateStream::new_with_lit_bufsize(
         DeflateConfig::new(9),
         Some(near_optimal::NEAR_OPTIMAL_LIT_BUFSIZE),
+        crate::allocate::DEFAULT_ALLOCATOR,
     ) {
         Ok(stream) => stream,
         Err(code) => return (&mut output[..0], code),
@@ -3933,7 +3933,13 @@ pub fn compress<'a>(
     input: &[u8],
     config: DeflateConfig,
 ) -> (&'a mut [u8], ReturnCode) {
-    compress_with_flush(output, input, config, DeflateFlush::Finish)
+    compress_with_flush(
+        output,
+        input,
+        config,
+        DeflateFlush::Finish,
+        crate::allocate::DEFAULT_ALLOCATOR,
+    )
 }
 
 pub fn compress_slice_with_flush<'a>(
@@ -3942,17 +3948,26 @@ pub fn compress_slice_with_flush<'a>(
     config: DeflateConfig,
     flush: DeflateFlush,
 ) -> (&'a mut [u8], ReturnCode) {
-    let (produced, code) = compress_into(output, input, config, flush);
+    let (produced, code) = compress_into(
+        output,
+        input,
+        config,
+        flush,
+        crate::allocate::DEFAULT_ALLOCATOR,
+    );
     (&mut output[..produced], code)
 }
 
+/// Compress with an explicitly selected allocator; absence of one is a stream error.
+/// This allows the C API to select its allocator independently of Cargo feature unification.
 pub fn compress_with_flush<'a>(
     output: &'a mut [MaybeUninit<u8>],
     input: &[u8],
     config: DeflateConfig,
     final_flush: DeflateFlush,
+    allocator: Option<Allocator<'_>>,
 ) -> (&'a mut [u8], ReturnCode) {
-    let (produced, code) = compress_into(output, input, config, final_flush);
+    let (produced, code) = compress_into(output, input, config, final_flush, allocator);
     // SAFETY: `compress_into` reports only bytes written through the zlib output cursor.
     let initialized = unsafe { assume_init_prefix(output, produced) };
     (initialized, code)
@@ -3963,9 +3978,10 @@ fn compress_into<O: WritableBytes + ?Sized>(
     input: &[u8],
     config: DeflateConfig,
     final_flush: DeflateFlush,
+    allocator: Option<Allocator<'_>>,
 ) -> (usize, ReturnCode) {
     // Own and release the compressor on every independent one-shot call.
-    let mut stream = match DeflateStream::new(config) {
+    let mut stream = match DeflateStream::new_with_lit_bufsize(config, None, allocator) {
         Ok(stream) => stream,
         Err(code) => return (0, code),
     };
@@ -4843,6 +4859,7 @@ mod test {
         let owned = DeflateStream::new_with_lit_bufsize(
             DeflateConfig::new(9),
             Some(near_optimal::NEAR_OPTIMAL_LIT_BUFSIZE),
+            crate::allocate::DEFAULT_ALLOCATOR,
         )?;
         assert_eq!(
             owned.state.lit_bufsize,
@@ -4854,7 +4871,11 @@ mod test {
         // materializing a partially initialized, owned stream.
         for invalid in [0, near_optimal::NEAR_OPTIMAL_LIT_BUFSIZE + 1, usize::MAX] {
             assert!(matches!(
-                DeflateStream::new_with_lit_bufsize(DeflateConfig::new(9), Some(invalid)),
+                DeflateStream::new_with_lit_bufsize(
+                    DeflateConfig::new(9),
+                    Some(invalid),
+                    crate::allocate::DEFAULT_ALLOCATOR
+                ),
                 Err(ReturnCode::StreamError)
             ));
         }

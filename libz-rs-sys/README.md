@@ -29,7 +29,7 @@ Pick the default allocator implementation that is used if no `zalloc` and `zfree
 - `c-allocator`: use `malloc`/`free` for the implementation of `zalloc` and `zfree`
 - `rust-allocator`: the rust global allocator for the implementation of `zalloc` and `zfree`
 
-The `rust-allocator` is the default when this crate is used as a rust dependency, and slightly more efficient because alignment is handled by the allocator. When building a dynamic library, it may make sense to use `c-allocator` instead.
+The `rust-allocator` is the default when this crate is used as a Rust dependency, and slightly more efficient because alignment is handled by the allocator. When building a dynamic library, select `c-allocator` instead. These mutually exclusive features select the ABI allocator independently of the core crate’s unified features and of `std`. If neither is selected, streaming initialization requires a complete custom callback pair and one-shot compression returns `Z_STREAM_ERROR`. One-shot decompression does not allocate.
 
 **`std`**
 
