@@ -85,7 +85,7 @@ fn query_batch(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
     let pos=tasks[2u*task+1u]+lane;
     let base=jobs[job];
     let bs=jobs[job+1u];
-    let target=jobs[job+2u];
+    let target_base=jobs[job+2u];
     let ts=jobs[job+3u];
     let bits=jobs[job+7u];
     let tile_lane=lane&31u;
@@ -94,7 +94,7 @@ fn query_batch(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
     if tile_lane==0u {
         var same=0u;
         if tile_pos<bs&&tile_pos<ts {
-            same=span(base+tile_pos,target+tile_pos,min(64u,min(bs-tile_pos,ts-tile_pos)));
+            same=span(base+tile_pos,target_base+tile_pos,min(64u,min(bs-tile_pos,ts-tile_pos)));
         }
         ranks[lane]=same;
     }
@@ -108,18 +108,18 @@ fn query_batch(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
         if tile_lane==0u {best=64u;source=pos;}
     } else if pos<ts&&ts-pos>=16u {
         if pos<bs {
-            best=span(base+pos,target+pos,min(64u,min(bs-pos,ts-pos)));
+            best=span(base+pos,target_base+pos,min(64u,min(bs-pos,ts-pos)));
             source=pos;
         }
         if best<64u {
-            let h=th(target+pos);
+            let h=th(target_base+pos);
             if (h&((1u<<bits)-1u))==0u {
                 let bucket=h>>bits;
                 for(var probe=0u;probe<8u;probe+=1u){
                     let entry=atomicLoad(&table[jobs[job+4u]+((bucket+probe)&jobs[job+5u])]);
                     if entry==0u {break;}
                     let offset=entry-1u;
-                    let n=span(base+offset,target+pos,min(64u,min(bs-offset,ts-pos)));
+                    let n=span(base+offset,target_base+pos,min(64u,min(bs-offset,ts-pos)));
                     if n>best {best=n;source=offset;}
                     if best==64u {break;}
                 }
