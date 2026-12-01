@@ -3,6 +3,10 @@
 #[cfg(all(feature = "cuda", feature = "parallel"))]
 #[path = "artifact_gpu_profile/anchor.rs"]
 mod anchor;
+#[cfg(all(feature = "cuda", feature = "vulkan", feature = "parallel"))]
+#[path = "artifact_gpu_profile/vulkan_anchor.rs"]
+mod vulkan_anchor;
+
 #[cfg(all(feature = "cuda", feature = "parallel"))]
 #[path = "artifact_gpu_profile/compact.rs"]
 mod compact;
@@ -290,7 +294,7 @@ mod experiment {
         let stored = encoded.iter().map(|p| p.len() + 8).collect();
         let start = Instant::now();
         let mut decoded = vec![Vec::new(); parts.len()];
-        if let Some(gpu) = gpu {
+        if let Some(gpu) = gpu.filter(|g| g.supports_zlib_transcode(DeflateConfig::new(level))) {
             let mut tasks: Vec<_> = encoded
                 .iter()
                 .zip(parts)
@@ -471,6 +475,46 @@ mod experiment {
         Ok(())
     }
 
+    enum BatchReference {
+        Cuda(BatchAnchors),
+        #[cfg(feature = "vulkan")]
+        Vulkan(super::vulkan_anchor::VulkanAnchors),
+    }
+    impl BatchReference {
+        fn new(backend: &str) -> Result<Self> {
+            if let Some(ordinal) = backend.strip_prefix("cuda:") {
+                let ordinal = ordinal.parse::<usize>()?;
+                i32::try_from(ordinal)?;
+                Ok(Self::Cuda(BatchAnchors::new(ordinal)?))
+            } else {
+                #[cfg(feature = "vulkan")]
+                {
+                    Ok(Self::Vulkan(super::vulkan_anchor::VulkanAnchors::new(
+                        backend.strip_prefix("vulkan:").ok_or("invalid adapter")?,
+                    )?))
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    Err("Vulkan feature required".into())
+                }
+            }
+        }
+        fn candidates(&self, pairs: &[(&[u8], &[u8])], bits: u32) -> Result<Vec<Vec<u32>>> {
+            match self {
+                Self::Cuda(a) => a.candidates(pairs, bits),
+                #[cfg(feature = "vulkan")]
+                Self::Vulkan(a) => a.candidates(pairs, bits),
+            }
+        }
+        fn restore_batch(&self, pairs: &[(&[u8], &[u8], usize)]) -> Result<Vec<Vec<u8>>> {
+            match self {
+                Self::Cuda(a) => a.restore_batch(pairs),
+                #[cfg(feature = "vulkan")]
+                Self::Vulkan(_) => Err("Vulkan scatter not implemented".into()),
+            }
+        }
+    }
+
     fn run_corpus(packed_mode: bool) -> Result<()> {
         let mut args = std::env::args().skip(2);
         let manifest = fs::read_to_string(args.next().ok_or("manifest")?)?;
@@ -507,19 +551,15 @@ mod experiment {
             });
         }
         let init = Instant::now();
+        let selection = backend.strip_prefix("cpu+").unwrap_or(&backend);
         let gpu = if backend.starts_with("cpu+") {
             None
         } else {
-            Some(GpuMatchSearcher::new(Some(&backend))?)
+            Some(GpuMatchSearcher::new(Some(
+                selection.strip_prefix("vulkan:").unwrap_or(selection),
+            ))?)
         };
-        let ordinal = backend
-            .strip_prefix("cpu+")
-            .unwrap_or(&backend)
-            .strip_prefix("cuda:")
-            .ok_or("CUDA backend required")?
-            .parse::<usize>()?;
-        i32::try_from(ordinal)?;
-        let anchors = BatchAnchors::new(ordinal)?;
+        let anchors = BatchReference::new(selection)?;
         eprintln!(
             "corpus pairs={} init_ms={:.3}",
             pairs.len(),
