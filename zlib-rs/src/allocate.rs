@@ -1,4 +1,8 @@
-#[cfg(all(unix, feature = "c-allocator"))]
+#[cfg(all(
+    unix,
+    feature = "c-allocator",
+    any(test, feature = "__internal-api", not(feature = "rust-allocator"))
+))]
 use core::ffi::c_int;
 use core::{
     alloc::Layout,
@@ -8,7 +12,10 @@ use core::{
     ptr::NonNull,
 };
 
-#[cfg(feature = "c-allocator")]
+#[cfg(all(
+    feature = "c-allocator",
+    any(test, feature = "__internal-api", not(feature = "rust-allocator"))
+))]
 #[expect(
     non_camel_case_types,
     reason = "size_t is the standard C allocator ABI type"
@@ -43,7 +50,11 @@ fn allocation_size(items: c_uint, size: c_uint) -> Option<usize> {
 /// # Safety
 ///
 /// This function is safe, but must have this type signature to be used elsewhere in the library
-#[cfg(all(unix, feature = "c-allocator"))]
+#[cfg(all(
+    unix,
+    feature = "c-allocator",
+    any(test, feature = "__internal-api", not(feature = "rust-allocator"))
+))]
 unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) -> *mut c_void {
     // SAFETY: declarations match the linked C library's ABI and types.
     unsafe extern "C" {
@@ -70,7 +81,11 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
 /// # Safety
 ///
 /// This function is safe, but must have this type signature to be used elsewhere in the library
-#[cfg(all(not(unix), feature = "c-allocator"))]
+#[cfg(all(
+    not(unix),
+    feature = "c-allocator",
+    any(test, feature = "__internal-api", not(feature = "rust-allocator"))
+))]
 unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) -> *mut c_void {
     let _ = opaque;
 
@@ -95,7 +110,10 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
 /// # Safety
 ///
 /// The `ptr` must be allocated with the allocator that is used internally by `zcfree`
-#[cfg(feature = "c-allocator")]
+#[cfg(all(
+    feature = "c-allocator",
+    any(test, feature = "__internal-api", not(feature = "rust-allocator"))
+))]
 unsafe extern "C" fn zfree_c(opaque: *mut c_void, ptr: *mut c_void) {
     // SAFETY: declarations match the linked C library's ABI and types.
     unsafe extern "C" {
@@ -212,7 +230,10 @@ pub const RUST: Allocator<'static> = Allocator {
     _marker: PhantomData,
 };
 
-#[cfg(feature = "c-allocator")]
+#[cfg(all(
+    feature = "c-allocator",
+    any(test, feature = "__internal-api", not(feature = "rust-allocator"))
+))]
 pub const C: Allocator<'static> = Allocator {
     zalloc: zalloc_c,
     zfree: zfree_c,
