@@ -41,17 +41,21 @@ pub struct GpuTranscodeResult {
     pub code: crate::ReturnCode,
 }
 
-/// Session-wide CUDA resident workspace statistics. Reserved bytes are
+/// Session-wide CUDA dense and resident workspace statistics. Reserved bytes are
 /// conservative admission bounds, not a measurement of actual allocations.
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GpuResidentStats {
+pub struct GpuCudaStats {
     pub memory_budget_bytes: usize,
+    /// Initial available-memory ceiling for an exclusive oversized request.
+    pub memory_ceiling_bytes: usize,
     pub reserved_bytes: usize,
     pub peak_reserved_bytes: usize,
     pub active_lanes: usize,
     pub idle_lanes: usize,
     pub peak_active_lanes: usize,
+    pub dense_active: bool,
+    pub dense_idle: bool,
 }
 
 /// Bounds and compression settings for a compressed-input CUDA job.
@@ -106,6 +110,8 @@ pub enum GpuMatchError {
         input_len: u32,
         max_dist: u32,
     },
+    /// A CUDA workspace cannot fit even as the sole admitted request.
+    CudaMemoryLimit { requested: usize, limit: usize },
     /// A worker panicked while owning a reusable GPU workspace.
     WorkspacePoisoned,
 }
@@ -144,6 +150,10 @@ impl fmt::Display for GpuMatchError {
                 f,
                 "GPU returned invalid match at {position}: length {length}, distance {distance}, input length {input_len}, exclusive distance bound {max_dist}"
             ),
+            Self::CudaMemoryLimit { requested, limit } => write!(
+                f,
+                "CUDA workspace requires {requested} bytes, initial available-memory ceiling is {limit} bytes"
+            ),
             Self::WorkspacePoisoned => f.write_str("GPU match workspace lock was poisoned"),
         }
     }
@@ -156,6 +166,7 @@ impl core::error::Error for GpuMatchError {
             Self::Message(_)
             | Self::InvalidDeviceTableLength { .. }
             | Self::InvalidDeviceMatch { .. }
+            | Self::CudaMemoryLimit { .. }
             | Self::WorkspacePoisoned => None,
         }
     }
@@ -659,13 +670,13 @@ impl GpuMatchSearcher {
         }
     }
 
-    /// Return cumulative resident CUDA lane admission statistics, when
-    /// using the native resident backend.
+    /// Return cumulative CUDA workspace admission statistics, including dense
+    /// matching and resident compression, when using a CUDA backend.
     #[cfg(feature = "cuda")]
-    #[must_use = "The statistics describe this backend’s resident workspace usage."]
-    pub fn cuda_resident_stats(&self) -> Option<GpuResidentStats> {
+    #[must_use = "The statistics describe this backend’s shared workspace usage."]
+    pub fn cuda_stats(&self) -> Option<GpuCudaStats> {
         match &self.backend {
-            GpuBackend::Cuda(backend) => backend.resident_stats(),
+            GpuBackend::Cuda(backend) => Some(backend.stats()),
             #[cfg(feature = "vulkan")]
             GpuBackend::Vulkan(_) => None,
         }

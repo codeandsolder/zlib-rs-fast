@@ -56,13 +56,13 @@ pub use batch::{BatchDecompressResult, BatchJob, decompress_slices_batch};
 pub use deflate::compress_slice_near_optimal;
 #[cfg(feature = "std")]
 pub use deflate::{BatchCompressResult, compress_slices_batch};
+#[cfg(feature = "cuda")]
+pub use deflate::{GpuCudaStats, GpuTranscodeOptions, GpuTranscodeResult};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub use deflate::{
     GpuMatch, GpuMatchError, GpuMatchSearcher, GpuMatchTable, compress_slices_batch_gpu,
     compress_slices_batch_gpu_windowed,
 };
-#[cfg(feature = "cuda")]
-pub use deflate::{GpuResidentStats, GpuTranscodeOptions, GpuTranscodeResult};
 pub use deflate::{compress_bound, compress_slice};
 pub use inflate::decompress_slice;
 
