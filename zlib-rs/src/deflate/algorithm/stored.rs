@@ -49,7 +49,7 @@ fn stored_header_size(bits_valid: u8) -> usize {
 
 /// Keep the directly copied bytes as usable history for a later level change.
 /// A full-window copy supersedes the history; a shorter copy appends or slides it.
-fn remember_direct_stored_history(stream: &mut Compressor<'_, '_>, used: usize) {
+fn remember_direct_stored_history(stream: &mut Compressor<'_, '_, '_>, used: usize) {
     if used == 0 {
         return;
     }
@@ -81,7 +81,7 @@ fn remember_direct_stored_history(stream: &mut Compressor<'_, '_>, used: usize) 
 
 /// Refill the resident stored-block window after attempting direct output.
 /// Preserve the pending hash-slide count so switching compression level later works.
-fn refill_stored_history(stream: &mut Compressor<'_, '_>) {
+fn refill_stored_history(stream: &mut Compressor<'_, '_, '_>) {
     // Fill the window with any remaining input
     let mut have = stream.state.window_size - stream.state.strstart;
     if stream.input.avail_in as usize > have && resident_origin(stream.state) >= stream.state.w_size

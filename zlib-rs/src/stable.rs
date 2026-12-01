@@ -523,7 +523,8 @@ impl Deflate {
     ) -> Result<Status, DeflateError> {
         let inner = self.inner.as_mut().map_err(|error| *error)?;
         let (ret, consumed, produced) = with_stream_buffers!(inner, input, output, |stream| {
-            deflate_status(crate::deflate::deflate(stream, flush))
+            // SAFETY: with_stream_buffers attaches live, disjoint slices and detaches them on exit.
+            deflate_status(unsafe { crate::deflate::deflate(stream, flush) })
         });
 
         let (Some(consumed), Some(produced)) = (consumed, produced) else {
@@ -576,7 +577,8 @@ impl Deflate {
         inner.avail_in = 0;
         inner.avail_out = 0;
 
-        match crate::deflate::params(inner, level, crate::deflate::Strategy::default()) {
+        // SAFETY: this owned stream has no attached caller buffers; a flush cannot access them.
+        match unsafe { crate::deflate::params(inner, level, crate::deflate::Strategy::default()) } {
             ReturnCode::Ok => Ok(Status::Ok),
             ReturnCode::StreamError => Err(DeflateError::InvalidStream),
             ReturnCode::BufError => Ok(Status::BufError),

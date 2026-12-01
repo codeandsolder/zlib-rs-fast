@@ -665,7 +665,10 @@ impl GzipHeaderOutput {
     ///
     /// The nested buffer contracts are established by the unsafe `get_header`
     /// boundary, while this helper confines raw writes to one checked operation.
-    fn write_bounded(ptr: *mut u8, capacity: usize, offset: usize, bytes: &[u8]) -> usize {
+    /// # Safety
+    /// A non-null pointer must be exclusively writable for capacity bytes,
+    /// disjoint from bytes and any other live references.
+    unsafe fn write_bounded(ptr: *mut u8, capacity: usize, offset: usize, bytes: &[u8]) -> usize {
         if ptr.is_null() || offset >= capacity {
             return 0;
         }
@@ -690,7 +693,8 @@ impl GzipHeaderOutput {
             if bytes.len() > remaining_before {
                 return Err(ReturnCode::StreamError);
             }
-            Self::write_bounded(head.extra, head.extra_max as usize, written, bytes);
+            // SAFETY: the registered metadata destination is disjoint from the header and input.
+            unsafe { Self::write_bounded(head.extra, head.extra_max as usize, written, bytes) };
             Ok(())
         })
     }
@@ -701,7 +705,8 @@ impl GzipHeaderOutput {
                 GzipStringField::Name => (head.name, head.name_max as usize),
                 GzipStringField::Comment => (head.comment, head.comm_max as usize),
             };
-            Self::write_bounded(ptr, capacity, offset, bytes)
+            // SAFETY: get_header established the nested destination contract.
+            unsafe { Self::write_bounded(ptr, capacity, offset, bytes) }
         })
     }
 }
@@ -3479,8 +3484,9 @@ pub fn end(stream: &mut InflateStream<'_>) {
 ///     - If `head.extra` is not NULL, it must be writable for at least `head.extra_max` bytes
 ///     - if `head.name` is not NULL, it must be writable for at least `head.name_max` bytes
 ///     - if `head.comment` is not NULL, it must be writable for at least `head.comm_max` bytes
-/// * The nested output buffers must not overlap the compressed input span of any inflate call
-///   that writes into them: metadata copies use non-overlapping memory semantics.
+/// * The header and nested destinations must be disjoint from the codec state and caller
+///   input/output spans of every inflate call that writes into them. Nested destinations
+///   must also be disjoint from the header itself and remain valid at their advertised capacities.
 pub unsafe fn get_header(
     stream: &mut InflateStream<'_>,
     head: Option<&mut gz_header>,

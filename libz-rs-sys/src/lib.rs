@@ -1348,12 +1348,15 @@ pub unsafe extern "C" fn inflateSetDictionary(
 ///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`inflateInit_`] or similar
 /// * Either
 ///     - `head` is `NULL`
-///     - `head` remains valid and exclusively writable while the stream may still populate it; the
-///       caller must not access it concurrently with such an inflate operation
+///     - `head` remains valid and exclusively writable while the stream or any copy may still
+///       populate it. The caller must not access it concurrently with such an inflate operation,
+///       or inflate concurrently on copies sharing the registration.
 /// * If `head` is not `NULL`:
 ///     - if `head.extra` is not NULL, it must be writable for at least `head.extra_max` bytes
 ///     - if `head.name` is not NULL, it must be writable for at least `head.name_max` bytes
 ///     - if `head.comment` is not NULL, it must be writable for at least `head.comm_max` bytes
+/// * The header and nested destinations must be disjoint from the codec state and caller input/output spans.
+///   Nested destinations must not overlap the header itself.
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateGetHeader))]
 pub unsafe extern "C" fn inflateGetHeader(strm: z_streamp, head: gz_headerp) -> c_int {
     // SAFETY: The caller provides a live, initialized inflate stream for non-null strm; the converter handles null.
@@ -1461,6 +1464,7 @@ pub unsafe extern "C" fn inflateCodesUsed(strm: *mut z_stream) -> c_ulong {
 /// * Either
 ///     - `strm.next_in` is `NULL`
 ///     - `strm.next_in` and `strm.avail_in` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
+/// * The input and output spans must be disjoint from each other, the codec state, and header storage.
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(deflate))]
 pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
     // SAFETY: the `deflate` FFI contract requires any non-null stream pointer to reference a live, initialized stream of the matching kind; the converter handles null.
@@ -1468,7 +1472,8 @@ pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
         return ReturnCode::StreamError as _;
     };
     match DeflateFlush::try_from(flush) {
-        Ok(flush) => zlib_rs::deflate::deflate(stream, flush) as _,
+        // SAFETY: the caller guarantees the live disjoint input and output spans.
+        Ok(flush) => unsafe { zlib_rs::deflate::deflate(stream, flush) as _ },
         Err(()) => ReturnCode::StreamError as _,
     }
 }
@@ -1494,8 +1499,10 @@ pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
 ///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`deflateInit_`] or similar
 /// * Either
 ///     - `head` is `NULL`
-///     - `head` remains valid while the stream may still emit the gzip header, is not mutated
-///       concurrently with a stream operation that reads it, and satisfies the following:
+///     - `head` and nested storage remain valid while the stream or any copy retains it,
+///       including across resets and bound queries. The header must not change during partial
+///       header emission or concurrently with any reading operation. It must not overlap
+///       the codec state or caller output and satisfies the following:
 ///         - `head.extra` is `NULL` or is readable for at least `head.extra_len` bytes
 ///         - `head.name` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
 ///         - `head.comment` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
@@ -1886,6 +1893,7 @@ pub unsafe extern "C" fn deflateResetKeep(strm: *mut z_stream) -> c_int {
 /// * Either
 ///     - `strm` is `NULL`
 ///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`deflateInit_`] or similar
+/// * The caller must uphold the input/output buffer contract of [`deflate`] for any block flush.
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateParams))]
 pub unsafe extern "C" fn deflateParams(strm: z_streamp, level: c_int, strategy: c_int) -> c_int {
     let Ok(strategy) = Strategy::try_from(strategy) else {
@@ -1896,7 +1904,8 @@ pub unsafe extern "C" fn deflateParams(strm: z_streamp, level: c_int, strategy: 
     let Some(stream) = (unsafe { DeflateStream::from_stream_mut(strm) }) else {
         return ReturnCode::StreamError as _;
     };
-    zlib_rs::deflate::params(stream, level, strategy) as _
+    // SAFETY: the deflateParams caller guarantees the same I/O spans as deflate.
+    unsafe { zlib_rs::deflate::params(stream, level, strategy) as _ }
 }
 
 /// Initializes the compression dictionary from the given byte sequence without producing any compressed output.

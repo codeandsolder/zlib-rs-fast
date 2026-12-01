@@ -93,7 +93,7 @@ fn start_block(state: &mut State<'_>, last: bool) {
     state.block_start = state.strstart.cast_signed();
 }
 
-fn end_block(stream: &mut Compressor<'_, '_>, last: bool) -> Option<BlockState> {
+fn end_block(stream: &mut Compressor<'_, '_, '_>, last: bool) -> Option<BlockState> {
     if stream.state.block_open == 0 {
         return None;
     }
