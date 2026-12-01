@@ -490,19 +490,24 @@ const NEARBY_DISTANCE_MASK_BITS: usize = u32::BITS as usize;
 #[inline]
 fn direct_prefix_mask(input: &[u8], position: usize) -> u32 {
     use core::simd::{cmp::SimdPartialEq, Simd};
+    const LANES: usize = match_compare::LANES;
     let start = position - NEARBY_DISTANCE_MASK_BITS;
     let query = &input[position..position + STD_MIN_MATCH];
-    let mut equal = Simd::<u8, NEARBY_DISTANCE_MASK_BITS>::from_slice(
-        &input[start..start + NEARBY_DISTANCE_MASK_BITS],
-    )
-    .simd_eq(Simd::splat(query[0]));
-    for (offset, &byte) in query.iter().enumerate().skip(1) {
-        equal &=
-            Simd::from_slice(&input[start + offset..start + offset + NEARBY_DISTANCE_MASK_BITS])
+    let mut mask = 0u64;
+    // Use the same native-width mask extraction as the ordinary match finder.
+    // On Wasm this visits two 16-byte chunks in address order.
+    for offset in (0..NEARBY_DISTANCE_MASK_BITS).step_by(LANES) {
+        let start = start + offset;
+        let mut equal = Simd::<u8, LANES>::from_slice(&input[start..start + LANES])
+            .simd_eq(Simd::splat(query[0]));
+        for (byte_offset, &byte) in query.iter().enumerate().skip(1) {
+            equal &= Simd::from_slice(&input[start + byte_offset..start + byte_offset + LANES])
                 .simd_eq(Simd::splat(byte));
+        }
+        mask |= equal.to_bitmask() << offset;
     }
     // Bit zero represents the nearest (distance-one) candidate.
-    let [a, b, c, d, _, _, _, _] = equal.to_bitmask().to_le_bytes();
+    let [a, b, c, d, _, _, _, _] = mask.to_le_bytes();
     u32::from_le_bytes([a, b, c, d]).reverse_bits()
 }
 
