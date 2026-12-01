@@ -134,14 +134,15 @@ impl<'io> InputCursor<'io> {
     }
 
     /// Copy live caller input directly to output and consume it.
-    ///
-    /// # Safety
-    /// The current caller input span must not overlap the output cursor's writable span.
-    unsafe fn copy_to_output<'a>(&mut self, output: &'a mut OutputCursor, len: usize) -> &'a [u8] {
+    fn copy_to_output<'a>(&mut self, output: &'a mut OutputCursor, len: usize) -> &'a [u8] {
         assert!(len <= self.avail_in as usize);
-        // SAFETY: input readability follows from the cursor invariant; non-overlap is required from
-        // this method's caller and output bounds are checked by `copy_from_raw`.
-        let copied = unsafe { output.copy_from_raw(self.next_in, len) };
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: this cursor retains readable immutable input, the checked
+        // length is available, and the output cursor owns a disjoint span.
+        let source = unsafe { core::slice::from_raw_parts(self.next_in, len) };
+        let copied = output.write(source);
         self.consume(len);
         copied
     }
@@ -370,43 +371,29 @@ impl OutputCursor<'_> {
         stream.total_out = self.total;
     }
 
-    fn write_all(&mut self, bytes: &[u8]) {
+    /// Copy initialized bytes and expose only the newly initialized output.
+    fn write(&mut self, bytes: &[u8]) -> &[u8] {
         let len = bytes.len();
         assert!(len <= self.remaining as usize);
         if len == 0 {
-            return;
+            return &[];
         }
-
-        // SAFETY: the cursor represents `avail_out` caller-provided writable bytes, and `len` is
-        // checked above. Compression state/pending storage must not overlap the caller output.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.cursor, len) };
+        // SAFETY: the live exclusive output cursor owns at least len bytes,
+        // disjoint from the source slice. The backing may be uninitialized.
+        let destination =
+            unsafe { core::slice::from_raw_parts_mut(self.cursor.cast::<MaybeUninit<u8>>(), len) };
         self.advance(len);
+        destination.write_copy_of_slice(bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) {
+        self.write(bytes);
     }
 
     fn write_some(&mut self, bytes: &[u8]) -> usize {
         let len = Ord::min(bytes.len(), self.remaining as usize);
         self.write_all(&bytes[..len]);
         len
-    }
-
-    /// Copy caller input into output and expose exactly the bytes just initialized.
-    ///
-    /// # Safety
-    /// `source` must be readable for `len` bytes and must not overlap the cursor's writable output.
-    unsafe fn copy_from_raw(&mut self, source: *const u8, len: usize) -> &[u8] {
-        assert!(len <= self.remaining as usize);
-        if len == 0 {
-            return &[];
-        }
-
-        let destination = self.cursor;
-        // SAFETY: guaranteed by the caller contract plus the output bound asserted above.
-        unsafe { core::ptr::copy_nonoverlapping(source, destination, len) };
-        self.advance(len);
-
-        // SAFETY: the copy above initialized exactly this output range, which remains valid for the
-        // duration of the cursor borrow.
-        unsafe { core::slice::from_raw_parts(destination, len) }
     }
 
     fn advance(&mut self, len: usize) {
@@ -505,7 +492,6 @@ impl<'a, 'state, 'io> Compressor<'a, 'state, 'io> {
 
     /// Copy caller input directly to caller output for stored blocks while updating checksums.
     ///
-    /// Copy directly from the raw caller span without materializing another Rust reference.
     /// Checksum the initialized output bytes after the copy.
     pub(crate) fn copy_input_to_output(&mut self, size: usize) -> usize {
         let len = size.min(self.input.avail_in as usize);
@@ -514,9 +500,7 @@ impl<'a, 'state, 'io> Compressor<'a, 'state, 'io> {
             return 0;
         }
 
-        // SAFETY: zlib's direct stored-copy contract requires the caller input/output spans not to
-        // overlap. Input/output bounds and cursor accounting are confined to the cursor methods.
-        let copied = unsafe { self.input.copy_to_output(self.output, len) };
+        let copied = self.input.copy_to_output(self.output, len);
         match self.state.wrap {
             2 => self.state.crc_fold.fold(copied),
             1 => self.checksum.update_adler(copied),
