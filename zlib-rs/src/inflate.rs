@@ -1,12 +1,16 @@
-use core::ffi::{c_char, c_int, c_long, c_void};
+use core::ffi::{c_char, c_int};
+#[cfg(any(test, feature = "__internal-api"))]
+use core::ffi::{c_long, c_void};
 use core::mem::MaybeUninit;
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
+#[cfg(any(test, feature = "__internal-api"))]
 mod back_io;
 mod bitreader;
 #[cfg(feature = "cuda")]
 pub mod gpu_index;
+#[cfg(any(test, feature = "__internal-api"))]
 mod infback;
 mod inffixed_tbl;
 mod inftrees;
@@ -15,11 +19,15 @@ mod writer;
 
 use crate::abi_cursor::advance_abi_bytes;
 use crate::allocate::{ALLOCATION_BLOCK_BYTES, AlignedAllocationBlock, Allocator};
-use crate::c_api::{in_func, internal_state, out_func};
-use crate::output_buffer::{WritableBytes, assume_init_prefix};
+use crate::c_api::internal_state;
+#[cfg(any(test, feature = "__internal-api"))]
+use crate::c_api::{in_func, out_func};
+use crate::output_buffer::WritableBytes;
+#[cfg(any(test, feature = "__internal-api"))]
+use crate::output_buffer::assume_init_prefix;
 use crate::state_ptr::StatePtr;
 use crate::{
-    Code, DEF_WBITS, InflateFlush, MAX_WBITS, MIN_WBITS, ReturnCode,
+    Code, DEF_WBITS, InflateFlush, MAX_WBITS, ReturnCode,
     adler32::adler32,
     c_api::{Z_DEFLATED, gz_header, z_checksum, z_size, z_stream},
     inflate::writer::Writer,
@@ -27,13 +35,17 @@ use crate::{
 
 use crate::crc32::{Crc32Fold, crc32};
 
+#[cfg(any(test, feature = "__internal-api"))]
 pub use self::infback::back_end;
+#[cfg(any(test, feature = "__internal-api"))]
 use self::window::BackWindow;
 pub use self::window::Window;
 use self::{
     bitreader::{BitBuffer, BitReader},
     inftrees::{CodeType, InflateTable, inflate_table},
 };
+#[cfg(any(test, feature = "__internal-api"))]
+use crate::MIN_WBITS;
 
 const INFLATE_STRICT: bool = false;
 
@@ -113,6 +125,7 @@ pub unsafe fn back_init_raw(
 /// `in_` must provide readable, unchanged spans until its next invocation or this function returns.
 /// `out` must not mutate or invalidate the caller-provided output window while this function runs.
 /// Both descriptors must remain valid for their callback's use for the duration of the call.
+#[cfg(any(test, feature = "__internal-api"))]
 pub unsafe fn back(
     strm: &mut InflateStream,
     in_: in_func,
@@ -247,6 +260,7 @@ impl<'a> InflateStream<'a> {
     /// and remain alive for the returned lifetime. There must be no concurrent
     /// exclusive access to the returned stream view.
     #[must_use = "The returned option indicates whether the stream has the requested state."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
         // SAFETY: the caller's validity and lifetime contract is passed
         // unchanged to the kind-checking regular-inflate constructor.
@@ -273,6 +287,7 @@ impl<'a> InflateStream<'a> {
     /// If non-null, the pointer must reference a valid initialized `BackInit`
     /// stream and callback-owned window. The caller must preserve both
     /// lifetimes and exclusive access while the returned view is borrowed.
+    #[cfg(any(test, feature = "__internal-api"))]
     pub unsafe fn from_back_stream_mut(strm: *mut z_stream) -> Option<&'a mut Self> {
         // SAFETY: the caller owns the live BackInit state and window for the
         // returned borrow; the constructor checks the matching state kind.
@@ -378,6 +393,7 @@ pub fn decompress_slice<'a>(
 
 /// Inflates into caller-owned, potentially uninitialized storage without
 /// allocating decoder state. Returns only the initialized output prefix.
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn uncompress<'a>(
     output: &'a mut [MaybeUninit<u8>],
     input: &[u8],
@@ -394,6 +410,7 @@ pub fn uncompress<'a>(
 /// Any bytes after the end of the compressed stream are excluded from the count.
 /// Like [`decompress_slice`], this uses stack-local decoder state and the caller's
 /// output as history.
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn uncompress2<'a>(
     output: &'a mut [MaybeUninit<u8>],
     input: &[u8],
@@ -515,8 +532,8 @@ pub enum Mode {
     Name,
     Comment,
     HCrc,
+    #[cfg(any(test, feature = "__internal-api"))]
     Sync,
-    Mem,
     Length,
     Type,
     TypeDo,
@@ -592,6 +609,7 @@ impl Flags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InflateStateKind {
     Regular,
+    #[cfg(any(test, feature = "__internal-api"))]
     Back,
 }
 
@@ -611,6 +629,7 @@ impl GzipHeaderOutput {
     /// # Safety
     /// The caller guarantees the complete `get_header` contract for this
     /// registration and any copies.
+    #[cfg(any(test, feature = "__internal-api"))]
     const unsafe fn new(head: NonNull<gz_header>) -> Self {
         Self(head)
     }
@@ -851,6 +870,7 @@ pub struct State<'a> {
     total_allocation_size: usize,
 
     // Back-only state stays at the cold tail so regular decode field offsets do not move.
+    #[cfg(any(test, feature = "__internal-api"))]
     back_window: BackWindow<'a>,
 }
 
@@ -878,6 +898,7 @@ impl<'a> State<'a> {
             total: 0,
 
             window: Window::empty(),
+            #[cfg(any(test, feature = "__internal-api"))]
             back_window: BackWindow::empty(),
             head: None,
 
@@ -910,6 +931,7 @@ impl<'a> State<'a> {
     ///
     /// The explicit field list keeps `inflateCopy` semantics reviewable: adding a new state field
     /// requires choosing whether it is copied or rebound instead of silently joining a raw memcpy.
+    #[cfg(any(test, feature = "__internal-api"))]
     fn clone_rebound(
         &self,
         window: Window<'a>,
@@ -924,6 +946,7 @@ impl<'a> State<'a> {
             wbits: self.wbits,
             wrap: self.wrap,
             window,
+            #[cfg(any(test, feature = "__internal-api"))]
             back_window: BackWindow::empty(),
             ncode: self.ncode,
             nlen: self.nlen,
@@ -1070,6 +1093,7 @@ impl<'a> State<'a> {
         self.len_table_ref()[index]
     }
 
+    #[cfg(any(test, feature = "__internal-api"))]
     const fn dist_table_get(&self, index: usize) -> Code {
         self.dist_table_ref()[index]
     }
@@ -2414,9 +2438,7 @@ impl State<'_> {
 
                         break 'label ReturnCode::DataError;
                     }
-                    Mode::Mem => {
-                        break 'label ReturnCode::MemError;
-                    }
+                    #[cfg(any(test, feature = "__internal-api"))]
                     Mode::Sync => {
                         break 'label ReturnCode::StreamError;
                     }
@@ -2598,6 +2620,7 @@ fn copy_fast_match_from_history(
     Ok(())
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 impl FastDecodeOutput for writer::BackWriter<'_> {
     #[inline]
     fn push(&mut self, byte: u8) {
@@ -2851,6 +2874,7 @@ fn inflate_fast_help_impl<const COUNT_BUFFERED_INPUT: bool, O: FastDecodeOutput>
     }
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn prime(stream: &mut InflateStream, bits: i32, value: i32) -> ReturnCode {
     if bits < 0 {
         stream.state.bit_buffer.init_bits();
@@ -2890,6 +2914,7 @@ impl InflateAllocOffsets {
         Self::new(true)
     }
 
+    #[cfg(any(test, feature = "__internal-api"))]
     fn state_only() -> Self {
         Self::new(false)
     }
@@ -2956,6 +2981,7 @@ impl InflateAllocOffsets {
     }
 
     /// Snapshot a live regular inflate state into independent state + window storage.
+    #[cfg(any(test, feature = "__internal-api"))]
     fn clone_state<'a>(
         &self,
         alloc: &Allocator<'a>,
@@ -3143,6 +3169,7 @@ impl State<'_> {
 }
 
 #[must_use = "The count describes the current decode table."]
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn codes_used(stream: &InflateStream) -> usize {
     stream.state.next
 }
@@ -3240,18 +3267,17 @@ fn inflate_bound_io(
 
     stream.adler = z_checksum::from(state.checksum);
 
-    let valid_mode = |mode| !matches!(mode, Mode::Bad | Mode::Mem | Mode::Sync);
-    let not_done = |mode| {
-        !matches!(
-            mode,
-            Mode::Check | Mode::Length | Mode::Bad | Mode::Mem | Mode::Sync
-        )
+    let valid_mode = match state.mode {
+        Mode::Bad => false,
+        #[cfg(any(test, feature = "__internal-api"))]
+        Mode::Sync => false,
+        _ => true,
     };
-
     let must_update_window = state.window.size() != 0
         || (out_written != 0
-            && valid_mode(state.mode)
-            && (not_done(state.mode) || !matches!(flush, InflateFlush::Finish)));
+            && valid_mode
+            && (!matches!(state.mode, Mode::Check | Mode::Length)
+                || !matches!(flush, InflateFlush::Finish)));
 
     let update_checksum =
         state.wrap & 4 != 0 && !cfg!(feature = "__internal-fuzz-disable-checksum");
@@ -3282,6 +3308,7 @@ fn inflate_bound_io(
     }
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 const fn syncsearch(mut got: usize, buf: &[u8]) -> (usize, usize) {
     let len = buf.len();
     let mut next = 0;
@@ -3306,6 +3333,7 @@ const fn syncsearch(mut got: usize, buf: &[u8]) -> (usize, usize) {
 /// Both input cursor fields must be initialized. If `avail_in` is nonzero,
 /// `next_in` must point to that many readable bytes.
 /// Buffers may be replaced between calls.
+#[cfg(any(test, feature = "__internal-api"))]
 pub unsafe fn sync(stream: &mut InflateStream) -> ReturnCode {
     let state = &mut *stream.state;
 
@@ -3373,10 +3401,12 @@ pub unsafe fn sync(stream: &mut InflateStream) -> ReturnCode {
   inflate is waiting for these length bytes.
 */
 #[must_use = "The boolean reports whether the decoder is at a synchronization point."]
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn sync_point(stream: &InflateStream) -> bool {
     matches!(stream.state.mode, Mode::Stored) && stream.state.bit_buffer.bits_in_buffer() == 0
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn copy<'a>(
     dest: &mut MaybeUninit<InflateStream<'a>>,
     source: &InflateStream<'a>,
@@ -3415,6 +3445,7 @@ pub fn copy<'a>(
     ReturnCode::Ok
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn undermine(stream: &mut InflateStream, subvert: i32) -> ReturnCode {
     stream.state.flags.update(Flags::SANE, subvert == 0);
 
@@ -3422,6 +3453,7 @@ pub fn undermine(stream: &mut InflateStream, subvert: i32) -> ReturnCode {
 }
 
 /// Configures whether the checksum is calculated and checked.
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn validate(stream: &mut InflateStream, check: bool) -> ReturnCode {
     if check && stream.state.wrap != 0 {
         stream.state.wrap |= 0b100;
@@ -3433,6 +3465,7 @@ pub fn validate(stream: &mut InflateStream, check: bool) -> ReturnCode {
 }
 
 #[must_use = "The returned mark describes the current inflate position."]
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn mark(stream: &InflateStream) -> c_long {
     // inflateMark inspects only the initialized state machine. The caller may
     // legitimately detach or replace input/output buffers between inflate calls.
@@ -3530,6 +3563,7 @@ pub fn end(stream: &mut InflateStream<'_>) {
 /// * The header and nested destinations must be disjoint from the codec state and caller
 ///   input/output spans of every inflate call that writes into them. Nested destinations
 ///   must also be disjoint from the header itself and remain valid at their advertised capacities.
+#[cfg(any(test, feature = "__internal-api"))]
 pub unsafe fn get_header(stream: &mut InflateStream<'_>, head: *mut gz_header) -> ReturnCode {
     if (stream.state.wrap & 2) == 0 {
         return ReturnCode::StreamError;
@@ -3549,6 +3583,7 @@ pub unsafe fn get_header(stream: &mut InflateStream<'_>, head: *mut gz_header) -
 /// Raw caller-buffer handling belongs to the C ABI layer; the inflate core exposes only checked
 /// slices over the initialized circular window.
 #[must_use = "The returned bytes describe the current history."]
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn dictionary<'stream>(stream: &'stream InflateStream<'_>) -> (&'stream [u8], &'stream [u8]) {
     stream.state.window.dictionary_segments()
 }

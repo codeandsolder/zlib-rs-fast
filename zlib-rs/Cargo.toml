@@ -24,7 +24,7 @@ c-allocator = [] # expose a malloc-based C allocator
 rust-allocator = [] # expose a rust global allocator
 __internal-fuzz = ["arbitrary"]
 __internal-fuzz-disable-checksum = [] # disable checksum validation on inflate
-__internal-test = ["quickcheck"]
+__internal-test = ["quickcheck", "__internal-api"]
 __internal-api = [] # export internal symbols for use in `libz-rs-sys`.
 zlib-debug = [] # internal bit-accounting diagnostics; never logs payload data
 

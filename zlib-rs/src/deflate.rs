@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "__internal-api"))]
+use crate::output_buffer::assume_init_prefix;
 use core::{ffi::CStr, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow, ptr::NonNull};
 
 use crate::{
@@ -6,7 +8,7 @@ use crate::{
     allocate::{ALLOCATION_BLOCK_BYTES, AlignedAllocationBlock, Allocator},
     c_api::{gz_header, internal_state, z_checksum, z_stream},
     crc32::{Crc32Fold, crc32},
-    output_buffer::{WritableBytes, assume_init_prefix},
+    output_buffer::WritableBytes,
     state_ptr::StatePtr,
     weak_slice::{WeakArrayMut, WeakSliceMut},
 };
@@ -254,6 +256,7 @@ impl GzipHeaderRef {
     /// # Safety
     /// The caller guarantees the complete `set_header` contract for the
     /// lifetime of this registration and any copies.
+    #[cfg(any(test, feature = "__internal-api"))]
     const unsafe fn new(head: NonNull<gz_header>) -> Self {
         Self { ptr: head }
     }
@@ -589,6 +592,7 @@ impl<'a> DeflateStream<'a> {
     /// - if not `NULL`, `strm` as initialized using [`init`] or similar
     #[must_use = "The returned option indicates whether the stream has the requested state."]
     #[inline]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
         // SAFETY: the caller guarantees the initialized allocator and state fields.
         unsafe { crate::c_api::checked_state(strm)? };
@@ -598,6 +602,7 @@ impl<'a> DeflateStream<'a> {
     }
 
     #[must_use = "The counts describe pending compressed output."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub fn pending(&self) -> (usize, u8) {
         (
             self.state.bit_writer.pending.len(),
@@ -607,6 +612,7 @@ impl<'a> DeflateStream<'a> {
 
     /// Last number of used bits when going to a byte boundary.
     #[must_use = "The count is needed to track the bit stream."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub fn bits_used(&self) -> u8 {
         self.state.bit_writer.bits_used
     }
@@ -673,6 +679,7 @@ impl Drop for DeflateStream<'_> {
 /// number of elements in hash table
 pub const HASH_SIZE: usize = 65536;
 /// `log2(HASH_SIZE)`
+#[cfg(any(test, feature = "__internal-api"))]
 const HASH_BITS: usize = 16;
 
 /// Maximum value for memLevel in deflateInit2
@@ -804,6 +811,7 @@ let _ = deflate::init(&mut raw, DeflateConfig::default());
 ```
 "
 )]
+#[cfg(any(test, feature = "__internal-api"))]
 pub unsafe fn init(stream: &mut z_stream, config: DeflateConfig) -> ReturnCode {
     // SAFETY: the raw initialization contract is unchanged by the default capacity.
     unsafe { init_with_lit_bufsize(stream, config, None) }
@@ -1162,6 +1170,7 @@ pub fn set_dictionary(stream: &mut DeflateStream, mut dictionary: &[u8]) -> Retu
     ReturnCode::Ok
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn prime(stream: &mut DeflateStream, bits: i32, value: i32) -> ReturnCode {
     // The public zlib argument is signed, while the bit writer works with
     // byte-sized widths. Reject out-of-range values before changing state.
@@ -1209,6 +1218,7 @@ pub fn prime(stream: &mut DeflateStream, bits: i32, value: i32) -> ReturnCode {
     ReturnCode::Ok
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn copy<'a>(
     dest: &mut MaybeUninit<DeflateStream<'a>>,
     source: &DeflateStream<'a>,
@@ -1385,6 +1395,7 @@ const fn lm_set_level(state: &mut State, level: i8, config: algorithm::LevelConf
     state.level = level;
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn tune(
     stream: &mut DeflateStream,
     good_length: usize,
@@ -1659,6 +1670,7 @@ impl<'a> BitWriter<'a> {
         }
     }
 
+    #[cfg(any(test, feature = "__internal-api"))]
     const fn clone_with_pending(&self, pending: Pending<'a>) -> Self {
         Self {
             pending,
@@ -2069,6 +2081,7 @@ impl<'a> State<'a> {
     ///
     /// Keeping this as an explicit field-wise construction makes new state fields a compile-time
     /// clone-policy decision instead of silently including them in a byte-for-byte state copy.
+    #[cfg(any(test, feature = "__internal-api"))]
     fn clone_rebound(
         &self,
         buffers: DeflateAllocBuffers<'a>,
@@ -3986,6 +3999,7 @@ pub fn compress_slice<'a>(
     compress_slice_with_flush(output, input, config, DeflateFlush::Finish)
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn compress<'a>(
     output: &'a mut [MaybeUninit<u8>],
     input: &[u8],
@@ -4018,6 +4032,7 @@ pub fn compress_slice_with_flush<'a>(
 
 /// Compress with an explicitly selected allocator; absence of one is a stream error.
 /// This allows the C API to select its allocator independently of Cargo feature unification.
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn compress_with_flush<'a>(
     output: &'a mut [MaybeUninit<u8>],
     input: &[u8],
@@ -4139,10 +4154,12 @@ pub const fn compress_bound(source_len: usize) -> usize {
 /// lengths; the Rust-facing `compress_bound` instead supplies a true saturating
 /// upper bound. This function intentionally stays separate from that safe API.
 #[must_use = "The bound is needed to size the destination buffer."]
+#[cfg(any(test, feature = "__internal-api"))]
 pub const fn compress_bound_abi(source_len: usize) -> usize {
     compress_bound_help(source_len, ZLIB_WRAPLEN)
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 const fn compress_bound_help(source_len: usize, wrap_len: usize) -> usize {
     source_len // The source size itself */
         // Always at least one byte for any input
@@ -4338,6 +4355,7 @@ impl Heap {
 ///     - `head.extra` is `NULL` or is readable for at least `head.extra_len` bytes
 ///     - `head.name` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
 ///     - `head.comment` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
+#[cfg(any(test, feature = "__internal-api"))]
 pub unsafe fn set_header(stream: &mut DeflateStream<'_>, head: *mut gz_header) -> ReturnCode {
     if stream.state.wrap == 2 {
         stream.state.gzhead = NonNull::new(head).map(|head| {
@@ -4353,6 +4371,7 @@ pub unsafe fn set_header(stream: &mut DeflateStream<'_>, head: *mut gz_header) -
 // zlib format overhead
 const ZLIB_WRAPLEN: usize = 6;
 // gzip format overhead
+#[cfg(any(test, feature = "__internal-api"))]
 const GZIP_WRAPLEN: usize = 18;
 
 const DEFLATE_HEADER_BITS: usize = 3;
@@ -4361,7 +4380,9 @@ const DEFLATE_PAD_BITS: usize = 6;
 const DEFLATE_BLOCK_OVERHEAD: usize =
     (DEFLATE_HEADER_BITS + DEFLATE_EOBS_BITS + DEFLATE_PAD_BITS) >> 3;
 
+#[cfg(any(test, feature = "__internal-api"))]
 const DEFLATE_QUICK_LIT_MAX_BITS: usize = 9;
+#[cfg(any(test, feature = "__internal-api"))]
 const fn deflate_quick_overhead(x: usize) -> usize {
     let sum = x
         .wrapping_mul(DEFLATE_QUICK_LIT_MAX_BITS - 8)
@@ -4387,6 +4408,7 @@ const fn deflate_quick_overhead(x: usize) -> usize {
 /// upper bound of about 14% expansion does not seem onerous for output buffer
 /// allocation.
 #[must_use = "The bound is needed to size the destination buffer."]
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn bound(stream: Option<&DeflateStream>, source_len: usize) -> usize {
     // on windows, c_ulong is only a 32-bit integer
     // A c_ulong can be wider than usize on unusual ABIs. In that case
@@ -4467,6 +4489,7 @@ pub fn bound(stream: Option<&DeflateStream>, source_len: usize) -> usize {
 /// Raw caller-buffer handling belongs to the C ABI layer; the compression core exposes only a
 /// checked slice over its initialized window storage.
 #[must_use = "The returned bytes describe the current history."]
+#[cfg(any(test, feature = "__internal-api"))]
 pub fn dictionary<'stream>(stream: &'stream DeflateStream<'_>) -> &'stream [u8] {
     let state = &*stream.state;
     state
@@ -4739,6 +4762,7 @@ impl DeflateAllocOffsets {
     ///
     /// `aligned` must satisfy the same allocation/lifetime requirements as
     /// [`Self::initialize_buffers`] and must not overlap any source-state allocation.
+    #[cfg(any(test, feature = "__internal-api"))]
     unsafe fn clone_buffers<'a>(
         &self,
         aligned: NonNull<u8>,
@@ -4783,6 +4807,7 @@ impl DeflateAllocOffsets {
     /// Clone a complete deflate state into one independent allocation and rebind every view that
     /// points into the allocation. Caller-owned ABI pointers (for example `gzhead`) intentionally
     /// retain zlib's shallow-copy semantics.
+    #[cfg(any(test, feature = "__internal-api"))]
     fn clone_state<'a>(
         &self,
         alloc: &Allocator<'_>,

@@ -18,6 +18,7 @@ pub struct Window<'a> {
 
 impl Window<'_> {
     #[must_use = "The raw parts must be retained to manage the window allocation."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub const fn into_raw_parts(self) -> (*mut u8, usize) {
         let (ptr, len) = self.buf.into_raw_parts();
         (ptr.cast(), len)
@@ -46,6 +47,7 @@ impl Window<'_> {
     }
 
     #[must_use = "The boolean reports whether the collection is empty."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub const fn is_empty(&self) -> bool {
         self.size() == 0
     }
@@ -56,6 +58,7 @@ impl Window<'_> {
     }
 
     /// Physical storage remains allocated across resets and size changes.
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(super) const fn capacity(&self) -> usize {
         self.buf.len()
     }
@@ -117,6 +120,7 @@ impl Window<'_> {
     }
 
     #[must_use = "The pointer is the result of this accessor."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub const fn as_ptr(&self) -> *const u8 {
         self.buf.as_ptr().cast()
     }
@@ -126,6 +130,7 @@ impl Window<'_> {
     /// Before the circular window fills, all history is one initialized prefix. Once full, `next`
     /// points at the oldest byte, so the logical dictionary is the tail followed by the head.
     #[must_use = "Both returned segments describe the current history."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub fn dictionary_segments(&self) -> (&[u8], &[u8]) {
         let initialized = self.as_slice();
         if self.have < self.size() {
@@ -210,6 +215,7 @@ impl Window<'_> {
     /// # Safety
     /// `ptr` must be valid and uniquely writable for `self.buf.len()` bytes, and must not overlap
     /// this window's backing allocation.
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(super) unsafe fn clone_to(&self, ptr: *mut u8) -> Self {
         let len = self.buf.len();
         let initialized = self.as_slice();
@@ -234,12 +240,14 @@ impl Window<'_> {
 /// materialize a typed byte slice over unwritten tail storage. History is represented only as
 /// "no previous full window" or "one complete previous full window"; the current output prefix is
 /// owned by `BackOutput`.
+#[cfg(any(test, feature = "__internal-api"))]
 #[derive(Debug)]
 pub struct BackWindow<'a> {
     buf: WeakSliceMut<'a, MaybeUninit<u8>>,
     has_full_history: bool,
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 impl BackWindow<'_> {
     /// Bind caller-owned scratch storage without reading or initializing it.
     ///

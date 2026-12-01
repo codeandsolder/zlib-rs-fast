@@ -117,6 +117,7 @@ impl BitBuffer {
     }
 
     #[inline]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub fn start_sync_search(&mut self) -> ([u8; 4], usize) {
         assert!(
             self.bits_used <= 32,

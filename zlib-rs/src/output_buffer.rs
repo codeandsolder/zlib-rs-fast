@@ -56,6 +56,7 @@ unsafe impl WritableBytes for [MaybeUninit<u8>] {
 ///
 /// Every element of `output[..initialized]` must have been initialized as a valid `u8`.
 #[inline]
+#[cfg(any(test, feature = "__internal-api"))]
 pub unsafe fn assume_init_prefix(output: &mut [MaybeUninit<u8>], initialized: usize) -> &mut [u8] {
     assert!(
         initialized <= output.len(),

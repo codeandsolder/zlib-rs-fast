@@ -354,6 +354,7 @@ impl Allocator<'_> {
     }
 
     #[must_use = "A successful allocation must be retained and eventually freed."]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub fn allocate_raw<T>(&self) -> Option<NonNull<T>> {
         NonNull::new(self.allocate_layout(Layout::new::<T>()).cast())
     }
