@@ -23,7 +23,7 @@ use crate::{
     adler32::adler32,
     c_api::{gz_header, z_checksum, z_size, z_stream, Z_DEFLATED},
     inflate::writer::Writer,
-    traceln, Code, InflateFlush, ReturnCode, DEF_WBITS, MAX_WBITS, MIN_WBITS,
+    Code, InflateFlush, ReturnCode, DEF_WBITS, MAX_WBITS, MIN_WBITS,
 };
 
 use crate::crc32::{crc32, Crc32Fold};
@@ -1269,7 +1269,6 @@ fn decode_length_extension(
     back: &mut usize,
 ) -> Result<Mode, ReturnCode> {
     consume_extra_bits(reader, extra, length, back)?;
-    traceln!("inflate: length {}", *length);
     *was = *length;
     Ok(Mode::Dist)
 }
@@ -1293,7 +1292,6 @@ fn decode_distance_extension(
     if INFLATE_STRICT && *offset > dmax {
         return Err(DistanceExtensionError::TooFarBack);
     }
-    traceln!("inflate: distance {}", *offset);
     Ok(Mode::Match)
 }
 
@@ -1459,10 +1457,6 @@ fn copy_pending_match(
 ) -> Result<bool, &'static str> {
     loop {
         if output.is_full() {
-            traceln!(
-                "BufError: writer is full ({} bytes)",
-                output.writer.capacity()
-            );
             return Ok(false);
         }
         if copy_match_bytes(window, sane, offset, length, output)? {
@@ -1487,7 +1481,6 @@ fn accept_length_code(
         return Ok(Mode::Lit);
     }
     if here.op & 32 != 0 {
-        traceln!("inflate:         end of block");
         *back = usize::MAX;
         return Ok(Mode::Type);
     }
@@ -1652,7 +1645,6 @@ impl State<'_> {
                     Mode::Lit => match emit_literal(output, self.length) {
                         Ok(true) => break 'top Mode::Len,
                         Ok(false) => {
-                            traceln!("Ok: writer is full ({} bytes)", output.writer.capacity());
                             return LenDecodeOutcome::break_with(
                                 Mode::Lit,
                                 bit_reader,
@@ -1977,12 +1969,8 @@ impl State<'_> {
         bit_reader.drop_bits(2);
 
         match block_type {
-            0b00 => {
-                traceln!("inflate:     stored block (last = {last})");
-                Ok(Mode::Stored)
-            }
+            0b00 => Ok(Mode::Stored),
             0b01 => {
-                traceln!("inflate:     fixed codes block (last = {last})");
                 self.len_table = Table {
                     codes: Codes::Fixed,
                     bits: 9,
@@ -1993,17 +1981,11 @@ impl State<'_> {
                 };
                 Ok(Mode::Len_)
             }
-            0b10 => {
-                traceln!("inflate:     dynamic codes block (last = {last})");
-                Ok(Mode::Table)
-            }
-            0b11 => {
-                traceln!("inflate:     invalid block type");
-                Err(DispatchExit {
-                    mode: Mode::Bad,
-                    code: self.bad("invalid block type\0"),
-                })
-            }
+            0b10 => Ok(Mode::Table),
+            0b11 => Err(DispatchExit {
+                mode: Mode::Bad,
+                code: self.bad("invalid block type\0"),
+            }),
             _ => unreachable!("two buffered bits yield only values 0..=3"),
         }
     }
@@ -2065,7 +2047,6 @@ impl State<'_> {
             });
         };
         self.length = usize::from(length);
-        traceln!("inflate:     stored length {}", self.length);
         bit_reader.init_bits();
         Ok(Mode::CopyBlock)
     }
@@ -2321,12 +2302,7 @@ impl State<'_> {
         };
         match written {
             Ok(true) => Ok(Some(Mode::Len)),
-            Ok(false) => {
-                if matches!(mode, Mode::Lit) {
-                    traceln!("Ok: writer is full ({} bytes)", output.writer.capacity());
-                }
-                Ok(None)
-            }
+            Ok(false) => Ok(None),
             Err(msg) => Err(DispatchExit {
                 mode: Mode::Bad,
                 code: self.bad(msg),

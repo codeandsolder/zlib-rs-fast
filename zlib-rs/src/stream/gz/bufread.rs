@@ -168,28 +168,20 @@ impl<R: BufRead + Write> Write for GzEncoder<R> {
 /// # Examples
 ///
 /// ```
-/// use std::io::prelude::*;
-/// use std::io;
-/// # use zlib_rs::stream::Compression;
-/// # use zlib_rs::stream::write::GzEncoder;
-/// use zlib_rs::stream::bufread::GzDecoder;
+/// use std::io::{self, Read, Write};
+/// use zlib_rs::stream::{Compression, bufread::GzDecoder, write::GzEncoder};
 ///
-/// # fn main() {
-/// #   let mut e = GzEncoder::new(Vec::new(), Compression::default());
-/// #   e.write_all(b"Hello World").unwrap();
-/// #   let bytes = e.finish().unwrap();
-/// #   println!("{}", decode_reader(bytes).unwrap());
+/// # fn main() -> io::Result<()> {
+/// let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+/// encoder.write_all(b"Hello World")?;
+/// let bytes = encoder.finish()?;
+///
+/// let mut decoder = GzDecoder::new(bytes.as_slice());
+/// let mut decoded = Vec::new();
+/// decoder.read_to_end(&mut decoded)?;
+/// assert_eq!(decoded, b"Hello World");
+/// # Ok(())
 /// # }
-/// #
-/// // Uncompresses a Gz Encoded vector of bytes and returns a string or error
-/// // Here &[u8] implements BufRead
-///
-/// fn decode_reader(bytes: Vec<u8>) -> io::Result<String> {
-///    let mut gz = GzDecoder::new(&bytes[..]);
-///    let mut s = String::new();
-///    gz.read_to_string(&mut s)?;
-///    Ok(s)
-/// }
 /// ```
 #[derive(Debug)]
 pub struct Decoder<R, const MULTI: bool> {

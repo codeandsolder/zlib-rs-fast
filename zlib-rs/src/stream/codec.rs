@@ -15,6 +15,31 @@ use super::mem::{CompressError, DecompressError};
 use super::{Compression, FlushCompress, FlushDecompress, Status};
 use core::mem::MaybeUninit;
 
+// Both directions share the same progress and native error translation contract.
+macro_rules! codec_operations {
+    ($run:ident, $uninit:ident, $flush:ty, $error:ty, $map:ident) => {
+        pub(super) fn $run(
+            &mut self,
+            input: &[u8],
+            output: &mut [u8],
+            flush: $flush,
+        ) -> Result<Status, $error> {
+            let result = self.inner.$run(input, output, flush.into());
+            result.map_err(|source| self.$map(source))
+        }
+
+        pub(super) fn $uninit(
+            &mut self,
+            input: &[u8],
+            output: &mut [MaybeUninit<u8>],
+            flush: $flush,
+        ) -> Result<Status, $error> {
+            let result = self.inner.$uninit(input, output, flush.into());
+            result.map_err(|source| self.$map(source))
+        }
+    };
+}
+
 pub(super) struct Inflate {
     inner: crate::Inflate,
     window_bits: u8,
@@ -49,31 +74,13 @@ impl Inflate {
         }
     }
 
-    pub(super) fn decompress(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-        flush: FlushDecompress,
-    ) -> Result<Status, DecompressError> {
-        let flush = flush.into();
-
-        let result = self.inner.decompress(input, output, flush);
-
-        result.map_err(|source| self.decompress_error(source))
-    }
-
-    pub(super) fn decompress_uninit(
-        &mut self,
-        input: &[u8],
-        output: &mut [MaybeUninit<u8>],
-        flush: FlushDecompress,
-    ) -> Result<Status, DecompressError> {
-        let flush = flush.into();
-
-        let result = self.inner.decompress_uninit(input, output, flush);
-
-        result.map_err(|source| self.decompress_error(source))
-    }
+    codec_operations!(
+        decompress,
+        decompress_uninit,
+        FlushDecompress,
+        DecompressError,
+        decompress_error
+    );
 
     pub(super) fn reset(&mut self, zlib_header: bool) {
         if self.window_bits == MZ_DEFAULT_WINDOW_BITS {
@@ -161,31 +168,13 @@ impl Deflate {
         }
     }
 
-    pub(super) fn compress(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-        flush: FlushCompress,
-    ) -> Result<Status, CompressError> {
-        let flush = flush.into();
-
-        let result = self.inner.compress(input, output, flush);
-
-        result.map_err(|source| self.compress_error(source))
-    }
-
-    pub(super) fn compress_uninit(
-        &mut self,
-        input: &[u8],
-        output: &mut [MaybeUninit<u8>],
-        flush: FlushCompress,
-    ) -> Result<Status, CompressError> {
-        let flush = flush.into();
-
-        let result = self.inner.compress_uninit(input, output, flush);
-
-        result.map_err(|source| self.compress_error(source))
-    }
+    codec_operations!(
+        compress,
+        compress_uninit,
+        FlushCompress,
+        CompressError,
+        compress_error
+    );
 
     pub(super) fn reset(&mut self) {
         self.inner.reset();

@@ -35,11 +35,13 @@ fn write_nonzero<W: Write>(writer: &mut W, buf: &[u8]) -> io::Result<usize> {
 /// use zlib_rs::stream::write::GzEncoder;
 ///
 /// // Vec<u8> implements Write to print the compressed bytes of sample string
-/// # fn main() {
+/// # fn main() -> std::io::Result<()> {
 ///
 /// let mut e = GzEncoder::new(Vec::new(), Compression::default());
-/// e.write_all(b"Hello World").unwrap();
-/// println!("{:?}", e.finish().unwrap());
+/// e.write_all(b"Hello World")?;
+/// let compressed = e.finish()?;
+/// assert!(!compressed.is_empty());
+/// # Ok(())
 /// # }
 /// ```
 #[derive(Debug)]
@@ -209,27 +211,19 @@ impl<W: Write> Drop for GzEncoder<W> {
 /// # Examples
 ///
 /// ```
-/// use std::io::prelude::*;
-/// use std::io;
-/// use zlib_rs::stream::Compression;
-/// use zlib_rs::stream::write::{GzEncoder, GzDecoder};
+/// use std::io::{self, Write};
+/// use zlib_rs::stream::{Compression, write::{GzEncoder, GzDecoder}};
 ///
-/// # fn main() {
-/// #    let mut e = GzEncoder::new(Vec::new(), Compression::default());
-/// #    e.write(b"Hello World").unwrap();
-/// #    let bytes = e.finish().unwrap();
-/// #    assert_eq!("Hello World", decode_writer(bytes).unwrap());
+/// # fn main() -> io::Result<()> {
+/// let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+/// encoder.write_all(b"Hello World")?;
+/// let bytes = encoder.finish()?;
+///
+/// let mut decoder = GzDecoder::new(Vec::new());
+/// decoder.write_all(&bytes)?;
+/// assert_eq!(decoder.finish()?, b"Hello World");
+/// # Ok(())
 /// # }
-/// // Uncompresses a gzip encoded vector of bytes and returns a string or error
-/// // Here Vec<u8> implements Write
-/// fn decode_writer(bytes: Vec<u8>) -> io::Result<String> {
-///    let mut writer = Vec::new();
-///    let mut decoder = GzDecoder::new(writer);
-///    decoder.write_all(&bytes[..])?;
-///    writer = decoder.finish()?;
-///    let return_string = String::from_utf8(writer).expect("String parsing error");
-///    Ok(return_string)
-/// }
 /// ```
 #[derive(Debug)]
 pub struct GzDecoder<W: Write> {

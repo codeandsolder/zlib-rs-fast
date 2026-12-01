@@ -197,30 +197,19 @@ impl<W: Read + Write, const ZLIB: bool> Read for Encoder<W, ZLIB> {
 /// # Examples
 ///
 /// ```
-/// use std::io::prelude::*;
-/// use std::io;
-/// # use zlib_rs::stream::Compression;
-/// # use zlib_rs::stream::write::ZlibEncoder;
-/// use zlib_rs::stream::write::ZlibDecoder;
+/// use std::io::{self, Write};
+/// use zlib_rs::stream::{Compression, write::{ZlibEncoder, ZlibDecoder}};
 ///
-/// # fn main() {
-/// #    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
-/// #    e.write_all(b"Hello World").unwrap();
-/// #    let bytes = e.finish().unwrap();
-/// #    println!("{}", decode_reader(bytes).unwrap());
+/// # fn main() -> io::Result<()> {
+/// let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+/// encoder.write_all(b"Hello World")?;
+/// let bytes = encoder.finish()?;
+///
+/// let mut decoder = ZlibDecoder::new(Vec::new());
+/// decoder.write_all(&bytes)?;
+/// assert_eq!(decoder.finish()?, b"Hello World");
+/// # Ok(())
 /// # }
-/// #
-/// // Uncompresses a Zlib Encoded vector of bytes and returns a string or error
-/// // Here Vec<u8> implements Write
-///
-/// fn decode_reader(bytes: Vec<u8>) -> io::Result<String> {
-///    let mut writer = Vec::new();
-///    let mut z = ZlibDecoder::new(writer);
-///    z.write_all(&bytes[..])?;
-///    writer = z.finish()?;
-///    let return_string = String::from_utf8(writer).expect("String parsing error");
-///    Ok(return_string)
-/// }
 /// ```
 #[derive(Debug)]
 pub struct Decoder<W: Write, const ZLIB: bool> {
