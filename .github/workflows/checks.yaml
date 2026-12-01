@@ -905,3 +905,13 @@ jobs:
       - name: Finalize mandatory sccache
         if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
+
+  merge-gate:
+    name: Zlib validation merge gate
+    needs: [build, cargo-c-dynamic-library, clippy, fuzz, fuzz-aarch64, fuzz-code-coverage, link-c-dynamic-library, miri-focused, miri-libz-rs-sys, miri-simd, miri-vpclmulqdq, miri-zlib-rs, routine-linux, run-flate2-test-suite, symbol-versioning]
+    if: ${{ always() }}
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
+    with:
+      needs-json: ${{ toJSON(needs) }}
+      expected-results: |
+        [["routine-linux","success"],["miri-focused","success"],["fuzz","success"],["link-c-dynamic-library","success"],["run-flate2-test-suite","success"],["build","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"],["clippy","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"],["fuzz-aarch64","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"],["symbol-versioning","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"],["cargo-c-dynamic-library","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"],["miri-zlib-rs","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"],["miri-libz-rs-sys","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"],["miri-vpclmulqdq","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"],["miri-simd","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"],["fuzz-code-coverage","${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/release/')) && 'success' || 'skipped' }}"]]
