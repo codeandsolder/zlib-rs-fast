@@ -148,32 +148,12 @@ enum Width {
 
 impl Width {
     fn supported(self) -> bool {
-        #[cfg(feature = "std")]
-        {
-            match self {
-                Self::Narrow => crate::cpu_features::is_enabled_pclmulqdq(),
-                Self::NarrowAvx => std::is_x86_feature_detected!("avx"),
-                Self::Wide256 => {
-                    std::is_x86_feature_detected!("vpclmulqdq")
-                        && std::is_x86_feature_detected!("avx2")
-                }
-                Self::Wide512 => {
-                    std::is_x86_feature_detected!("vpclmulqdq")
-                        && std::is_x86_feature_detected!("avx512f")
-                }
-            }
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            match self {
-                Self::Narrow => cfg!(target_feature = "pclmulqdq"),
-                Self::NarrowAvx => cfg!(target_feature = "avx"),
-                Self::Wide256 => cfg!(all(target_feature = "vpclmulqdq", target_feature = "avx2")),
-                Self::Wide512 => cfg!(all(
-                    target_feature = "vpclmulqdq",
-                    target_feature = "avx512f"
-                )),
-            }
+        use crate::cpu_features;
+        match self {
+            Self::Narrow => cpu_features::is_enabled_pclmulqdq(),
+            Self::NarrowAvx => cpu_features::is_enabled_avx(),
+            Self::Wide256 => cpu_features::is_enabled_vpclmul256(),
+            Self::Wide512 => cpu_features::is_enabled_vpclmul512(),
         }
     }
 

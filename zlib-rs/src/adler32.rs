@@ -2,28 +2,28 @@
 
 mod simd;
 
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(target_arch = "x86_64")]
 mod weighted;
 
 // Keep small updates on the existing portable fallback. The large-buffer
 // architecture-width SIMD path has a per-block reduction setup cost.
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(target_arch = "x86_64")]
 const AVX2_MIN_INPUT: usize = 1024;
 
 #[must_use = "The checksum is the result of this computation."]
 pub fn adler32(start_checksum: u32, data: &[u8]) -> u32 {
     // Use architecture-width portable SIMD for large updates and retain
     // the existing short-input kernel for incremental updates.
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[cfg(target_arch = "x86_64")]
     if data.len() >= AVX2_MIN_INPUT {
         // Both paths use the same portable SIMD algorithm, specialized to
         // the native register width under an OS-checked CPU feature guard.
-        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
-            // SAFETY: CPU and OS feature detection establish AVX-512F+BW.
+        if crate::cpu_features::is_enabled_avx512_bytes() {
+            // SAFETY: the shared capability check establishes AVX-512F+BW.
             return unsafe { weighted::checksum_avx512(start_checksum, data) };
         }
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime detection establishes AVX2 for CPU and OS.
+        if crate::cpu_features::is_enabled_avx2() {
+            // SAFETY: the shared capability check establishes AVX2.
             return unsafe { weighted::checksum_avx2(start_checksum, data) };
         }
     }
