@@ -185,10 +185,10 @@ fn run() -> BenchResult<()> {
     let mut previous = None;
     for _ in 0..reps {
         let summary = decode(&records)?;
-        if let Some(expected) = previous {
-            if summary != expected {
-                return Err("non-deterministic decoding across repetitions".into());
-            }
+        if let Some(expected) = previous
+            && summary != expected
+        {
+            return Err("non-deterministic decoding across repetitions".into());
         }
         previous = Some(summary);
     }

@@ -1738,8 +1738,8 @@ fn gzgets_error() -> Result<(), ()> {
     let mut buf = [0x5a as c_char; 16];
 
     // gzgets on a null file handle should return null.
-    // SAFETY: the caller provides a live writable buffer of the supplied size and a live handle, or passes a null/invalid argument to exercise the early-error branch.
     assert!(
+        // SAFETY: the writable buffer is live and a null handle is explicitly rejected.
         unsafe {
             gzgets(
                 ptr::null_mut(),

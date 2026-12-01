@@ -1612,7 +1612,7 @@ fn small_window_dictionary_round_trip(
     plain: &[u8],
     previous_dictionary: &[u8],
 ) -> Vec<u8> {
-    let compressed = assert_eq_rs_ng!({
+    assert_eq_rs_ng!({
         let mut encoder_raw = MaybeUninit::<z_stream>::zeroed();
         // SAFETY: writable uninitialized stream storage, matching ABI size
         // and version, and supported raw 9-bit DEFLATE window.
@@ -1734,8 +1734,7 @@ fn small_window_dictionary_round_trip(
         assert_eq!(unsafe { inflateEnd(decoder) }, Z_OK);
 
         compressed_output[..produced].to_vec()
-    });
-    compressed
+    })
 }
 
 #[test]
@@ -2721,7 +2720,7 @@ fn gzip_with_header_encode() -> Vec<u8> {
         ..Default::default()
     };
 
-    let compressed = assert_eq_rs_ng!({
+    assert_eq_rs_ng!({
         let mut raw = MaybeUninit::<z_stream>::zeroed();
         // SAFETY: writable C stream, matching ABI metadata, and valid gzip
         // encoder options remain live across initialization.
@@ -2785,9 +2784,7 @@ fn gzip_with_header_encode() -> Vec<u8> {
         // borrowed gzip header metadata are still alive.
         assert_eq!(unsafe { deflateEnd(stream) }, Z_OK);
         compressed_storage[..produced].to_vec()
-    });
-
-    compressed
+    })
 }
 
 #[test]
@@ -3657,7 +3654,7 @@ fn compress_issue_218_in_chunks(input: &[u8]) -> Vec<u8> {
         strategy: Strategy::Default,
     };
 
-    let compressed = assert_eq_rs_ng!({
+    assert_eq_rs_ng!({
         let mut header = gz_header {
             text: 825_307_441,
             time: 14641,
@@ -3769,9 +3766,7 @@ fn compress_issue_218_in_chunks(input: &[u8]) -> Vec<u8> {
         assert_eq!(unsafe { deflateEnd(stream) }, Z_OK);
         encoded.truncate(produced);
         encoded
-    });
-
-    compressed
+    })
 }
 
 /// Return the exact unwritten suffix of an initialized output buffer,
