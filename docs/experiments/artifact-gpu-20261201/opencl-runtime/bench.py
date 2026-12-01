@@ -301,7 +301,7 @@ def hybrid(paths,kernel_file,cap,rounds):
     ctx=newctx()
     if not ctx: raise RuntimeError("zstd context allocation")
     zcheck(param(ctx,100,1)); zcheck(param(ctx,1009,1)) # validate sequence bounds
-    zcheck(param(ctx,1008,0))
+    zcheck(param(ctx,1008,0)); zcheck(param(ctx,105,3))
     print("mode,cap,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms,gpu_wall_ms,gpu_cpu_ms,entropy_wall_ms,entropy_cpu_ms,sequence_bytes")
     try:
         # CPU baseline on identical frame boundaries.
