@@ -64,3 +64,34 @@ assert_eq!(decoded, input);
 For multiple independent streams, pass the same jobs to
 `compress_slices_batch` or `decompress_slices_batch`; the optional
 `BatchCodec` executes jobs concurrently on a caller-owned pool.
+
+### Native CUDA match search
+
+The optional `cuda` feature enables the same GPU match-search API on NVIDIA CUDA devices, including WSL2. Select a device explicitly with `GpuMatchSearcher::new(Some("cuda:0"))`. A CUDA driver and NVRTC runtime compatible with the selected toolkit ABI are required at runtime; Vulkan remains the default backend. The CUDA batch backend builds predecessor chains on-device, reconciles independent lazy-parse segments, groups them into entropy blocks by token count, and performs Huffman construction, bit emission, checksums and output compaction entirely on-device. Only decoded window bytes, compact compressed bytes and four metadata words cross the bus. The default resident window is 16 MiB (explicit windows are bounded to 64 MiB); history is retained across windows. Capped outputs return the initialized prefix and stop at the first exhausted window. Default, filtered and fixed LZ strategies are supported with raw, zlib and gzip framing. For benchmarking the older dense match-table path, select `cuda-match:0`. Vulkan retains the match-table backend.
+
+### Compressed-input CUDA transcoding
+
+With `cuda`, `GpuMatchSearcher::recompress_zlib` accepts a complete RFC 1950
+member without a preset dictionary. Decoded data stays on the device. The
+optional device entropy index handles eligible compressed sources; the same
+GPU decode/encode pipeline uses a bounded host structural scanner when the
+speculative index exceeds its resource limits. Sources larger than 8 MiB use
+that scanner directly. Trailing bytes are rejected when the whole source is
+validated.
+
+`GpuTranscodeOptions` sets the output and decoded-size limits, minimum decoded
+size for GPU routing, compression configuration, search budget, and window
+size (at most 64 MiB per window). Check `supports_zlib_transcode` for supported
+configurations. `Ok(None)` means the source is below the routing threshold;
+`Ok(Some(result))` carries the codec return code and initialized output prefix.
+`ReturnCode::Ok` means the complete source Adler-32 was checked. `BufError`
+may return a capped prefix without validating the unprocessed tail; `DataError`
+reports invalid input. A `GpuMatchError` indicates a device or configuration
+failure, rather than a codec return code.
+
+With `parallel`, `BatchCodec::recompress_zlib_batch` schedules independent
+members on its existing worker pool and returns results in input order. The
+searcher's resident lanes share a conservative VRAM admission budget;
+`cuda_resident_stats` exposes current and peak reservations and lane counts.
+One oversized job may be admitted alone to avoid waiting indefinitely on a
+small device; reservations are estimates, not measured VRAM use.
