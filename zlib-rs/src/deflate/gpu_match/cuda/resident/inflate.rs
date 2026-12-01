@@ -122,7 +122,7 @@ struct GroupBounds {
 
 impl GroupBounds {
     fn new(count: u32, start: u32, end: u32) -> Result<Self, GpuMatchError> {
-        if !(1..=MAX_BATCH_SEGMENTS as u32).contains(&count)
+        if !(1..=MAX_BATCH_SEGMENTS).contains(&(count as usize))
             || end <= start
             || u64::from(end - start) > u64::from(count) * MAX_SEGMENT as u64
         {
@@ -145,7 +145,7 @@ impl GroupBounds {
             || self.start >= target
             || u64::from(self.end) > u64::from(target) + MAX_SEGMENT as u64
             || (self.end - cursor.origin) as usize > raw_len
-            || !(256..=HISTORY as u32).contains(&window)
+            || !(256..=HISTORY).contains(&(window as usize))
             || !window.is_power_of_two()
         {
             return Err(GpuMatchError::Message(
@@ -190,12 +190,13 @@ fn validate_host_segment(
             segment.header_bit >= first.start_bit
         };
     let consecutive = previous.is_none_or(|previous| {
+        let contiguous_payload = segment.start_bit == previous.end_bit;
         segment.start == previous.end
             && if segment.header_bit == previous.header_bit {
                 !previous.ends_block
                     && segment.header_end_bit == previous.header_end_bit
                     && segment.kind == previous.kind
-                    && segment.start_bit == previous.end_bit
+                    && contiguous_payload
             } else {
                 segment.header_bit >= previous.end_bit
             }
@@ -861,7 +862,7 @@ mod tests {
         assert!(cursor.history_move(cursor.origin + 1, 900, 898).is_err());
         assert!(GroupBounds::new(0, 0, 1).is_err());
         assert!(GroupBounds::new(1, 5, 4).is_err());
-        assert!(GroupBounds::new(1, 0, MAX_SEGMENT as u32 + 1).is_err());
+        assert!(GroupBounds::new(1, 0, u32::try_from(MAX_SEGMENT).map_err(failure)? + 1).is_err());
         let valid = GroupBounds::new(1, cursor.decoded, u32::MAX)?;
         valid.validate_decode(&cursor, u32::MAX, 32768, 1000)?;
         for window in [0, 128, 257, 65536] {
@@ -984,7 +985,7 @@ mod tests {
             drop(guard);
             assert_eq!(&output[..3], &[0; 3]);
             for (&symbol, &byte) in symbols.iter().zip(&output[3..]) {
-                assert_eq!(byte, if symbol < 256 { symbol as u8 } else { seeds[usize::from(symbol - 256)] });
+                assert_eq!(byte, if symbol < 256 { u8::try_from(symbol).map_err(failure)? } else { seeds[usize::from(symbol - 256)] });
             }
             Ok(())
         })?;

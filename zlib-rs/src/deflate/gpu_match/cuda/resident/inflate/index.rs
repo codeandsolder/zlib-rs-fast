@@ -380,7 +380,7 @@ mod tests {
             [0, 1, 1, 16],
             [0, 1, 0, 0],
             [0, 2, 0, 16],
-            [0, 1, 0, MAX_SEGMENT as u32 + 1],
+            [0, 1, 0, u32::try_from(MAX_SEGMENT).map_err(failure)? + 1],
         ] {
             assert!(validate_groups(&invalid, 1, 16, 16).is_err());
         }
