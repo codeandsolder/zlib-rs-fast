@@ -217,6 +217,7 @@ mod partial_abi {
         raw: z_streamp,
         codec: Codec,
         base: zlib_rs::allocate::Allocator<'static>,
+        allocation_size: usize,
         allocations: usize,
         frees: usize,
         detached: bool,
@@ -230,6 +231,10 @@ mod partial_abi {
     ) -> *mut c_void {
         // SAFETY: the fixture supplies this live exclusive context through all callbacks.
         let context = unsafe { &mut *opaque.cast::<TeardownContext>() };
+        let Some(bytes) = (items as usize).checked_mul(size as usize) else {
+            return null_mut();
+        };
+        context.allocation_size = bytes;
         context.allocations += 1;
         // SAFETY: the built-in allocator accepts the same allocation request.
         unsafe { (context.base.zalloc())(context.base.opaque(), items, size) }
@@ -246,8 +251,11 @@ mod partial_abi {
             // the repeated end must reject it without another callback.
             context.repeated_end = unsafe { context.codec.end(context.raw) };
         }
-        // SAFETY: the matching allocation callback returned this exact pointer.
-        unsafe { (context.base.zfree())(context.base.opaque(), pointer) };
+        // The raw Rust free callback needs the original allocation size;
+        // the C free callback ignores its opaque argument.
+        let size = &raw mut context.allocation_size;
+        // SAFETY: the matching allocator returned this exact pointer and size.
+        unsafe { (context.base.zfree())(size.cast(), pointer) };
     }
 
     #[test]
@@ -263,6 +271,7 @@ mod partial_abi {
                 raw,
                 codec,
                 base,
+                allocation_size: 0,
                 allocations: 0,
                 frees: 0,
                 detached: false,

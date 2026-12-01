@@ -321,7 +321,7 @@ mod tests {
         use crate::deflate::{DeflateConfig, DeflateStream, end};
 
         for (level, rolling, max_chain, good_match) in [(8, false, 76, 18), (9, true, 4_096, 32)] {
-            let mut stream = DeflateStream::new(DeflateConfig::new(level))?;
+            let stream = DeflateStream::new(DeflateConfig::new(level))?;
             assert_eq!(
                 matches!(stream.state.hash_calc_variant, HashCalcVariant::Roll),
                 rolling,
