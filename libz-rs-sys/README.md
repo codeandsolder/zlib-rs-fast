@@ -1,7 +1,6 @@
-This crate is a C API for [zlib-rs](https://docs.rs/zlib-rs/latest/zlib_rs/). The API is broadly equivalent to [`libz-sys`](https://docs.rs/libz-sys/latest/libz_sys/) and [`zlib-ng-sys`](https://docs.rs/libz-ng-sys/latest/libz_ng_sys/).
+This crate is the C API for the [zlib-rs-fast fork](https://github.com/codeandsolder/zlib-rs-fast). The API is broadly equivalent to [`libz-sys`](https://docs.rs/libz-sys/latest/libz_sys/) and [`zlib-ng-sys`](https://docs.rs/libz-ng-sys/latest/libz_ng_sys/).
 
-From a rust perspective, this API is not very ergonomic. Use the [`flate2`](https://crates.io/crates/flate2) crate for a more
-ergonomic rust interface to zlib.
+For Rust applications, prefer `zlib_rs::stream` or the fork’s [Flate2 facade](https://github.com/codeandsolder/zlib-rs-fast/tree/main/flate2).
 
 ## Features
 
@@ -9,18 +8,9 @@ ergonomic rust interface to zlib.
 
 Add a custom prefix to all exported symbols.
 
-The value of the `LIBZ_RS_SYS_PREFIX` is used as a prefix for all exported symbols. For example:
-
-```text
-> LIBZ_RS_SYS_PREFIX="MY_CUSTOM_PREFIX" cargo build -p libz-rs-sys --features=custom-prefix
-   Compiling libz-rs-sys v0.2.1 (/home/folkertdev/rust/zlib-rs/libz-rs-sys)
-    Finished `dev` profile [optimized + debuginfo] target(s) in 0.21s
-> objdump -tT target/debug/liblibz_rs_sys.so | grep "uncompress"
-0000000000081028 l     O .got	0000000000000000              _ZN7zlib_rs7inflate10uncompress17he7d985e55c58a189E$got
-000000000002c570 l     F .text	00000000000001ef              _ZN7zlib_rs7inflate10uncompress17he7d985e55c58a189E
-0000000000024330 g     F .text	000000000000008e              MY_CUSTOM_PREFIXuncompress
-0000000000024330 g    DF .text	000000000000008e  Base        MY_CUSTOM_PREFIXuncompress
-```
+The compile-time `LIBZ_RS_SYS_PREFIX` setting supplies the prefix when
+`custom-prefix` is enabled. See the [standalone C library instructions](https://github.com/codeandsolder/zlib-rs-fast/tree/main/libz-rs-sys-cdylib#symbol-prefix)
+for building and verifying exported symbols. This crate itself is a Rust library, not the standalone shared object.
 
 **`c-allocator`, `rust-allocator`**
 
@@ -109,7 +99,7 @@ struct z_stream {
 }
 ```
 
-These functions can run arbitrary logic, so long as they satisfy their contract. This mechanism can be used e.g. on embedded systems to use an array in static memory as the working memory for (de)compression. For more information see the [`z_stream`](https://docs.rs/zlib-rs/latest/zlib_rs/c_api/struct.z_stream.html) documentation.
+These functions can run arbitrary logic, so long as they satisfy their contract. This mechanism can be used e.g. on embedded systems to use an array in static memory as the working memory for (de)compression. For more information see the [`z_stream`](https://github.com/codeandsolder/zlib-rs-fast/blob/main/zlib-rs/src/c_api.rs) documentation.
 
 For convenience we provide two default memory allocators:
 
@@ -127,30 +117,8 @@ The zlib library supports compression levels 0 up to and including 9. The level 
 - level 6: default (a good tradeoff between speed and compression ratio)
 - level 9: best compression
 
-Beyond this intuition, the exact behavior of the compression levels is not specified. The implementation of `zlib-rs` follows the implementation of [`zlib-ng`](https://github.com/zlib-ng/zlib-ng), and deviates from the one in stock zlib.
-
-In particular, our compression level 1 is extremely fast, but also just does not compress that well. On the `silesia-small.tar` input file, we see these output sizes:
-
-| implementation | compression level | output size (mb) |
-| --- | --- | --- |
-| -     | 0 | `15.74` |
-| stock | 1 | ` 7.05` |
-| rs    | 1 | ` 8.52` |
-| rs    | 2 | ` 6.90` |
-| rs    | 4 | ` 6.55` |
-
-But, `zlib-rs` is much faster than stock zlib. In our benchmarks, it is only at level 4 that we spend roughly as much time as stock zlib on level 1:
-
-| implementation | compression level | wall time (ms) |
-| --- | --- | --- |
-| stock | 1 | 185 |
-| rs | 2 | 139 |
-| rs | 4 | 181 |
-
-In our example, the main options are:
-
-- level 1: worse compression, but much faster
-- level 2: equivalent compression, but significantly faster
-- level 4: better compression, at the same speed
-
-In summary, when you upgrade from stock zlib, we recommend that you benchmark on your data and target platform, and pick the right compression level for your use case.
+The exact search budgets and algorithms vary across implementations and
+compression levels. This fork has different preset tuning from stock zlib,
+zlib-ng and upstream zlib-rs. Compare compressed bytes as well as elapsed time
+on the same inputs and hardware; equal numeric levels need not represent
+equal compression quality. See the [benchmarking procedure](https://github.com/codeandsolder/zlib-rs-fast/blob/main/docs/benchmarking.md).

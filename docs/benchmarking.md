@@ -6,11 +6,9 @@ Those runners are not registered here. This fork uses the in-tree benchmark
 harness on explicitly selected, controlled machines instead.
 
 Run from the exact source checkout with the repository's pinned Rust toolchain
-and the existing managed sccache wrapper:
+and the existing managed sccache configuration. Do not start a separate cache or override the fleet configuration:
 
 ```sh
-export RUSTC_WRAPPER=/usr/local/libexec/sccache-client
-export CARGO_INCREMENTAL=0
 cargo bench --locked -p zlib-rs --bench single
 cargo bench --locked -p zlib-rs --bench batch --features parallel
 ```

@@ -18,9 +18,9 @@ resolver = "2"
 version = "0.6.8"
 edition = "2021"
 license = "Zlib"
-repository = "https://github.com/trifectatechfoundation/zlib-rs"
-description = "A memory-safe zlib implementation written in rust"
-publish = true
+repository = "https://github.com/codeandsolder/zlib-rs-fast"
+description = "Rust zlib and DEFLATE codec fork with native streaming and C APIs"
+publish = false
 
 [profile.release]
 debug = true

@@ -1,8 +1,8 @@
-A pure-rust implementation of [zlib](https://www.zlib.net/manual.html).
+A Rust implementation of [zlib](https://www.zlib.net/manual.html).
 
-This is a low-level implementation crate for use in libraries like `flate2` and `rustls`. For a more high-level interface, use [`flate2`](https://crates.io/crates/flate2).
+This is the codec crate of the [zlib-rs-fast fork](https://github.com/codeandsolder/zlib-rs-fast). For high-level streaming I/O, use `zlib_rs::stream` with the `std` feature or the fork’s [Flate2 facade](https://github.com/codeandsolder/zlib-rs-fast/tree/main/flate2).
 
-For a [zlib](https://www.zlib.net/manual.html) -compatible rust api of this crate, see [`libz-rs-sys`](https://crates.io/crates/libz-rs-sys). For instructions on integrating zlib-rs into a C library, see [`libz-rs-sys-cdylib`](https://crates.io/crates/libz-rs-sys-cdylib).
+For the zlib-compatible C API, see [`libz-rs-sys`](https://github.com/codeandsolder/zlib-rs-fast/tree/main/libz-rs-sys). For the shared or static C library, see [`libz-rs-sys-cdylib`](https://github.com/codeandsolder/zlib-rs-fast/tree/main/libz-rs-sys-cdylib).
 
 ## Example
 
