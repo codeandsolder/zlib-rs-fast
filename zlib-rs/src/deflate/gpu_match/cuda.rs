@@ -239,6 +239,6 @@ impl CudaBackend {
             .stream
             .clone_dtoh(&workspace.results.slice(..len))
             .map_err(failure)?;
-        Ok(GpuMatchTable { entries })
+        GpuMatchTable::from_device_entries(entries, size, distance)
     }
 }
