@@ -68,23 +68,28 @@ pub struct DeflateStream<'a> {
 
 crate::abi_cursor::assert_stream_layout!(DeflateStream<'static>);
 
-#[derive(Clone, Copy)]
-pub struct InputCursor {
+struct InputCursor<'io> {
     next_in: *mut crate::c_api::Bytef,
     pub(crate) avail_in: crate::c_api::uInt,
     pub(crate) total_in: crate::c_api::z_size,
     // Only bytes consumed during this Compressor invocation can be reread from behind next_in.
     // A prior invocation's buffer may already have been freed by the caller.
-    initial_capacity: crate::c_api::uInt,
+    start_in: *mut crate::c_api::Bytef,
+    _input: PhantomData<&'io [u8]>,
 }
 
-impl InputCursor {
-    const fn from_stream(stream: &DeflateStream<'_>) -> Self {
+impl<'io> InputCursor<'io> {
+    /// # Safety
+    /// The caller must keep the entire input span readable and unchanged for
+    /// the cursor lifetime, including any contiguous bytes offered by a slice budget.
+    /// Only zero-length input may use a null pointer.
+    const unsafe fn from_stream(stream: &DeflateStream<'_>) -> Self {
         Self {
             next_in: stream.next_in,
             avail_in: stream.avail_in,
             total_in: stream.total_in,
-            initial_capacity: stream.avail_in,
+            start_in: stream.next_in,
+            _input: PhantomData,
         }
     }
 
@@ -94,7 +99,7 @@ impl InputCursor {
         stream.total_in = self.total_in;
     }
 
-    fn from_slice(bytes: &[u8], total_in: crate::c_api::z_size) -> Option<Self> {
+    fn from_slice(bytes: &'io [u8], total_in: crate::c_api::z_size) -> Option<Self> {
         // The caller supplies the retained dictionary tail (at most 32 KiB). Keep this
         // conversion fallible so a future general slice caller cannot silently truncate it.
         let avail_in = crate::c_api::uInt::try_from(bytes.len()).ok()?;
@@ -102,7 +107,8 @@ impl InputCursor {
             next_in: bytes.as_ptr().cast_mut(),
             avail_in,
             total_in,
-            initial_capacity: avail_in,
+            start_in: bytes.as_ptr().cast_mut(),
+            _input: PhantomData,
         })
     }
 
@@ -134,8 +140,10 @@ impl InputCursor {
     }
 
     /// Bytes advanced through this cursor since it was bound to the current caller input.
-    const fn consumed_here(&self) -> usize {
-        (self.initial_capacity - self.avail_in) as usize
+    fn consumed_here(&self) -> usize {
+        // Both pointers belong to the same contiguous span. Measuring from
+        // the start rather than the first ABI chunk also handles budget refills.
+        self.next_in.addr() - self.start_in.addr()
     }
 
     /// Copy bytes immediately preceding the current input cursor into the LZ history window.
@@ -313,19 +321,24 @@ impl<'a> GzipHeaderRef<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct OutputCursor {
+struct OutputCursor<'io> {
     cursor: *mut crate::c_api::Bytef,
     pub(crate) remaining: crate::c_api::uInt,
     pub(crate) total: crate::c_api::z_size,
+    _output: PhantomData<&'io mut [MaybeUninit<u8>]>,
 }
 
-impl OutputCursor {
-    const fn from_stream(stream: &DeflateStream<'_>) -> Self {
+impl OutputCursor<'_> {
+    /// # Safety
+    /// The caller must grant exclusive writable access to the output span for
+    /// the cursor lifetime, including contiguous bytes offered by budget refills.
+    /// Only zero-length output may use a null pointer.
+    const unsafe fn from_stream(stream: &DeflateStream<'_>) -> Self {
         Self {
             cursor: stream.next_out,
             remaining: stream.avail_out,
             total: stream.total_out,
+            _output: PhantomData,
         }
     }
 
@@ -384,21 +397,13 @@ impl OutputCursor {
 /// A driver turn borrows the snapshots while compression state is borrowed
 /// separately. Every turn commits the input, output, and checksum together,
 /// including when it yields for more input, output, or match-search work.
-struct CallCursors {
-    input: InputCursor,
-    output: OutputCursor,
+struct CallCursors<'io> {
+    input: InputCursor<'io>,
+    output: OutputCursor<'io>,
     checksum: StreamChecksum,
 }
 
-impl CallCursors {
-    const fn from_stream(stream: &DeflateStream<'_>) -> Self {
-        Self {
-            input: InputCursor::from_stream(stream),
-            output: OutputCursor::from_stream(stream),
-            checksum: StreamChecksum::from_stream(stream),
-        }
-    }
-
+impl CallCursors<'_> {
     const fn apply(self, stream: &mut DeflateStream<'_>) {
         self.input.apply(stream);
         self.output.apply(stream);
@@ -406,12 +411,22 @@ impl CallCursors {
     }
 
     /// The stream's raw ABI fields are only rebound on entry and commit.
+    ///
+    /// # Safety
+    /// All input and output bytes offered during the operation must satisfy
+    /// the raw I/O contract of [deflate], including any budget refills.
     #[inline]
-    fn with_state<'state, R>(
+    unsafe fn with_state<'state, R>(
         stream: &mut DeflateStream<'state>,
-        operation: impl FnOnce(&mut State<'state>, &mut Self) -> R,
+        operation: impl for<'io> FnOnce(&mut State<'state>, &mut CallCursors<'io>) -> R,
     ) -> R {
-        let mut cursors = Self::from_stream(stream);
+        let mut cursors = CallCursors {
+            // SAFETY: the caller guarantees the complete disjoint input and output spans.
+            input: unsafe { InputCursor::from_stream(stream) },
+            // SAFETY: the output is exclusively writable for the entire operation.
+            output: unsafe { OutputCursor::from_stream(stream) },
+            checksum: StreamChecksum::from_stream(stream),
+        };
         let result = operation(&mut stream.state, &mut cursors);
         cursors.apply(stream);
         result
@@ -423,18 +438,18 @@ impl CallCursors {
 /// `DeflateStream` is constrained by the public zlib ABI. Algorithms operate on this
 /// Rust-owned view instead: compression state is borrowed separately from independent input and
 /// output cursors, which are committed back to the ABI shell when the algorithm returns.
-pub struct Compressor<'a, 'state> {
+struct Compressor<'a, 'state, 'io> {
     pub(crate) state: &'a mut State<'state>,
-    pub(crate) input: &'a mut InputCursor,
-    pub(crate) output: &'a mut OutputCursor,
+    pub(crate) input: &'a mut InputCursor<'io>,
+    pub(crate) output: &'a mut OutputCursor<'io>,
     pub(crate) checksum: &'a mut StreamChecksum,
 }
 
-impl<'a, 'state> Compressor<'a, 'state> {
+impl<'a, 'state, 'io> Compressor<'a, 'state, 'io> {
     const fn new(
         state: &'a mut State<'state>,
-        input: &'a mut InputCursor,
-        output: &'a mut OutputCursor,
+        input: &'a mut InputCursor<'io>,
+        output: &'a mut OutputCursor<'io>,
         checksum: &'a mut StreamChecksum,
     ) -> Self {
         Self {
@@ -468,9 +483,8 @@ impl<'a, 'state> Compressor<'a, 'state> {
 
     /// Copy caller input directly to caller output for stored blocks while updating checksums.
     ///
-    /// Deliberately does not construct a Rust slice over `next_in`: zlib permits the caller to
-    /// mutate input memory concurrently. We checksum the output copy, which is stable after the raw
-    /// copy has completed.
+    /// Copy directly from the raw caller span without materializing another Rust reference.
+    /// Checksum the initialized output bytes after the copy.
     pub(crate) fn copy_input_to_output(&mut self, size: usize) -> usize {
         let len = size.min(self.input.avail_in as usize);
         assert!(len <= self.output.remaining as usize);
@@ -505,22 +519,27 @@ impl<'a, 'state> Compressor<'a, 'state> {
     }
 }
 
-fn with_compressor<'state, R>(
+/// # Safety
+/// The attached input/output spans must satisfy the raw I/O contract of [deflate].
+unsafe fn with_compressor<'state, R>(
     stream: &mut DeflateStream<'state>,
-    f: impl FnOnce(&mut Compressor<'_, 'state>) -> R,
+    f: impl for<'io> FnOnce(&mut Compressor<'_, 'state, 'io>) -> R,
 ) -> R {
     // `data_type` is public z_stream metadata, so honor caller overrides at each ABI entry. The
     // encoder owns the working copy in State and publishes any lazy detection result on return.
     stream.state.data_type = stream.data_type;
-    let result = CallCursors::with_state(stream, |state, cursors| {
-        let mut compressor = Compressor::new(
-            state,
-            &mut cursors.input,
-            &mut cursors.output,
-            &mut cursors.checksum,
-        );
-        f(&mut compressor)
-    });
+    // SAFETY: the caller guarantees the disjoint live I/O spans during this operation.
+    let result = unsafe {
+        CallCursors::with_state(stream, |state, cursors| {
+            let mut compressor = Compressor::new(
+                state,
+                &mut cursors.input,
+                &mut cursors.output,
+                &mut cursors.checksum,
+            );
+            f(&mut compressor)
+        })
+    };
     stream.data_type = stream.state.data_type;
     result
 }
@@ -919,7 +938,23 @@ const fn unflushed_block_span(strstart: usize, block_start: isize) -> (Option<us
     }
 }
 
-pub fn params(stream: &mut DeflateStream, level: i32, strategy: Strategy) -> ReturnCode {
+/// Change compression parameters, potentially flushing a block to caller output.
+///
+/// # Safety
+/// The attached input/output spans must satisfy the raw I/O contract of [deflate]
+/// whenever this call needs to flush a block.
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r"
+```compile_fail,E0133
+use zlib_rs::deflate::{self, DeflateStream, Strategy};
+fn change_level(stream: &mut DeflateStream<'_>) {
+    let _ = deflate::params(stream, 9, Strategy::Default);
+}
+```
+"
+)]
+pub unsafe fn params(stream: &mut DeflateStream, level: i32, strategy: Strategy) -> ReturnCode {
     let level = if level == crate::c_api::Z_DEFAULT_COMPRESSION {
         6
     } else {
@@ -950,7 +985,8 @@ pub fn params(stream: &mut DeflateStream, level: i32, strategy: Strategy) -> Ret
     let changes_hash = state.level != level && state.hash_calc_variant != next_hash;
     if (requires_boundary || changes_hash) && state.last_flush != -2 {
         // Flush the last buffer.
-        let err = deflate(stream, DeflateFlush::Block);
+        // SAFETY: the caller guarantees the raw I/O spans for this flush.
+        let err = unsafe { deflate(stream, DeflateFlush::Block) };
         if err == ReturnCode::StreamError {
             return err;
         }
@@ -2440,7 +2476,7 @@ fn stored_block_length_fields(length: usize) -> [u8; 4] {
 
 fn read_buf_window_core(
     state: &mut State<'_>,
-    input: &mut InputCursor,
+    input: &mut InputCursor<'_>,
     checksum: &mut StreamChecksum,
     offset: usize,
     size: usize,
@@ -2495,11 +2531,7 @@ fn emit_stored_block_header(state: &mut State, stored_len: usize, is_last: bool)
 ///
 /// Panics if the input range is outside the initialized window, the stored payload is
 /// larger than the 16-bit DEFLATE length field, or the pending-output buffer is too small.
-pub fn zng_tr_stored_block(
-    state: &mut State,
-    window_range: core::ops::Range<usize>,
-    is_last: bool,
-) {
+fn zng_tr_stored_block(state: &mut State, window_range: core::ops::Range<usize>, is_last: bool) {
     // Validate both the window range and format width before emitting the header.
     let stored_len = state.window.filled()[window_range.clone()].len();
     emit_stored_block_header(state, stored_len, is_last);
@@ -2528,9 +2560,9 @@ pub const WANT_MIN_MATCH: usize = 4;
 pub const MIN_LOOKAHEAD: usize = STD_MAX_MATCH + STD_MIN_MATCH + 1;
 
 #[inline]
-pub fn fill_window_core(
+fn fill_window_core(
     state: &mut State<'_>,
-    input: &mut InputCursor,
+    input: &mut InputCursor<'_>,
     checksum: &mut StreamChecksum,
 ) {
     fill_window_core_with_hash_maintenance(state, input, checksum, true);
@@ -2541,9 +2573,9 @@ pub fn fill_window_core(
 /// Panics if the internal ring-buffer cursor invariants are violated:
 /// a nonempty input read must always have room for at least two bytes.
 #[inline]
-pub fn fill_window_core_with_hash_maintenance(
+fn fill_window_core_with_hash_maintenance(
     state: &mut State<'_>,
-    input: &mut InputCursor,
+    input: &mut InputCursor<'_>,
     checksum: &mut StreamChecksum,
     maintain_hash_chain: bool,
 ) {
@@ -3268,7 +3300,7 @@ fn encode_block_core(state: &mut State<'_>, is_last: bool) {
 /// only the not-yet-buffered suffix, using state.gzindex after an output pause.
 /// FHCRC's own two bytes must not become part of the header CRC accumulator.
 fn flush_bytes(
-    stream: &mut Compressor<'_, '_>,
+    stream: &mut Compressor<'_, '_, '_>,
     mut bytes: &[u8],
     update_header_crc: bool,
 ) -> ControlFlow<ReturnCode> {
@@ -3314,7 +3346,27 @@ fn flush_bytes(
     ControlFlow::Continue(())
 }
 
-pub fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
+/// Compress through the raw ABI input and output cursors.
+///
+/// # Safety
+/// Non-null input must be readable and unchanged for `avail_in` bytes;
+/// non-null output must be exclusively writable for `avail_out` bytes, and
+/// may be uninitialized. Both spans must remain live for the complete call
+/// and must not overlap one another, the codec state, or registered header
+/// storage. A zero-length input may be null; null output is rejected.
+/// The stream must contain a live initialized compression state.
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r"
+```compile_fail,E0133
+use zlib_rs::{deflate::{self, DeflateStream}, DeflateFlush};
+fn raw_step(stream: &mut DeflateStream<'_>) {
+    let _ = deflate::deflate(stream, DeflateFlush::Finish);
+}
+```
+"
+)]
+pub unsafe fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
     let result = if stream.next_out.is_null()
         || (stream.avail_in != 0 && stream.next_in.is_null())
         || (stream.state.status == Status::Finish && flush != DeflateFlush::Finish)
@@ -3323,7 +3375,8 @@ pub fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
     } else if stream.avail_out == 0 {
         ReturnCode::BufError
     } else {
-        with_compressor(stream, |compressor| deflate_core(compressor, flush))
+        // SAFETY: the raw deflate caller supplies the complete I/O contract.
+        unsafe { with_compressor(stream, |compressor| deflate_core(compressor, flush)) }
     };
 
     if matches!(result, ReturnCode::StreamError | ReturnCode::BufError) {
@@ -3338,7 +3391,7 @@ pub fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
 /// retains its flush mode and resumes this exact header state.
 /// Resume gzip extra/name/comment fields and the optional FHCRC from
 /// their saved metadata cursor. No payload compression occurs here.
-fn emit_gzip_metadata(stream: &mut Compressor<'_, '_>) -> ControlFlow<ReturnCode> {
+fn emit_gzip_metadata(stream: &mut Compressor<'_, '_, '_>) -> ControlFlow<ReturnCode> {
     if stream.state.status == Status::Extra {
         if let Some(gzhead) = stream.state.gzhead {
             if let Some(extra) = gzhead.encoded_extra() {
@@ -3408,7 +3461,7 @@ fn emit_gzip_metadata(stream: &mut Compressor<'_, '_>) -> ControlFlow<ReturnCode
     ControlFlow::Continue(())
 }
 
-fn emit_wrapper_header(stream: &mut Compressor<'_, '_>) -> ControlFlow<ReturnCode> {
+fn emit_wrapper_header(stream: &mut Compressor<'_, '_, '_>) -> ControlFlow<ReturnCode> {
     /* Write the header */
     if stream.state.status == Status::Init && stream.state.wrap == 0 {
         stream.state.status = Status::Busy;
@@ -3503,7 +3556,7 @@ fn emit_wrapper_header(stream: &mut Compressor<'_, '_>) -> ControlFlow<ReturnCod
     emit_gzip_metadata(stream)
 }
 
-fn deflate_core(stream: &mut Compressor<'_, '_>, flush: DeflateFlush) -> ReturnCode {
+fn deflate_core(stream: &mut Compressor<'_, '_, '_>, flush: DeflateFlush) -> ReturnCode {
     let old_flush = stream.state.last_flush;
     stream.state.last_flush = flush as i8;
 
@@ -3659,7 +3712,7 @@ pub enum DrainOutcome {
 ///
 /// `OutputFull` deliberately mirrors zlib's streaming boundary: callers return once the supplied
 /// output buffer reaches zero, even when that write happened to consume the final pending byte.
-pub fn drain_pending_output(state: &mut State<'_>, output: &mut OutputCursor) -> DrainOutcome {
+fn drain_pending_output(state: &mut State<'_>, output: &mut OutputCursor<'_>) -> DrainOutcome {
     state.bit_writer.flush_bits();
 
     let pending = state.bit_writer.pending.pending();
@@ -4014,7 +4067,9 @@ fn compress_into_stream<O: WritableBytes + ?Sized>(
         } else {
             final_flush
         };
-        let err = deflate(stream, flush);
+        // SAFETY: SliceBudget exposes only live disjoint caller slices, with
+        // writable output supplied by WritableBytes.
+        let err = unsafe { deflate(stream, flush) };
 
         match err {
             ReturnCode::Ok => {}
@@ -4265,8 +4320,10 @@ impl Heap {
 ///
 /// The caller must guarantee:
 ///
-/// * If `head` is `Some`, the header remains valid while this stream may still emit it, and
-///   is not mutated concurrently with an operation on the stream that reads it.
+/// * If `head` is `Some`, the header and nested storage remain valid while this stream or
+///   any copy retains the registration, including across resets and bound queries. The header
+///   and its contents cannot change during partial header emission or concurrently with any
+///   stream operation that reads them. They must be disjoint from the codec state and caller output.
 ///     - `head.extra` is `NULL` or is readable for at least `head.extra_len` bytes
 ///     - `head.name` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
 ///     - `head.comment` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
@@ -4974,7 +5031,13 @@ mod test {
             stream.next_out = encoded.as_mut_ptr();
             stream.avail_out = crate::c_api::uInt::try_from(encoded.len())
                 .map_err(|_| "output buffer exceeds C unsigned")?;
-            assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
+            assert_eq!(
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { deflate(stream, DeflateFlush::Finish) }
+                },
+                ReturnCode::StreamEnd
+            );
             let written = encoded.len()
                 - usize::try_from(stream.avail_out)
                     .map_err(|_| "output remaining count exceeds pointer width")?;
@@ -5019,7 +5082,13 @@ mod test {
         stream.next_out = encoded.as_mut_ptr();
         stream.avail_out = crate::c_api::uInt::try_from(encoded.len())
             .map_err(|_| "output fixture exceeds C unsigned")?;
-        assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::Finish) }
+            },
+            ReturnCode::StreamEnd
+        );
         let written = encoded.len()
             - usize::try_from(stream.avail_out)
                 .map_err(|_| "output remaining count exceeds pointer width")?;
@@ -5615,7 +5684,13 @@ mod test {
             stream.avail_out = crate::c_api::uInt::try_from(output.len())
                 .map_err(|_| "test output exceeds ABI length")?;
 
-            assert_eq!(deflate(&mut stream, DeflateFlush::NoFlush), ReturnCode::Ok);
+            assert_eq!(
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { deflate(&mut stream, DeflateFlush::NoFlush) }
+                },
+                ReturnCode::Ok
+            );
             assert_eq!(stream.avail_in, 0);
             assert!(
                 stream.state.block_start < 0,
@@ -5628,7 +5703,10 @@ mod test {
             assert!(block_len <= source.len());
 
             assert_eq!(
-                deflate(&mut stream, DeflateFlush::Finish),
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { deflate(&mut stream, DeflateFlush::Finish) }
+                },
                 ReturnCode::StreamEnd
             );
             let written = usize::try_from(stream.total_out)
@@ -5700,7 +5778,10 @@ mod test {
                     .map_err(|_| "test output exceeds ABI length")?;
 
                 assert_eq!(
-                    deflate(&mut stream, DeflateFlush::Finish),
+                    {
+                        // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                        unsafe { deflate(&mut stream, DeflateFlush::Finish) }
+                    },
                     ReturnCode::StreamEnd,
                     "window bits {window_bits}, level {level}"
                 );
@@ -5775,13 +5856,25 @@ mod test {
     ) -> Result<(), ReturnCode> {
         set_test_input(stream, input)?;
         set_test_output(stream, output)?;
-        assert_eq!(deflate(stream, DeflateFlush::NoFlush), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::NoFlush) }
+            },
+            ReturnCode::Ok
+        );
         assert_eq!(stream.avail_in, 0);
         Ok(())
     }
 
     fn finish_test_stream(stream: &mut DeflateStream<'_>) -> Result<usize, ReturnCode> {
-        assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::Finish) }
+            },
+            ReturnCode::StreamEnd
+        );
         assert_eq!(stream.avail_in, 0);
         let written = usize::try_from(stream.total_out).map_err(|_| ReturnCode::StreamError)?;
         assert!(end(stream).is_ok());
@@ -5811,7 +5904,10 @@ mod test {
         for (initial, final_level) in [(1, 9), (6, 9), (8, 9), (9, 8), (9, 6)] {
             let mut changed = DeflateStream::new(DeflateConfig::new(initial))?;
             assert_eq!(
-                params(&mut changed, final_level, Strategy::Default),
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { params(&mut changed, final_level, Strategy::Default) }
+                },
                 ReturnCode::Ok
             );
             let mut fresh = DeflateStream::new(DeflateConfig::new(final_level))?;
@@ -5831,10 +5927,22 @@ mod test {
         let mut stream = DeflateStream::new(DeflateConfig::new(6))?;
         let mut output = vec![0u8; compress_bound(source.len()) + 64];
         set_test_output(&mut stream, &mut output)?;
-        assert_eq!(deflate(&mut stream, DeflateFlush::NoFlush), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(&mut stream, DeflateFlush::NoFlush) }
+            },
+            ReturnCode::Ok
+        );
         assert_eq!(stream.total_in, 0);
         assert_ne!(stream.state.last_flush, -2);
-        assert_eq!(params(&mut stream, 9, Strategy::Default), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { params(&mut stream, 9, Strategy::Default) }
+            },
+            ReturnCode::Ok
+        );
         assert!(matches!(
             stream.state.hash_calc_variant,
             HashCalcVariant::Roll
@@ -5857,12 +5965,24 @@ mod test {
         set_test_input(&mut stream, &source)?;
         set_test_output(&mut stream, &mut output)?;
 
-        assert_eq!(deflate(&mut stream, DeflateFlush::NoFlush), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(&mut stream, DeflateFlush::NoFlush) }
+            },
+            ReturnCode::Ok
+        );
         assert_eq!(stream.avail_in, 0);
         assert_eq!(stream.state.strstart, 0);
         assert_eq!(stream.state.lookahead, source.len());
         assert_eq!(reset_keep(&mut stream), ReturnCode::Ok);
-        assert_eq!(params(&mut stream, 9, Strategy::Default), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { params(&mut stream, 9, Strategy::Default) }
+            },
+            ReturnCode::Ok
+        );
         assert_eq!(stream.state.hash_calc_variant, HashCalcVariant::Roll);
         assert_eq!(stream.state.lookahead, source.len());
         assert_eq!(
@@ -5892,7 +6012,10 @@ mod test {
         set_test_input(&mut stream, &prefix)?;
 
         assert_eq!(
-            deflate(&mut stream, DeflateFlush::FullFlush),
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(&mut stream, DeflateFlush::FullFlush) }
+            },
             ReturnCode::Ok
         );
         assert_eq!(stream.avail_in, 0);
@@ -5904,7 +6027,13 @@ mod test {
             .iter()
             .all(|&position| position == 0));
 
-        assert_eq!(params(&mut stream, 9, Strategy::Default), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { params(&mut stream, 9, Strategy::Default) }
+            },
+            ReturnCode::Ok
+        );
         assert!(matches!(
             stream.state.hash_calc_variant,
             HashCalcVariant::Roll
@@ -5935,7 +6064,13 @@ mod test {
                 .all(|&link| link == 0xa55a),
             "quick mode must not write predecessor chains, including after a window slide"
         );
-        assert_eq!(params(&mut stream, 2, Strategy::Default), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { params(&mut stream, 2, Strategy::Default) }
+            },
+            ReturnCode::Ok
+        );
         assert!(
             stream
                 .state
@@ -5997,7 +6132,10 @@ mod test {
             .ok_or(ReturnCode::StreamError)?
                 || stream.state.hash_calc_variant != target_hash;
             assert_eq!(
-                params(&mut stream, next_level, Strategy::Default),
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { params(&mut stream, next_level, Strategy::Default) }
+                },
                 ReturnCode::Ok,
                 "level transition {initial_level} -> {next_level} failed"
             );
@@ -6118,10 +6256,22 @@ mod test {
                 .map_err(|_| SchedulerFixtureError::Invariant("output too long"))?;
 
             while stream.avail_in > 0 {
-                assert_eq!(deflate(stream, DeflateFlush::NoFlush), ReturnCode::Ok);
+                assert_eq!(
+                    {
+                        // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                        unsafe { deflate(stream, DeflateFlush::NoFlush) }
+                    },
+                    ReturnCode::Ok
+                );
                 assert_ne!(stream.avail_out, 0);
             }
-            assert_eq!(params(stream, new_level, Strategy::Default), ReturnCode::Ok);
+            assert_eq!(
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { params(stream, new_level, Strategy::Default) }
+                },
+                ReturnCode::Ok
+            );
             assert_eq!(i32::from(stream.state.level), new_level);
 
             stream.next_in = after.as_ptr().cast_mut();
@@ -6130,7 +6280,8 @@ mod test {
                 .try_into()
                 .map_err(|_| SchedulerFixtureError::Invariant("tail too long"))?;
             loop {
-                match deflate(stream, DeflateFlush::Finish) {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                match unsafe { deflate(stream, DeflateFlush::Finish) } {
                     ReturnCode::Ok => assert_ne!(stream.avail_out, 0),
                     ReturnCode::StreamEnd => break,
                     other => return Err(SchedulerFixtureError::Native(other)),
@@ -6161,9 +6312,14 @@ mod test {
         let mut stream = DeflateStream::new(DeflateConfig::new(0))?;
         stream.state.block_start = -1;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_compressor(&mut stream, |compressor| {
-                self::algorithm::run(compressor, DeflateFlush::Finish)
-            })
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe {
+                    with_compressor(&mut stream, |compressor| {
+                        self::algorithm::run(compressor, DeflateFlush::Finish)
+                    })
+                }
+            }
         }));
         assert!(
             result.is_err(),
@@ -6291,7 +6447,10 @@ mod test {
             assert!(stream.state.strstart > 0);
             assert!(stream.state.head.as_slice().iter().any(|entry| *entry != 0));
             assert_eq!(
-                params(&mut stream, new_level, Strategy::Default),
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { params(&mut stream, new_level, Strategy::Default) }
+                },
                 ReturnCode::Ok
             );
 
@@ -6355,17 +6514,22 @@ mod test {
         stream.total_out = crate::c_api::z_size::MAX - 1;
         stream.data_type = crate::c_api::Z_TEXT;
 
-        let first = with_compressor(&mut stream, |compressor| {
-            assert_eq!(compressor.state.data_type, crate::c_api::Z_TEXT);
-            assert_eq!(compressor.input.consumed_here(), 0);
-            compressor
-                .input
-                .copy_to_window(&mut compressor.state.window, 0..5);
-            compressor.output.write_all(&source[..3]);
-            compressor.checksum.update_adler(&source[..5]);
-            compressor.state.data_type = crate::c_api::Z_BINARY;
-            compressor.input.consumed_here()
-        });
+        let first = {
+            // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+            unsafe {
+                with_compressor(&mut stream, |compressor| {
+                    assert_eq!(compressor.state.data_type, crate::c_api::Z_TEXT);
+                    assert_eq!(compressor.input.consumed_here(), 0);
+                    compressor
+                        .input
+                        .copy_to_window(&mut compressor.state.window, 0..5);
+                    compressor.output.write_all(&source[..3]);
+                    compressor.checksum.update_adler(&source[..5]);
+                    compressor.state.data_type = crate::c_api::Z_BINARY;
+                    compressor.input.consumed_here()
+                })
+            }
+        };
         assert_eq!(first, 5);
         assert_eq!(stream.avail_in, 3);
         assert_eq!(stream.avail_out, 13);
@@ -6384,15 +6548,20 @@ mod test {
         // A second invocation must not reuse the previous call's readable
         // history allowance or reset the newly committed public counters.
         let stream_adler = stream.adler;
-        let second = with_compressor(&mut stream, |compressor| {
-            assert_eq!(compressor.input.consumed_here(), 0);
-            assert_eq!(compressor.input.avail_in, 3);
-            assert_eq!(compressor.output.remaining, 13);
-            assert_eq!(compressor.checksum.value(), stream_adler);
-            compressor.input.consume(2);
-            compressor.output.write_all(&source[5..7]);
-            (compressor.input.consumed_here(), compressor.output.total)
-        });
+        let second = {
+            // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+            unsafe {
+                with_compressor(&mut stream, |compressor| {
+                    assert_eq!(compressor.input.consumed_here(), 0);
+                    assert_eq!(compressor.input.avail_in, 3);
+                    assert_eq!(compressor.output.remaining, 13);
+                    assert_eq!(compressor.checksum.value(), stream_adler);
+                    compressor.input.consume(2);
+                    compressor.output.write_all(&source[5..7]);
+                    (compressor.input.consumed_here(), compressor.output.total)
+                })
+            }
+        };
         assert_eq!(second, (2, 3));
         assert_eq!(stream.avail_in, 1);
         assert_eq!(stream.avail_out, 11);
@@ -6425,6 +6594,28 @@ mod test {
     }
 
     #[test]
+    fn input_cursor_history_survives_contiguous_budget_refills() -> Result<(), ReturnCode> {
+        let source = b"0123456789abcdef";
+        let mut stream = DeflateStream::new(DeflateConfig::new(0))?;
+        stream.next_in = source.as_ptr().cast_mut();
+        stream.avail_in = 3;
+        // SAFETY: the entire source remains readable across both issued chunks.
+        let mut cursor = unsafe { InputCursor::from_stream(&stream) };
+        cursor.consume(3);
+        assert_eq!(cursor.avail_in, 0);
+        // Simulate the next contiguous chunk being issued by a slice budget.
+        cursor.avail_in = 13;
+        assert_eq!(cursor.consumed_here(), 3);
+        cursor.consume(7);
+        assert_eq!(cursor.consumed_here(), 10);
+        // SAFETY: all ten preceding bytes are within the original source allocation.
+        unsafe { cursor.copy_recent_to_window(&mut stream.state.window, 0..10, 10) };
+        assert_eq!(&stream.state.window.filled()[..10], &source[..10]);
+        assert_eq!(cursor.avail_in, 6);
+        Ok(())
+    }
+
+    #[test]
     fn deflate_total_out_wraps_like_unsigned_c_counter() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
         assert_eq!(
@@ -6440,7 +6631,13 @@ mod test {
         stream.next_out = output.as_mut_ptr();
         stream.avail_out = 128; // Fixed-size output array.
 
-        assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::Finish) }
+            },
+            ReturnCode::StreamEnd
+        );
         let written = output.len() - stream.avail_out as usize;
         assert!(written >= 8);
         assert_eq!(
@@ -6581,7 +6778,13 @@ mod test {
         stream.avail_out =
             crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
 
-        assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::Finish) }
+            },
+            ReturnCode::StreamEnd
+        );
         assert_eq!(stream.data_type, CALLER_DATA_TYPE);
         assert_eq!(stream.state.data_type, CALLER_DATA_TYPE);
         let produced = output
@@ -7235,7 +7438,13 @@ mod test {
             crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
 
         // the deflate is fine
-        assert_eq!(deflate(stream, DeflateFlush::NoFlush), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::NoFlush) }
+            },
+            ReturnCode::Ok
+        );
 
         // but end is not
         assert!(end(stream).is_err());
@@ -7265,7 +7474,13 @@ mod test {
         stream.next_out = output.as_mut_ptr();
         stream.avail_out =
             crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
-        assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::Finish) }
+            },
+            ReturnCode::StreamEnd
+        );
 
         assert_eq!(reset_keep(stream), ReturnCode::Ok);
 
@@ -7273,7 +7488,13 @@ mod test {
         stream.next_out = output.as_mut_ptr();
         stream.avail_out =
             crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
-        assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::Finish) }
+            },
+            ReturnCode::StreamEnd
+        );
 
         assert!(end(stream).is_ok());
         Ok(())
@@ -7322,7 +7543,13 @@ mod test {
         stream.next_out = output.as_mut_ptr();
         stream.avail_out =
             crate::c_api::uInt::try_from(output.len()).map_err(|_| ReturnCode::StreamError)?;
-        assert_eq!(deflate(stream, DeflateFlush::NoFlush), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::NoFlush) }
+            },
+            ReturnCode::Ok
+        );
 
         let capacity = stream.state.bit_writer.pending.capacity();
         assert!(!stream.state.bit_writer.pending.is_empty());
@@ -7541,7 +7768,10 @@ mod test {
                     .map_err(|_| ReturnCode::StreamError)?;
                 while stream.avail_in != 0 {
                     let before = (stream.avail_in, stream.avail_out);
-                    let code = deflate(stream, DeflateFlush::NoFlush);
+                    let code = {
+                        // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                        unsafe { deflate(stream, DeflateFlush::NoFlush) }
+                    };
                     if code != ReturnCode::Ok {
                         return Err(code);
                     }
@@ -7554,7 +7784,8 @@ mod test {
             stream.avail_in = 0;
             loop {
                 let before = stream.avail_out;
-                match deflate(stream, DeflateFlush::Finish) {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                match unsafe { deflate(stream, DeflateFlush::Finish) } {
                     ReturnCode::Ok if stream.avail_out != 0 && before != stream.avail_out => {}
                     ReturnCode::Ok => return Err(ReturnCode::BufError),
                     ReturnCode::StreamEnd => break,
@@ -7609,7 +7840,10 @@ mod test {
                 stream.next_out = chunk.as_mut_ptr();
                 stream.avail_out = avail_out;
                 let before = stream.avail_in;
-                let code = deflate(stream, DeflateFlush::Finish);
+                let code = {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { deflate(stream, DeflateFlush::Finish) }
+                };
                 let unused =
                     usize::try_from(stream.avail_out).map_err(|_| ReturnCode::StreamError)?;
                 let count = chunk
@@ -7892,8 +8126,14 @@ mod test {
             stream.avail_out = crate::c_api::uInt::try_from(chunk.len())
                 .map_err(|_| SchedulerFixtureError::Invariant("output chunk exceeds C uInt"))?;
 
-            let mut input = InputCursor::from_stream(stream);
-            let mut output = OutputCursor::from_stream(stream);
+            let mut input = {
+                // SAFETY: the fixture retains readable input storage for the cursor.
+                unsafe { InputCursor::from_stream(stream) }
+            };
+            let mut output = {
+                // SAFETY: the fixture retains exclusive writable output storage for the cursor.
+                unsafe { OutputCursor::from_stream(stream) }
+            };
             let mut checksum = StreamChecksum::from_stream(stream);
             let outcome = self.driver.step(
                 &mut stream.state,
@@ -8049,10 +8289,14 @@ mod test {
             stream.avail_in = input_avail;
 
             if !matches!(
-                with_compressor(stream, |compressor| algorithm::run(
-                    compressor,
-                    DeflateFlush::Finish
-                )),
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe {
+                        with_compressor(stream, |compressor| {
+                            algorithm::run(compressor, DeflateFlush::Finish)
+                        })
+                    }
+                },
                 BlockState::FinishDone
             ) {
                 return Err(SchedulerFixtureError::Invariant(
@@ -8092,8 +8336,14 @@ mod test {
 
         let mut complete = false;
         for _ in 0..100_000 {
-            let mut input_cursor = InputCursor::from_stream(stream);
-            let mut output_cursor = OutputCursor::from_stream(stream);
+            let mut input_cursor = {
+                // SAFETY: the fixture retains readable input storage for the cursor.
+                unsafe { InputCursor::from_stream(stream) }
+            };
+            let mut output_cursor = {
+                // SAFETY: the fixture retains exclusive writable output storage for the cursor.
+                unsafe { OutputCursor::from_stream(stream) }
+            };
             let mut checksum = StreamChecksum::from_stream(stream);
             let outcome = driver.step(
                 &mut stream.state,
@@ -8160,7 +8410,10 @@ mod test {
             // letting the token producer see any caller input.
             stream.next_in = core::ptr::null_mut();
             stream.avail_in = 0;
-            let header_code = deflate(stream, DeflateFlush::NoFlush);
+            let header_code = {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::NoFlush) }
+            };
             if header_code != ReturnCode::Ok {
                 return Err(SchedulerFixtureError::Native(header_code));
             }
@@ -8176,7 +8429,10 @@ mod test {
             stream.state.status = Status::Finish;
             stream.next_in = core::ptr::null_mut();
             stream.avail_in = 0;
-            let trailer_code = deflate(stream, DeflateFlush::Finish);
+            let trailer_code = {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::Finish) }
+            };
             if trailer_code != ReturnCode::StreamEnd {
                 return Err(SchedulerFixtureError::Native(trailer_code));
             }
@@ -8403,6 +8659,48 @@ mod test {
         Ok(())
     }
 
+    fn drive_to_detached_search(
+        stream: &mut DeflateStream<'_>,
+        bytes: &[u8],
+        algorithm: algorithm::Algorithm,
+    ) -> Result<(algorithm::StandardCore, longest_match::MatchSearchWork), SchedulerFixtureError>
+    {
+        let mut input = InputCursor::from_slice(bytes, stream.total_in).ok_or(
+            SchedulerFixtureError::Invariant("test input exceeds C uInt"),
+        )?;
+        let mut checksum = StreamChecksum::from_stream(stream);
+        let mut core = algorithm::StandardCore::for_algorithm(algorithm, &stream.state).ok_or(
+            SchedulerFixtureError::Invariant("standard core unavailable"),
+        )?;
+        let search = loop {
+            match core.next_event(&mut stream.state) {
+                algorithm::CoreEvent::NeedInput(demand) => {
+                    let outcome = core.satisfy_input(
+                        &mut stream.state,
+                        &mut input,
+                        &mut checksum,
+                        demand,
+                        algorithm::InputCompletion::EndOfSegment,
+                    );
+                    assert!(matches!(
+                        outcome,
+                        algorithm::RefillOutcome::Ready | algorithm::RefillOutcome::FinalTail
+                    ));
+                }
+                algorithm::CoreEvent::MatchSearch(work) => break work,
+                algorithm::CoreEvent::MatchSearchError(error) => return Err(error.into()),
+                algorithm::CoreEvent::TokenBlockReady(_) | algorithm::CoreEvent::EndOfInput(_) => {
+                    return Err(SchedulerFixtureError::Invariant(
+                        "producer finished before yielding detached work",
+                    ));
+                }
+            }
+        };
+        stream.total_in = input.total_in;
+        checksum.apply(stream);
+        Ok((core, search))
+    }
+
     #[test]
     fn tuned_medium_long_chain_still_yields_detached_match_search(
     ) -> Result<(), SchedulerFixtureError> {
@@ -8414,52 +8712,10 @@ mod test {
             mem_level: 1,
             strategy: Strategy::Default,
         };
-        let mut raw = z_stream::default();
-        let mut owned = ScopedDeflateStream::new(&mut raw, config)?;
-        let stream = owned.stream()?;
-        assert_eq!(tune(stream, 8, 16, 128, 129), ReturnCode::Ok);
-        stream.next_in = input_bytes.as_ptr().cast_mut();
-        stream.avail_in = crate::c_api::uInt::try_from(input_bytes.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("test input exceeds C uInt"))?;
-        let mut core =
-            algorithm::StandardCore::for_algorithm(algorithm::Algorithm::Medium, &stream.state)
-                .ok_or(SchedulerFixtureError::Invariant(
-                    "standard core unavailable",
-                ))?;
-
-        let search = loop {
-            match core.next_event(&mut stream.state) {
-                algorithm::CoreEvent::NeedInput(demand) => {
-                    let mut input = InputCursor::from_stream(stream);
-                    let mut checksum = StreamChecksum::from_stream(stream);
-                    let outcome = core.satisfy_input(
-                        &mut stream.state,
-                        &mut input,
-                        &mut checksum,
-                        demand,
-                        algorithm::InputCompletion::EndOfSegment,
-                    );
-                    input.apply(stream);
-                    checksum.apply(stream);
-                    assert!(matches!(
-                        outcome,
-                        algorithm::RefillOutcome::Ready | algorithm::RefillOutcome::FinalTail
-                    ));
-                }
-                algorithm::CoreEvent::MatchSearch(work) => break work,
-                algorithm::CoreEvent::MatchSearchError(error) => return Err(error.into()),
-                algorithm::CoreEvent::TokenBlockReady(_) => {
-                    return Err(SchedulerFixtureError::Invariant(
-                        "tuned Medium filled a token block before yielding work",
-                    ));
-                }
-                algorithm::CoreEvent::EndOfInput(_) => {
-                    return Err(SchedulerFixtureError::Invariant(
-                        "tuned Medium exhausted input before yielding work",
-                    ));
-                }
-            }
-        };
+        let mut stream = DeflateStream::new(config)?;
+        assert_eq!(tune(&mut stream, 8, 16, 128, 129), ReturnCode::Ok);
+        let (mut core, search) =
+            drive_to_detached_search(&mut stream, &input_bytes, algorithm::Algorithm::Medium)?;
 
         let result = search.request(&stream.state)?.execute();
         core.complete_match_search(&mut stream.state, result)?;
@@ -8477,51 +8733,9 @@ mod test {
             mem_level: 1,
             strategy: Strategy::Default,
         };
-        let mut raw = z_stream::default();
-        let mut owned = ScopedDeflateStream::new(&mut raw, config)?;
-        let stream = owned.stream()?;
-        stream.next_in = input_bytes.as_ptr().cast_mut();
-        stream.avail_in = crate::c_api::uInt::try_from(input_bytes.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("test input exceeds C uInt"))?;
-        let mut core =
-            algorithm::StandardCore::for_algorithm(algorithm::Algorithm::Slow, &stream.state)
-                .ok_or(SchedulerFixtureError::Invariant(
-                    "standard core unavailable",
-                ))?;
-
-        let search = loop {
-            match core.next_event(&mut stream.state) {
-                algorithm::CoreEvent::NeedInput(demand) => {
-                    let mut input = InputCursor::from_stream(stream);
-                    let mut checksum = StreamChecksum::from_stream(stream);
-                    let outcome = core.satisfy_input(
-                        &mut stream.state,
-                        &mut input,
-                        &mut checksum,
-                        demand,
-                        algorithm::InputCompletion::EndOfSegment,
-                    );
-                    input.apply(stream);
-                    checksum.apply(stream);
-                    assert!(matches!(
-                        outcome,
-                        algorithm::RefillOutcome::Ready | algorithm::RefillOutcome::FinalTail
-                    ));
-                }
-                algorithm::CoreEvent::MatchSearch(work) => break work,
-                algorithm::CoreEvent::MatchSearchError(error) => return Err(error.into()),
-                algorithm::CoreEvent::TokenBlockReady(_) => {
-                    return Err(SchedulerFixtureError::Invariant(
-                        "Slow emitted a token block before yielding work",
-                    ));
-                }
-                algorithm::CoreEvent::EndOfInput(_) => {
-                    return Err(SchedulerFixtureError::Invariant(
-                        "Slow exhausted input before yielding work",
-                    ));
-                }
-            }
-        };
+        let mut stream = DeflateStream::new(config)?;
+        let (mut core, search) =
+            drive_to_detached_search(&mut stream, &input_bytes, algorithm::Algorithm::Slow)?;
 
         let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = core.next_event(&mut stream.state);
@@ -8579,7 +8793,10 @@ mod test {
         let pending = loop {
             match core.next_event(&mut stream.state) {
                 algorithm::CoreEvent::NeedInput(demand) => {
-                    let mut input = InputCursor::from_stream(stream);
+                    let mut input = {
+                        // SAFETY: the fixture retains readable input storage for the cursor.
+                        unsafe { InputCursor::from_stream(stream) }
+                    };
                     let mut checksum = StreamChecksum::from_stream(stream);
                     let outcome = core.satisfy_input(
                         &mut stream.state,
@@ -8623,7 +8840,10 @@ mod test {
         stream.next_out = output_bytes.as_mut_ptr();
         stream.avail_out = crate::c_api::uInt::try_from(output_bytes.len())
             .map_err(|_| SchedulerFixtureError::Invariant("test output exceeds C uInt"))?;
-        let mut output = OutputCursor::from_stream(stream);
+        let mut output = {
+            // SAFETY: the fixture retains exclusive writable output storage for the cursor.
+            unsafe { OutputCursor::from_stream(stream) }
+        };
         assert!(matches!(
             core.drain_output(&mut stream.state, &mut output, pending),
             algorithm::PendingOutputOutcome::Ready
@@ -8754,7 +8974,10 @@ mod test {
             let mut output = vec![0u8; compress_bound(source.len()) + 256];
             feed_test_prefix(&mut stream, prefix, &mut output)?;
             assert_eq!(
-                params(&mut stream, after, Strategy::Default),
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { params(&mut stream, after, Strategy::Default) }
+                },
                 ReturnCode::Ok
             );
             set_test_input(&mut stream, suffix)?;
@@ -8923,6 +9146,30 @@ mod test {
         );
     }
 
+    fn finish_header_fixture(
+        stream: &mut DeflateStream<'_>,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, SchedulerFixtureError> {
+        let (written, code) = compress_into_stream(stream, output, input, DeflateFlush::Finish);
+        if code != ReturnCode::Ok {
+            return Err(code.into());
+        }
+        assert_eq!(
+            stream.total_in,
+            crate::c_api::z_size::try_from(input.len()).map_err(|_| {
+                SchedulerFixtureError::Invariant("gzip input count exceeds ABI width")
+            })?
+        );
+        assert_eq!(
+            stream.total_out,
+            crate::c_api::z_size::try_from(written).map_err(|_| {
+                SchedulerFixtureError::Invariant("gzip output count exceeds ABI width")
+            })?
+        );
+        Ok(written)
+    }
+
     #[test]
     fn reset_preserves_custom_gzip_header() -> Result<(), SchedulerFixtureError> {
         let name = b"survives-reset\0";
@@ -8959,22 +9206,7 @@ mod test {
             assert_eq!(reset(stream), ReturnCode::Ok);
             assert!(stream.state.gzhead.is_some());
 
-            stream.next_in = input.as_ptr().cast_mut();
-            stream.avail_in = crate::c_api::uInt::try_from(input.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip input exceeds C uInt"))?;
-            stream.next_out = output.as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(output.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip output exceeds C uInt"))?;
-            assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
-            assert_eq!(stream.avail_in, 0);
-            let remaining = usize::try_from(stream.avail_out)
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip output cursor too large"))?;
-            output
-                .len()
-                .checked_sub(remaining)
-                .ok_or(SchedulerFixtureError::Invariant(
-                    "gzip output count exceeded buffer",
-                ))?
+            finish_header_fixture(stream, input, &mut output)?
         };
         // Release native ownership while caller header and backing arrays remain live.
         drop(owned);
@@ -9093,7 +9325,10 @@ mod test {
             stream.next_out = encoded[written..].as_mut_ptr();
             stream.avail_out = crate::c_api::uInt::try_from(count)
                 .map_err(|_| "output fixture exceeds C length")?;
-            let status = deflate(&mut stream, DeflateFlush::Finish);
+            let status = {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(&mut stream, DeflateFlush::Finish) }
+            };
             paused_header_crc |= stream.state.status == Status::Hcrc && stream.state.gzindex != 0;
             let remaining = usize::try_from(stream.avail_out)
                 .map_err(|_| "output cursor exceeds host pointer width")?;
@@ -9206,7 +9441,13 @@ mod test {
         // Only 12 pending bytes remain; the header cannot continue until
         // the first output chunk drains enough of this pending content.
         stream.state.bit_writer.pending.extend(&[0; 500]);
-        assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::Ok);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::Finish) }
+            },
+            ReturnCode::Ok
+        );
 
         let first_remaining = usize::try_from(stream.avail_out)
             .map_err(|_| SchedulerFixtureError::Invariant("first output cursor too large"))?;
@@ -9224,7 +9465,13 @@ mod test {
         stream.next_out = remaining.as_mut_ptr();
         stream.avail_out = crate::c_api::uInt::try_from(remaining.len())
             .map_err(|_| SchedulerFixtureError::Invariant("second chunk exceeds native count"))?;
-        assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
+        assert_eq!(
+            {
+                // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                unsafe { deflate(stream, DeflateFlush::Finish) }
+            },
+            ReturnCode::StreamEnd
+        );
         assert_eq!(stream.avail_in, 0);
 
         let second_remaining = usize::try_from(stream.avail_out)
@@ -9328,7 +9575,13 @@ mod test {
             stream.next_out = output.as_mut_ptr();
             stream.avail_out = crate::c_api::uInt::try_from(output.len())
                 .map_err(|_| SchedulerFixtureError::Invariant("gzip-copy output exceeds C uInt"))?;
-            assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
+            assert_eq!(
+                {
+                    // SAFETY: the fixture retains disjoint input and output storage throughout this operation.
+                    unsafe { deflate(stream, DeflateFlush::Finish) }
+                },
+                ReturnCode::StreamEnd
+            );
             assert_eq!(stream.avail_in, 0);
             let unused = usize::try_from(stream.avail_out).map_err(|_| {
                 SchedulerFixtureError::Invariant("gzip-copy cursor exceeds host width")
@@ -9475,29 +9728,7 @@ mod test {
             // valid throughout compression and native state teardown.
             let header_status = unsafe { set_header(stream, Some(&mut header)) };
             assert_eq!(header_status, ReturnCode::Ok);
-            stream.next_in = input.as_ptr().cast_mut();
-            stream.avail_in = crate::c_api::uInt::try_from(input.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip plaintext too large"))?;
-            stream.next_out = compressed.as_mut_ptr();
-            stream.avail_out = crate::c_api::uInt::try_from(compressed.len())
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip output capacity too large"))?;
-            assert_eq!(deflate(stream, DeflateFlush::Finish), ReturnCode::StreamEnd);
-            assert_eq!(stream.avail_in, 0);
-            let remaining = usize::try_from(stream.avail_out)
-                .map_err(|_| SchedulerFixtureError::Invariant("gzip output cursor too large"))?;
-            let written =
-                compressed
-                    .len()
-                    .checked_sub(remaining)
-                    .ok_or(SchedulerFixtureError::Invariant(
-                        "gzip output crossed buffer boundary",
-                    ))?;
-            assert_eq!(
-                stream.total_out,
-                crate::c_api::z_size::try_from(written)
-                    .map_err(|_| SchedulerFixtureError::Invariant("gzip output count too large"))?
-            );
-            written
+            finish_header_fixture(stream, input, &mut compressed)?
         };
         drop(encoder);
         Ok((compressed, encoded_len))

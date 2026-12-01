@@ -705,7 +705,8 @@ impl<'a> BatchRuntime<'a> {
             let stream = &mut runtime.stream;
             stream.next_in = core::ptr::null_mut();
             stream.avail_in = 0;
-            let code = deflate(stream, DeflateFlush::NoFlush);
+            // SAFETY: the job retains exclusive output storage and no input is attached yet.
+            let code = unsafe { deflate(stream, DeflateFlush::NoFlush) };
             if code != ReturnCode::Ok {
                 return Err(runtime.finish_error(code));
             }
@@ -754,55 +755,59 @@ impl<'a> BatchRuntime<'a> {
             output_budget,
             ..
         } = self;
-        let body = CallCursors::with_state(stream, |state, cursors| loop {
-            input_budget.refill(&mut cursors.input.avail_in);
-            output_budget.refill(&mut cursors.output.remaining);
-            if cursors.output.remaining == 0 {
-                return Err(ReturnCode::BufError);
-            }
-            let mode = if input_budget.pending() == 0 {
-                StandardSegmentMode::Final
-            } else {
-                StandardSegmentMode::Continue
-            };
-            match driver.step(
-                state,
-                &mut cursors.input,
-                &mut cursors.output,
-                &mut cursors.checksum,
-                mode,
-            ) {
-                StandardTurnOutcome::Progress => {}
-                StandardTurnOutcome::MatchSearch(work) => {
-                    let position = absolute_match_position(
-                        input_budget,
-                        cursors.input.avail_in,
-                        state.lookahead,
-                    );
-                    resolve(*job_index, state, position, work)
-                        .and_then(|result| driver.complete_match_search(state, result))
-                        .map_err(|_| ReturnCode::StreamError)?;
+        // SAFETY: the job lifetime retains the disjoint full slices; both budgets
+        // only issue contiguous chunks of those allocations.
+        let body = unsafe {
+            CallCursors::with_state(stream, |state, cursors| loop {
+                input_budget.refill(&mut cursors.input.avail_in);
+                output_budget.refill(&mut cursors.output.remaining);
+                if cursors.output.remaining == 0 {
+                    return Err(ReturnCode::BufError);
                 }
-                StandardTurnOutcome::NeedMoreCallerInput => {
-                    input_budget.refill(&mut cursors.input.avail_in);
-                    if cursors.input.avail_in == 0 {
+                let mode = if input_budget.pending() == 0 {
+                    StandardSegmentMode::Final
+                } else {
+                    StandardSegmentMode::Continue
+                };
+                match driver.step(
+                    state,
+                    &mut cursors.input,
+                    &mut cursors.output,
+                    &mut cursors.checksum,
+                    mode,
+                ) {
+                    StandardTurnOutcome::Progress => {}
+                    StandardTurnOutcome::MatchSearch(work) => {
+                        let position = absolute_match_position(
+                            input_budget,
+                            cursors.input.avail_in,
+                            state.lookahead,
+                        );
+                        resolve(*job_index, state, position, work)
+                            .and_then(|result| driver.complete_match_search(state, result))
+                            .map_err(|_| ReturnCode::StreamError)?;
+                    }
+                    StandardTurnOutcome::NeedMoreCallerInput => {
+                        input_budget.refill(&mut cursors.input.avail_in);
+                        if cursors.input.avail_in == 0 {
+                            return Err(ReturnCode::StreamError);
+                        }
+                    }
+                    StandardTurnOutcome::NeedMoreOutput { .. } => {
+                        output_budget.refill(&mut cursors.output.remaining);
+                        if cursors.output.remaining == 0 {
+                            return Err(ReturnCode::BufError);
+                        }
+                    }
+                    StandardTurnOutcome::SegmentDone(EndBlockKind::Final) => return Ok(()),
+                    StandardTurnOutcome::MatchSearchError(_)
+                    | StandardTurnOutcome::InvalidSegmentMode
+                    | StandardTurnOutcome::SegmentDone(EndBlockKind::FlushBoundary) => {
                         return Err(ReturnCode::StreamError);
                     }
                 }
-                StandardTurnOutcome::NeedMoreOutput { .. } => {
-                    output_budget.refill(&mut cursors.output.remaining);
-                    if cursors.output.remaining == 0 {
-                        return Err(ReturnCode::BufError);
-                    }
-                }
-                StandardTurnOutcome::SegmentDone(EndBlockKind::Final) => return Ok(()),
-                StandardTurnOutcome::MatchSearchError(_)
-                | StandardTurnOutcome::InvalidSegmentMode
-                | StandardTurnOutcome::SegmentDone(EndBlockKind::FlushBoundary) => {
-                    return Err(ReturnCode::StreamError);
-                }
-            }
-        });
+            })
+        };
         match body {
             Ok(()) => self.finish_stream(),
             Err(code) => self.finish_error(code),
@@ -824,7 +829,8 @@ impl<'a> BatchRuntime<'a> {
                 return self.finish_error(ReturnCode::BufError);
             }
 
-            match deflate(&mut self.stream, DeflateFlush::Finish) {
+            // SAFETY: the job owns the remaining live output span; input is detached.
+            match unsafe { deflate(&mut self.stream, DeflateFlush::Finish) } {
                 ReturnCode::StreamEnd => {
                     return BatchCompressResult {
                         // The output slice budget remains full-width even

@@ -62,7 +62,7 @@ pub(super) enum InputStatus {
 /// A flushing caller may process a short tail below `preferred_lookahead`; a `NoFlush` caller
 /// preserves zlib's streaming contract and yields `NeedMore` instead.
 pub(super) fn ensure_input(
-    stream: &mut Compressor<'_, '_>,
+    stream: &mut Compressor<'_, '_, '_>,
     preferred_lookahead: usize,
     flush: DeflateFlush,
 ) -> InputStatus {
@@ -392,7 +392,7 @@ impl StandardCore {
     pub(super) fn satisfy_input(
         &mut self,
         state: &mut State<'_>,
-        input: &mut InputCursor,
+        input: &mut InputCursor<'_>,
         checksum: &mut StreamChecksum,
         demand: InputDemand,
         completion: InputCompletion,
@@ -441,7 +441,7 @@ impl StandardCore {
     pub(super) fn drain_output(
         &mut self,
         state: &mut State<'_>,
-        output: &mut crate::deflate::OutputCursor,
+        output: &mut crate::deflate::OutputCursor<'_>,
         work: PendingOutputWork,
     ) -> PendingOutputOutcome {
         assert_eq!(
@@ -551,8 +551,8 @@ impl StandardDriver {
     pub(super) fn step(
         &mut self,
         state: &mut State<'_>,
-        input: &mut InputCursor,
-        output: &mut crate::deflate::OutputCursor,
+        input: &mut InputCursor<'_>,
+        output: &mut crate::deflate::OutputCursor<'_>,
         checksum: &mut StreamChecksum,
         mode: StandardSegmentMode,
     ) -> StandardTurnOutcome {
@@ -563,8 +563,8 @@ impl StandardDriver {
     fn step_inner(
         &mut self,
         state: &mut State<'_>,
-        input: &mut InputCursor,
-        output: &mut crate::deflate::OutputCursor,
+        input: &mut InputCursor<'_>,
+        output: &mut crate::deflate::OutputCursor<'_>,
         checksum: &mut StreamChecksum,
         mode: StandardSegmentMode,
     ) -> StandardTurnOutcome {
@@ -759,7 +759,7 @@ pub(super) enum RefillOutcome {
 /// here.
 fn satisfy_input_demand(
     state: &mut State<'_>,
-    input: &mut InputCursor,
+    input: &mut InputCursor<'_>,
     checksum: &mut StreamChecksum,
     producer: &mut StandardProducer,
     demand: InputDemand,
@@ -791,8 +791,8 @@ fn satisfy_input_demand(
 /// and drain stages unchanged.
 pub(super) fn drive_standard(
     state: &mut State<'_>,
-    input: &mut InputCursor,
-    output: &mut crate::deflate::OutputCursor,
+    input: &mut InputCursor<'_>,
+    output: &mut crate::deflate::OutputCursor<'_>,
     checksum: &mut StreamChecksum,
     flush: DeflateFlush,
     driver: &mut StandardDriver,
@@ -862,7 +862,7 @@ impl Algorithm {
         })
     }
 
-    fn run(self, stream: &mut Compressor<'_, '_>, flush: DeflateFlush) -> BlockState {
+    fn run(self, stream: &mut Compressor<'_, '_, '_>, flush: DeflateFlush) -> BlockState {
         match self {
             Self::Stored => stored::deflate_stored(stream, flush),
             Self::Quick => quick::deflate_quick(stream, flush),
@@ -887,7 +887,7 @@ impl Algorithm {
     }
 }
 
-pub(super) fn run(stream: &mut Compressor<'_, '_>, flush: DeflateFlush) -> BlockState {
+pub(super) fn run(stream: &mut Compressor<'_, '_, '_>, flush: DeflateFlush) -> BlockState {
     let Some(algorithm) = Algorithm::for_stream(stream.state.level, stream.state.strategy) else {
         return BlockState::InvalidState;
     };
@@ -1012,8 +1012,14 @@ mod tests {
             .ok_or(crate::ReturnCode::StreamError)?;
         driver.core.input_phase = InputPhase::FinalTail;
 
-        let mut input = InputCursor::from_stream(&stream);
-        let mut output = crate::deflate::OutputCursor::from_stream(&stream);
+        let mut input = {
+            // SAFETY: the fixture retains readable input storage for the cursor.
+            unsafe { InputCursor::from_stream(&stream) }
+        };
+        let mut output = {
+            // SAFETY: the fixture retains exclusive writable output storage for the cursor.
+            unsafe { crate::deflate::OutputCursor::from_stream(&stream) }
+        };
         let mut checksum = StreamChecksum::from_stream(&stream);
         let before_start = stream.state.strstart;
         let before_lookahead = stream.state.lookahead;
