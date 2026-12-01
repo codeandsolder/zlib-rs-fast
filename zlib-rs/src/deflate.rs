@@ -6,12 +6,15 @@ use crate::{
     ADLER32_INITIAL_VALUE, CRC32_INITIAL_VALUE, DeflateFlush, MAX_WBITS, MIN_WBITS, ReturnCode,
     abi_cursor::{SliceBudget, advance_abi_bytes},
     allocate::{ALLOCATION_BLOCK_BYTES, AlignedAllocationBlock, Allocator},
-    c_api::{CodecKind, gz_header, internal_state, z_checksum, z_stream},
+    c_api::{CodecKind, gz_header, z_checksum},
     crc32::{Crc32Fold, crc32},
     output_buffer::WritableBytes,
     state_ptr::StatePtr,
     weak_slice::{WeakArrayMut, WeakSliceMut},
 };
+
+#[cfg(any(test, feature = "__internal-api"))]
+use crate::c_api::{internal_state, z_stream};
 
 use self::{
     algorithm::{change_requires_block_boundary, level_config},
@@ -578,6 +581,7 @@ impl<'a> DeflateStream<'a> {
     ///   access for the returned lifetime. Caller cursor fields need not be initialized.
     ///   Other codec kinds are rejected before creating a typed view.
     #[inline]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub unsafe fn from_stream_mut(strm: *mut z_stream) -> Option<&'a mut Self> {
         // SAFETY: the caller guarantees the initialized allocator and state fields.
         unsafe { crate::c_api::checked_state(strm.cast_const(), CodecKind::Deflate)? };
@@ -638,32 +642,91 @@ impl<'a> DeflateStream<'a> {
         lit_bufsize_override: Option<usize>,
         allocator: Option<Allocator<'a>>,
     ) -> Result<Self, ReturnCode> {
-        let mut inner = crate::c_api::z_stream::default();
         let alloc = allocator.ok_or(ReturnCode::StreamError)?;
-        inner.configure_allocator(alloc);
-        // SAFETY: the fresh ABI shell contains a validated allocator configuration.
-        let status = unsafe { init_with_lit_bufsize(&mut inner, config, lit_bufsize_override) };
-        if status != ReturnCode::Ok {
-            return Err(status);
+        let DeflateConfig {
+            mut level,
+            method: _,
+            mut window_bits,
+            mem_level,
+            strategy,
+        } = config;
+
+        if level == crate::c_api::Z_DEFAULT_COMPRESSION {
+            level = 6;
         }
 
-        // Successful initialization retains the selected complete callback pair.
-        let state = NonNull::new(inner.state.cast::<State<'a>>()).ok_or(ReturnCode::StreamError)?;
-        Ok(Self {
-            next_in: MaybeUninit::new(inner.next_in.cast_mut()),
-            avail_in: MaybeUninit::new(inner.avail_in),
-            total_in: inner.total_in,
-            next_out: MaybeUninit::new(inner.next_out),
-            avail_out: MaybeUninit::new(inner.avail_out),
-            total_out: inner.total_out,
-            msg: inner.msg.cast_const(),
-            // SAFETY: successful initialization created the exclusively owned State.
-            state: unsafe { StatePtr::new(state) },
+        let wrap = if window_bits < 0 {
+            if window_bits < -MAX_WBITS {
+                return Err(ReturnCode::StreamError);
+            }
+            window_bits = -window_bits;
+
+            0
+        } else if window_bits > MAX_WBITS {
+            window_bits -= 16;
+            2
+        } else {
+            1
+        };
+
+        if (!(1..=MAX_MEM_LEVEL).contains(&mem_level))
+            || !(MIN_WBITS..=MAX_WBITS).contains(&window_bits)
+            || !(0..=9).contains(&level)
+            || (window_bits == 8 && wrap != 1)
+        {
+            return Err(ReturnCode::StreamError);
+        }
+
+        // Configuration validation above guarantees a positive 8..=15 bit
+        // window. Keep the host-address width conversion explicit anyway.
+        let Ok(window_bits) = usize::try_from(window_bits) else {
+            return Err(ReturnCode::StreamError);
+        };
+        let window_bits = window_bits.max(9); // zlib's 256-byte window workaround
+
+        let lit_bufsize = lit_bufsize_override.unwrap_or(1 << (mem_level + 6));
+        // The state representation and 16-bit frequency counters support at most 64K symbol slots.
+        // Ordinary zlib-compatible initialization reaches at most 32K (memLevel=9); the experimental
+        // near-optimal complete-buffer path uses the full 64K allocation so block boundaries can be
+        // chosen independently of the public memLevel buffering policy.
+        if lit_bufsize == 0 || lit_bufsize > (1 << 16) {
+            return Err(ReturnCode::StreamError);
+        }
+        // The validated compression level is 0..=9, representable in i8.
+        let Ok(level) = i8::try_from(level) else {
+            return Err(ReturnCode::StreamError);
+        };
+        let allocs = DeflateAllocOffsets::new(window_bits, lit_bufsize);
+        let Some(state_allocation) = allocs.allocate_state(
+            &alloc,
+            DeflateStateInit {
+                level,
+                strategy,
+                wrap,
+            },
+        ) else {
+            return Err(ReturnCode::MemError);
+        };
+
+        let mut owner = Self {
+            next_in: MaybeUninit::new(core::ptr::null_mut()),
+            avail_in: MaybeUninit::new(0),
+            total_in: 0,
+            next_out: MaybeUninit::new(core::ptr::null_mut()),
+            avail_out: MaybeUninit::new(0),
+            total_out: 0,
+            msg: core::ptr::null(),
+            // SAFETY: allocate_state created an initialized, exclusively owned allocation.
+            state: unsafe { StatePtr::new(state_allocation) },
             alloc,
-            data_type: inner.data_type,
-            adler: inner.adler,
-            reserved: inner.reserved,
-        })
+            data_type: crate::c_api::Z_UNKNOWN,
+            adler: 0,
+            reserved: 0,
+        };
+        match reset_impl(&mut owner, HashHistoryReset::Fresh) {
+            ReturnCode::Ok => Ok(owner),
+            code => Err(code),
+        }
     }
 }
 
@@ -825,96 +888,28 @@ pub unsafe fn init(stream: &mut z_stream, config: DeflateConfig) -> ReturnCode {
 
 /// # Safety
 /// Same raw allocator and stream contract as [init].
+#[cfg(any(test, feature = "__internal-api"))]
 unsafe fn init_with_lit_bufsize(
     stream: &mut z_stream,
     config: DeflateConfig,
     lit_bufsize_override: Option<usize>,
 ) -> ReturnCode {
-    let DeflateConfig {
-        mut level,
-        method: _,
-        mut window_bits,
-        mem_level,
-        strategy,
-    } = config;
-
-    /* Todo: ignore strm->next_in if we use it as window */
     stream.msg = core::ptr::null_mut();
-
     // SAFETY: the initialization caller guarantees the raw callback contract.
-    let Some(alloc) = (unsafe { stream.resolve_allocator() }) else {
-        return ReturnCode::StreamError;
+    let alloc = unsafe { stream.resolve_allocator() };
+    let owner = match DeflateStream::new_with_lit_bufsize(config, lit_bufsize_override, alloc) {
+        Ok(owner) => core::mem::ManuallyDrop::new(owner),
+        Err(code) => return code,
     };
-
-    if level == crate::c_api::Z_DEFAULT_COMPRESSION {
-        level = 6;
-    }
-
-    let wrap = if window_bits < 0 {
-        if window_bits < -MAX_WBITS {
-            return ReturnCode::StreamError;
-        }
-        window_bits = -window_bits;
-
-        0
-    } else if window_bits > MAX_WBITS {
-        window_bits -= 16;
-        2
-    } else {
-        1
-    };
-
-    if (!(1..=MAX_MEM_LEVEL).contains(&mem_level))
-        || !(MIN_WBITS..=MAX_WBITS).contains(&window_bits)
-        || !(0..=9).contains(&level)
-        || (window_bits == 8 && wrap != 1)
-    {
-        return ReturnCode::StreamError;
-    }
-
-    // Configuration validation above guarantees a positive 8..=15 bit
-    // window. Keep the host-address width conversion explicit anyway.
-    let Ok(window_bits) = usize::try_from(window_bits) else {
-        return ReturnCode::StreamError;
-    };
-    let window_bits = window_bits.max(9); // zlib's 256-byte window workaround
-
-    let lit_bufsize = lit_bufsize_override.unwrap_or(1 << (mem_level + 6));
-    // The state representation and 16-bit frequency counters support at most 64K symbol slots.
-    // Ordinary zlib-compatible initialization reaches at most 32K (memLevel=9); the experimental
-    // near-optimal complete-buffer path uses the full 64K allocation so block boundaries can be
-    // chosen independently of the public memLevel buffering policy.
-    if lit_bufsize == 0 || lit_bufsize > (1 << 16) {
-        return ReturnCode::StreamError;
-    }
-    // The validated compression level is 0..=9, representable in i8.
-    let Ok(level) = i8::try_from(level) else {
-        return ReturnCode::StreamError;
-    };
-    let allocs = DeflateAllocOffsets::new(window_bits, lit_bufsize);
-    let Some(state_allocation) = allocs.allocate_state(
-        &alloc,
-        DeflateStateInit {
-            level,
-            strategy,
-            wrap,
-        },
-    ) else {
-        return ReturnCode::MemError;
-    };
-
-    stream.state = state_allocation.as_ptr().cast::<internal_state>();
-
-    // SAFETY: allocation succeeded and initialized stream.state; allocator
-    // callbacks were validated above and still belong to the live stream.
-    let Some(stream) = (unsafe { DeflateStream::from_stream_mut(stream) }) else {
-        if cfg!(debug_assertions) {
-            unreachable!("we should have initialized the stream properly");
-        }
-        return ReturnCode::StreamError;
-    };
-
-    reset_impl(stream, HashHistoryReset::Fresh)
+    // The raw shell takes the allocation. Preserve all caller cursors and
+    // reserved storage, and publish the state only after owner initialization.
+    stream.total_in = owner.total_in;
+    stream.total_out = owner.total_out;
+    stream.msg = owner.msg.cast_mut();
+    stream.data_type = owner.data_type;
+    stream.adler = owner.adler;
+    stream.state = owner.state.as_ptr().cast::<internal_state>();
+    ReturnCode::Ok
 }
 
 /// Return the bytes accumulated since the start of the current DEFLATE block.
