@@ -11,7 +11,17 @@ use super::{
 };
 use crate::ReturnCode;
 
-const MAX_SEGMENT_BYTES: usize = 128 * 1024;
+pub(crate) const INDEX_SEGMENT_TARGET_BYTES: usize = 128 * 1024;
+// The fast path may finish exactly at the target; the slow path then
+// completes one additional token, bounded by the maximum match length.
+pub(crate) const INDEX_SEGMENT_MAX_BYTES: usize =
+    INDEX_SEGMENT_TARGET_BYTES + crate::deflate::STD_MAX_MATCH;
+// RFC 1951: block prefix, HLIT/HDIST/HCLEN, at most 19 three-bit
+// code lengths, then at most 286+32 code lengths at seven bits each.
+// Repeat symbols consume at least three lengths, so their extra bits
+// cannot increase this bound. Include the starting bit alignment.
+pub(crate) const INDEX_HEADER_MAX_BYTES: usize =
+    (3usize + 5 + 5 + 4 + 19 * 3 + (286 + 32) * 7 + 7).div_ceil(8);
 
 /// A token-aligned entropy segment. Header and payload positions are bit
 /// offsets in the entire zlib member, including the two-byte wrapper.
@@ -125,7 +135,7 @@ fn read_huffman_segment(
 ) -> Result<bool, ReturnCode> {
     counter.limit = counter
         .position
-        .saturating_add(MAX_SEGMENT_BYTES)
+        .saturating_add(INDEX_SEGMENT_TARGET_BYTES)
         .min(output_limit);
     state.mode = Mode::Len;
     if reader.bytes_remaining() >= INFLATE_FAST_MIN_HAVE
@@ -140,7 +150,8 @@ fn read_huffman_segment(
     }
     // The fast decoder stops before consuming a token that could exceed its
     // reserved output room. Complete at most a token beyond the segment
-    // target (up to 257 bytes), but never beyond the actual output limit.
+    // target (up to one maximum-length match), but never beyond the actual
+    // output limit.
     loop {
         let end = slow_token(state, reader, counter)?;
         if counter.position > output_limit {

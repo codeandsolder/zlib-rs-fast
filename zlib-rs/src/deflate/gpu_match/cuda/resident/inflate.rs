@@ -1,6 +1,6 @@
 //! Bounded compressed-input pipeline. Only the validated entropy index and
 //! compressed source bytes are uploaded. Decoded windows never leave CUDA.
-use super::super::{allocation_bytes, failure};
+use super::super::{failure, sum_allocation_bytes};
 use super::{
     Checksum, DeviceInput, Geometry, LaneCapacity, MAX_WINDOW, ResidentEncoder, ResidentPool,
     WORKGROUP_SIZE, Wrapper, append, stream_header,
@@ -8,7 +8,9 @@ use super::{
 use crate::{
     ReturnCode,
     deflate::gpu_match::{GpuMatchError, GpuTranscodeOptions, GpuTranscodeResult},
-    inflate::gpu_index::{IndexScanner, InflateSegment},
+    inflate::gpu_index::{
+        INDEX_HEADER_MAX_BYTES, INDEX_SEGMENT_MAX_BYTES, IndexScanner, InflateSegment,
+    },
 };
 use cudarc::driver::{CudaFunction, CudaModule, CudaStream, LaunchConfig, PushKernelArg};
 use std::sync::{Arc, Mutex};
@@ -16,7 +18,7 @@ use std::sync::{Arc, Mutex};
 mod index;
 
 const HISTORY: usize = 32_768;
-const MAX_SEGMENT: usize = 128 * 1024 + 258;
+const MAX_SEGMENT: usize = INDEX_SEGMENT_MAX_BYTES;
 const MAX_BATCH_SEGMENTS: usize = 2048;
 const MAX_BATCH_INPUT: usize = 8 * 1024 * 1024;
 const MAX_INDEX_SEGMENTS: usize = 1_000_000;
@@ -40,25 +42,28 @@ scratch_set! {
             symbolic: u16 = 1, seeds: u8 = 1, used_seeds: u32 = 1,
             status: u32 = 1, error: u32 = 1, raw: u8 = 1, carry: u8 = 1,
         }
-    }
+    } bounds WorkspaceBounds
 }
 
 impl Workspace {
     pub(super) fn upper_bound(window: usize, source: usize) -> Result<usize, GpuMatchError> {
-        if window == 0 {
-            return Ok(4096);
-        }
-        Ok(index::Workspace::upper_bound(source)?
-            + allocation_bytes(MAX_BATCH_INPUT, 1)?
-            + allocation_bytes(4096, 1)?
-            + allocation_bytes(MAX_BATCH_SEGMENTS * WORDS_PER_SEGMENT, 8)?
-            + allocation_bytes(window + MAX_SEGMENT, 2)?
-            + allocation_bytes(MAX_BATCH_SEGMENTS * HISTORY, 1)?
-            + allocation_bytes(MAX_BATCH_SEGMENTS * HISTORY / 32, 4)?
-            + allocation_bytes(MAX_BATCH_SEGMENTS, 4)?
-            + 4
-            + allocation_bytes((window + CARRY_BYTES).next_multiple_of(4), 1)?
-            + allocation_bytes(CARRY_BYTES, 1)?)
+        let bounds = if window == 0 {
+            WorkspaceBounds::INITIAL
+        } else {
+            WorkspaceBounds {
+                input: MAX_BATCH_INPUT,
+                header: INDEX_HEADER_MAX_BYTES,
+                segments: MAX_BATCH_SEGMENTS * WORDS_PER_SEGMENT,
+                symbolic: window + MAX_SEGMENT,
+                seeds: MAX_BATCH_SEGMENTS * HISTORY,
+                used_seeds: MAX_BATCH_SEGMENTS * HISTORY / 32,
+                status: MAX_BATCH_SEGMENTS,
+                error: 1,
+                raw: (window + CARRY_BYTES).next_multiple_of(4),
+                carry: CARRY_BYTES,
+            }
+        };
+        sum_allocation_bytes([index::Workspace::upper_bound(source), bounds.bytes()])
     }
 }
 
@@ -117,6 +122,11 @@ impl<'a> Group<'a> {
             .div_ceil(8);
         let header_origin = first.header_bit / 8;
         let header_end = first.header_end_bit.div_ceil(8);
+        if header_end.saturating_sub(header_origin) > INDEX_HEADER_MAX_BYTES as u64 {
+            return Err(GpuMatchError::Message(
+                "inflate block header exceeds format bound".into(),
+            ));
+        }
         let slice = |start: u64, end: u64| -> Result<&[u8], GpuMatchError> {
             source
                 .get(
@@ -178,6 +188,15 @@ impl Decoder {
 
     pub(super) fn upper_bound(window: usize, source: usize) -> Result<usize, GpuMatchError> {
         Workspace::upper_bound(window, source)
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> Result<usize, GpuMatchError> {
+        Ok(self
+            .workspace
+            .lock()
+            .map_err(GpuMatchError::poisoned)?
+            .allocated_bytes())
     }
 
     pub(super) fn initialize(&mut self) -> Result<(), GpuMatchError> {

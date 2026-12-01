@@ -40,8 +40,8 @@ static_assert(sizeof(BlockExtent)==48);
 // Speculative tiles are bounded by the next plausible header. Such a
 // header may occur inside a real entropy block: reaching the bound without
 // EOB is not success. The exact scanner can then extend the interval.
-constexpr u32 tile_bits=512;
-constexpr u32 max_token_bits=48;
+constexpr u32 tile_bits=INFLATE_INDEX_TILE_BITS;
+constexpr u32 max_token_bits=INFLATE_INDEX_MAX_TOKEN_BITS;
 struct TileBlock {
     u64 bit,upper;
     u32 first_tile,tile_count;
@@ -127,7 +127,7 @@ extern "C" __global__ void inflate_tile_paths(const u8* input,const TileBlock* b
 
 // GPU index ABI. Segments have the same layout as the bounded decoder's
 // descriptors; intermediate descriptors use block-relative output offsets.
-constexpr u32 segment_bytes=128*1024;
+constexpr u32 segment_bytes=INFLATE_SEGMENT_TARGET;
 struct IndexInfo {
     u32 status,count,decoded,window,adler,groups,tokens,reserved;
 };

@@ -2,6 +2,7 @@ use super::{
     GpuBatch, GpuMatchError, GpuMatchTable, GpuTranscodeOptions, GpuTranscodeResult, InputLayout,
     MAX_MATCH, PreparedGpuInput, ResidentSchedule, WORKGROUP_SIZE,
 };
+use core::fmt::Write as _;
 use cudarc::{
     driver::{
         CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PushKernelArg,
@@ -21,11 +22,29 @@ pub(super) struct CudaBackend {
     resident: Option<Box<resident::ResidentPool>>,
 }
 
+// Derive element widths from the owning field declaration. A new field
+// requires a named bound in every non-initial layout, rather than silently
+// disappearing from a manually maintained byte sum.
+macro_rules! scratch_bounds {
+    (; $($field:ident : $ty:ty = $initial:expr),+) => {};
+    ($name:ident; $($field:ident : $ty:ty = $initial:expr),+) => {
+        struct $name { $($field: usize),+ }
+        impl $name {
+            const INITIAL: Self = Self { $($field: $initial),+ };
+            fn bytes(self) -> Result<usize, GpuMatchError> {
+                $crate::deflate::gpu_match::cuda::sum_allocation_bytes([
+                    $($crate::deflate::gpu_match::cuda::allocation_bytes(self.$field.max($initial), core::mem::size_of::<$ty>())),+
+                ])
+            }
+        }
+    };
+}
+
 macro_rules! scratch_set {
     ($vis:vis struct $name:ident {
         $(nested { $($nested:ident : $nested_ty:ty),+ $(,)? })?
         buffers { $($field_vis:vis $field:ident : $ty:ty = $initial:expr),+ $(,)? }
-    }) => {
+    } $(bounds $bounds:ident)?) => {
         $vis struct $name {
             $($($nested: $nested_ty,)+)?
             $($field_vis $field: $crate::deflate::gpu_match::cuda::Scratch<$ty>),+
@@ -48,9 +67,17 @@ macro_rules! scratch_set {
                 $(retirement.record(self.$field.discard());)+
                 retirement.check()
             }
+            #[cfg(test)]
+            $vis fn allocated_bytes(&self) -> usize {
+                0 $($(+ self.$nested.allocated_bytes())+)? $(+ self.$field.allocated_bytes())+
+            }
         }
+        scratch_bounds! { $($bounds)?; $($field: $ty = $initial),+ }
     };
 }
+
+const INFLATE_INDEX_TILE_BITS: usize = 512;
+const INFLATE_INDEX_MAX_TOKEN_BITS: usize = 48;
 
 mod resident;
 
@@ -191,6 +218,14 @@ fn allocation_bytes(len: usize, width: usize) -> Result<usize, GpuMatchError> {
         .ok_or_else(allocation_overflow)
 }
 
+fn sum_allocation_bytes<const N: usize>(
+    sizes: [Result<usize, GpuMatchError>; N],
+) -> Result<usize, GpuMatchError> {
+    sizes.into_iter().try_fold(0usize, |total, size| {
+        total.checked_add(size?).ok_or_else(allocation_overflow)
+    })
+}
+
 fn allocation_overflow() -> GpuMatchError {
     GpuMatchError::Message("CUDA scratch allocation size overflow".into())
 }
@@ -220,6 +255,11 @@ impl<T: DeviceRepr + ValidAsZeroBits> Scratch<T> {
             self.allocate_zeroed(stream, len)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.allocation.as_ref().map_or(0, CudaSlice::num_bytes)
     }
 
     fn read(&self) -> Result<&CudaSlice<T>, GpuMatchError> {
@@ -348,6 +388,7 @@ impl CudaBackend {
             source.push_str(include_str!("resident.cu"));
             source.push_str(include_str!("resident_parallel.cu"));
             source.push_str(include_str!("../../inflate/gpu/inflate.cu"));
+            writeln!(source, "\n#define INFLATE_SEGMENT_TARGET {}u\n#define INFLATE_INDEX_TILE_BITS {INFLATE_INDEX_TILE_BITS}u\n#define INFLATE_INDEX_MAX_TOKEN_BITS {INFLATE_INDEX_MAX_TOKEN_BITS}u", crate::inflate::gpu_index::INDEX_SEGMENT_TARGET_BYTES).map_err(failure)?;
             source.push_str(include_str!("../../inflate/gpu/index.cu"));
         }
         let ptx = compile_ptx_with_opts(
@@ -624,6 +665,11 @@ mod tests {
                 // A real allocation and zeroing are queued before the injected
                 // host error. Retirement must complete the queued frees.
                 workspace.results.reserve(1 << 20)?;
+                assert_eq!(
+                    workspace.allocated_bytes(),
+                    allocation_bytes(1 << 20, core::mem::size_of::<u32>())?
+                        + 3 * core::mem::size_of::<u32>()
+                );
                 Err::<(), _>(GpuMatchError::Message(
                     "injected device operation failure".into(),
                 ))
