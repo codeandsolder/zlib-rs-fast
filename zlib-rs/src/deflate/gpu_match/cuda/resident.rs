@@ -1257,6 +1257,7 @@ mod tests {
         let result = pool.acquire(capacity)?.run(|encoder| {
             let mut input = encoder.host_input.lock().map_err(GpuMatchError::poisoned)?;
             input.reserve(MIB)?;
+            drop(input);
             Err::<(), _>(GpuMatchError::Message(
                 "injected resident operation failure".into(),
             ))

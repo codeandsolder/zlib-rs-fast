@@ -198,8 +198,9 @@ fn allocation_overflow() -> GpuMatchError {
 // Every scratch allocation belongs to exactly one stream. Growth discards
 // contents: all subsequent reads are preceded by a complete write or zeroing.
 // Retire the old allocation before requesting its replacement, so queued
-// frees and allocations are ordered on the same stream. A failed growth
-// leaves the slot empty and the enclosing operation retires the workspace.
+// frees and allocations are ordered on the same stream. A failed allocation
+// leaves the slot empty; a failed zeroing retains the allocation for cleanup.
+// In either case the enclosing operation retires the workspace.
 struct Scratch<T> {
     allocation: Option<CudaSlice<T>>,
     retirement: Retirement,

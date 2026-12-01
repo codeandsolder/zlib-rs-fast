@@ -102,4 +102,7 @@ members on its existing worker pool and returns results in input order. The
 searcher's resident lanes share a conservative VRAM admission budget;
 `cuda_resident_stats` exposes current and peak reservations and lane counts.
 One oversized job may be admitted alone to avoid waiting indefinitely on a
-small device; reservations are estimates, not measured VRAM use.
+small device. Growth retires the previous scratch allocation on its owning
+stream before requesting the replacement. Reservations bound the retained
+logical allocation sizes, not driver memory-pool retention, allocation
+granularity, or VRAM used by other CUDA contexts.
