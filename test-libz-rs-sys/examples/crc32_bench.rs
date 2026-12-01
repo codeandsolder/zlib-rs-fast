@@ -49,8 +49,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn incremental_crc_backends_agree_on_empty_and_chunk_boundary_inputs(
-    ) -> Result<(), &'static str> {
+    fn incremental_crc_backends_agree_on_empty_and_chunk_boundary_inputs()
+    -> Result<(), &'static str> {
         for len in [0, 1, 2, 31, 32, 33, 63, 64, 65, 4096] {
             let bytes = (0u32..len)
                 .map(|index| index.wrapping_mul(37).to_le_bytes()[0])

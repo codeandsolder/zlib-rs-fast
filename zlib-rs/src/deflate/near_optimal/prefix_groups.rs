@@ -9,9 +9,9 @@ use alloc::{vec, vec::Vec};
 use core::ops::Range;
 
 use super::{
+    D_CODES, DIRECT_SCAN_MAX, FRONTIER_TILE_POSITIONS, FrontierTileScratch, MatchCandidate,
+    MatchCandidates, RankSet, STD_MAX_MATCH, STD_MIN_MATCH, State, SuffixRanks,
     compact_match_length, highest_bit, match_compare, stage_candidate, suffix_index,
-    FrontierTileScratch, MatchCandidate, MatchCandidates, RankSet, State, SuffixRanks,
-    DIRECT_SCAN_MAX, D_CODES, FRONTIER_TILE_POSITIONS, STD_MAX_MATCH, STD_MIN_MATCH,
 };
 
 // A short rank interval is cheaper to enumerate than to maintain a
@@ -536,11 +536,7 @@ impl PrefixGroups {
         if complete_prefix && len > 1 {
             self.intervals.push(interval);
         }
-        if len <= WORD_GROUP_SIZE {
-            len
-        } else {
-            0
-        }
+        if len <= WORD_GROUP_SIZE { len } else { 0 }
     }
 }
 

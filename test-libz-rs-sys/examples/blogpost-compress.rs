@@ -3,7 +3,7 @@
 #[path = "shared/native_deflate.rs"]
 mod native_deflate;
 
-use native_deflate::{compress_ng, compress_rs, NativeResult};
+use native_deflate::{NativeResult, compress_ng, compress_rs};
 
 const OUTPUT_CAPACITY: usize = 1 << 28;
 

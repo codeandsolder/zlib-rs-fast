@@ -2,14 +2,14 @@ mod resident;
 
 use super::{
     GpuBatch, GpuMatchError, GpuMatchTable, GpuTranscodeOptions, GpuTranscodeResult, InputLayout,
-    PreparedGpuInput, ResidentSchedule, MAX_MATCH, WORKGROUP_SIZE,
+    MAX_MATCH, PreparedGpuInput, ResidentSchedule, WORKGROUP_SIZE,
 };
 use cudarc::{
     driver::{
         CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PushKernelArg,
         ValidAsZeroBits,
     },
-    nvrtc::{compile_ptx_with_opts, CompileOptions},
+    nvrtc::{CompileOptions, compile_ptx_with_opts},
 };
 pub(in crate::deflate) use resident::DEFAULT_WINDOW;
 use std::sync::{Arc, Mutex};

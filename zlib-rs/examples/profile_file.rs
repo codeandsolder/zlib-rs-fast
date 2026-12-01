@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zlib_rs::{compress_bound, compress_slice, BatchJob, DeflateConfig, InflateConfig, ReturnCode};
+use zlib_rs::{BatchJob, DeflateConfig, InflateConfig, ReturnCode, compress_bound, compress_slice};
 
 const USAGE: &str = "usage: profile_file prepare INPUT METHOD OUTPUT | encode INPUT METHOD ITERATIONS | decode-slice STREAM EXPECTED ITERATIONS | decode-vector STREAM EXPECTED ITERATIONS; METHOD is 0..=9 or near-optimal:PASSES (feature near-optimal)";
 
@@ -209,7 +209,10 @@ fn encode_profile(input: &[u8], encoder: Encoder, iterations: NonZeroUsize) -> R
     if decoded != input {
         return Err("encoded stream does not round-trip".into());
     }
-    println!("encode {encoder}: {} bytes -> {written} compressed bytes, {iterations} iterations, {elapsed:?}", input.len());
+    println!(
+        "encode {encoder}: {} bytes -> {written} compressed bytes, {iterations} iterations, {elapsed:?}",
+        input.len()
+    );
     Ok(())
 }
 

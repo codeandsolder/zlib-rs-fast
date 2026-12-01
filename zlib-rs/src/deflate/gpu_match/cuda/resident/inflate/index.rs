@@ -1,8 +1,8 @@
 //! Compact-source device index. Every speculative edge is validated by the
 //! exact block-chain walk before any segment is exposed to the inflater.
 use super::{
-    allocation_capacity, failure, reserve, GpuMatchError, MAX_BATCH_SEGMENTS, MAX_SEGMENT,
-    WORDS_PER_SEGMENT, WORKGROUP_SIZE,
+    GpuMatchError, MAX_BATCH_SEGMENTS, MAX_SEGMENT, WORDS_PER_SEGMENT, WORKGROUP_SIZE,
+    allocation_capacity, failure, reserve,
 };
 use cudarc::driver::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,

@@ -42,7 +42,8 @@ mod zlib_ng_cve;
 pub mod ng_ffi {
     pub use libz_sys::*;
 
-    extern "C" {
+    // SAFETY: declarations match the linked C library's ABI and types.
+    unsafe extern "C" {
         pub fn inflateCodesUsed(strm: *mut z_stream) -> core::ffi::c_ulong;
 
         pub fn inflateValidate(strm: *mut z_stream, check: i32) -> core::ffi::c_int;
@@ -213,7 +214,7 @@ mod null {
     use core::ffi::{c_char, c_int};
     use core::mem::MaybeUninit;
 
-    use zlib_rs::{inflate::InflateConfig, InflateFlush, ReturnCode};
+    use zlib_rs::{InflateFlush, ReturnCode, inflate::InflateConfig};
 
     #[test]
     fn adler() {
@@ -1865,7 +1866,7 @@ mod coverage {
 
     #[test]
     fn error_message() {
-        use core::ffi::{c_char, CStr};
+        use core::ffi::{CStr, c_char};
         use libz_rs_sys::*;
 
         fn cstr<'a>(ptr: *const c_char) -> &'a [u8] {

@@ -1,14 +1,14 @@
 use core::{ffi::CStr, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow, ptr::NonNull};
 
 use crate::{
-    abi_cursor::{advance_abi_bytes, SliceBudget},
-    allocate::{AlignedAllocationBlock, Allocator, ALLOCATION_BLOCK_BYTES},
+    ADLER32_INITIAL_VALUE, CRC32_INITIAL_VALUE, DeflateFlush, MAX_WBITS, MIN_WBITS, ReturnCode,
+    abi_cursor::{SliceBudget, advance_abi_bytes},
+    allocate::{ALLOCATION_BLOCK_BYTES, AlignedAllocationBlock, Allocator},
     c_api::{gz_header, internal_state, z_checksum, z_stream},
-    crc32::{crc32, Crc32Fold},
-    output_buffer::{assume_init_prefix, WritableBytes},
+    crc32::{Crc32Fold, crc32},
+    output_buffer::{WritableBytes, assume_init_prefix},
     state_ptr::StatePtr,
     weak_slice::{WeakArrayMut, WeakSliceMut},
-    DeflateFlush, ReturnCode, ADLER32_INITIAL_VALUE, CRC32_INITIAL_VALUE, MAX_WBITS, MIN_WBITS,
 };
 
 use self::{
@@ -38,7 +38,7 @@ mod window;
 
 // Position relative to the current window
 #[cfg(feature = "std")]
-pub use batch::{compress_slices_batch, BatchCompressResult};
+pub use batch::{BatchCompressResult, compress_slices_batch};
 #[cfg(feature = "gpu")]
 pub use batch::{compress_slices_batch_gpu, compress_slices_batch_gpu_windowed};
 #[cfg(feature = "gpu")]
@@ -3398,58 +3398,56 @@ pub unsafe fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> Return
 /// their saved metadata cursor. No payload compression occurs here.
 fn emit_gzip_metadata(stream: &mut Compressor<'_, '_, '_>) -> ControlFlow<ReturnCode> {
     if stream.state.status == Status::Extra {
-        if let Some(gzhead) = stream.state.gzhead {
-            if let Some(extra) = gzhead.encoded_extra() {
-                if let ControlFlow::Break(err) =
-                    flush_bytes(stream, &extra[stream.state.gzindex..], true)
-                {
-                    return ControlFlow::Break(err);
-                }
-            }
+        if let Some(gzhead) = stream.state.gzhead
+            && let Some(extra) = gzhead.encoded_extra()
+            && let ControlFlow::Break(err) =
+                flush_bytes(stream, &extra[stream.state.gzindex..], true)
+        {
+            return ControlFlow::Break(err);
         }
         stream.state.status = Status::Name;
     }
 
-    if stream.state.status == Status::Name {
-        if let Some(gzhead) = stream.state.gzhead {
-            if let Some(name) = gzhead.name() {
-                if let ControlFlow::Break(err) = flush_bytes(
-                    stream,
-                    &name.to_bytes_with_nul()[stream.state.gzindex..],
-                    true,
-                ) {
-                    return ControlFlow::Break(err);
-                }
-            }
-            stream.state.status = Status::Comment;
+    if stream.state.status == Status::Name
+        && let Some(gzhead) = stream.state.gzhead
+    {
+        if let Some(name) = gzhead.name()
+            && let ControlFlow::Break(err) = flush_bytes(
+                stream,
+                &name.to_bytes_with_nul()[stream.state.gzindex..],
+                true,
+            )
+        {
+            return ControlFlow::Break(err);
         }
+        stream.state.status = Status::Comment;
     }
 
-    if stream.state.status == Status::Comment {
-        if let Some(gzhead) = stream.state.gzhead {
-            if let Some(comment) = gzhead.comment() {
-                if let ControlFlow::Break(err) = flush_bytes(
-                    stream,
-                    &comment.to_bytes_with_nul()[stream.state.gzindex..],
-                    true,
-                ) {
-                    return ControlFlow::Break(err);
-                }
-            }
-            stream.state.status = Status::Hcrc;
+    if stream.state.status == Status::Comment
+        && let Some(gzhead) = stream.state.gzhead
+    {
+        if let Some(comment) = gzhead.comment()
+            && let ControlFlow::Break(err) = flush_bytes(
+                stream,
+                &comment.to_bytes_with_nul()[stream.state.gzindex..],
+                true,
+            )
+        {
+            return ControlFlow::Break(err);
         }
+        stream.state.status = Status::Hcrc;
     }
 
     if stream.state.status == Status::Hcrc {
-        if let Some(gzhead) = stream.state.gzhead {
-            if gzhead.hcrc() {
-                let word = stream.checksum.low_word().to_le_bytes();
-                let bytes = [word[0], word[1]];
-                if let ControlFlow::Break(err) =
-                    flush_bytes(stream, &bytes[stream.state.gzindex..], false)
-                {
-                    return ControlFlow::Break(err);
-                }
+        if let Some(gzhead) = stream.state.gzhead
+            && gzhead.hcrc()
+        {
+            let word = stream.checksum.low_word().to_le_bytes();
+            let bytes = [word[0], word[1]];
+            if let ControlFlow::Break(err) =
+                flush_bytes(stream, &bytes[stream.state.gzindex..], false)
+            {
+                return ControlFlow::Break(err);
             }
         }
 
@@ -3822,9 +3820,11 @@ fn encode_near_optimal_with_state(
     }
 
     let ranges = near_optimal::choose_block_ranges(input, max_distance)?;
-    debug_assert!(ranges
-        .iter()
-        .all(|range| range.len() <= near_optimal::MAX_COARSE_BLOCK_INPUT));
+    debug_assert!(
+        ranges
+            .iter()
+            .all(|range| range.len() <= near_optimal::MAX_COARSE_BLOCK_INPUT)
+    );
 
     let mut ok = true;
     let mut ranges = ranges.into_iter();
@@ -4820,18 +4820,18 @@ impl DeflateAllocOffsets {
 #[cfg(test)]
 mod test {
     use crate::{
-        inflate::{decompress_slice, InflateConfig, InflateStream},
         InflateFlush,
+        inflate::{InflateConfig, InflateStream, decompress_slice},
     };
 
     use super::*;
-    use crate::allocate::{misaligned_alloc_callback, misaligned_free_callback, MisalignedAlloc};
+    use crate::allocate::{MisalignedAlloc, misaligned_alloc_callback, misaligned_free_callback};
 
     use core::sync::atomic::AtomicUsize;
 
     #[test]
-    fn owned_stream_rejects_invalid_config_and_does_not_double_free_after_end(
-    ) -> Result<(), ReturnCode> {
+    fn owned_stream_rejects_invalid_config_and_does_not_double_free_after_end()
+    -> Result<(), ReturnCode> {
         let invalid = DeflateConfig {
             level: i32::MAX,
             ..DeflateConfig::default()
@@ -4948,8 +4948,8 @@ mod test {
     }
 
     #[test]
-    fn arbitrary_deflate_configs_cover_only_valid_wrappers_and_parameters(
-    ) -> Result<(), &'static str> {
+    fn arbitrary_deflate_configs_cover_only_valid_wrappers_and_parameters()
+    -> Result<(), &'static str> {
         let mut generator = quickcheck::Gen::new(64);
         let mut windows = [false; 21];
         let mut strategies = [false; 5];
@@ -5073,8 +5073,8 @@ mod test {
     }
 
     #[test]
-    fn gzip_trailer_serializes_modular_c_input_total_without_large_buffers(
-    ) -> Result<(), &'static str> {
+    fn gzip_trailer_serializes_modular_c_input_total_without_large_buffers()
+    -> Result<(), &'static str> {
         let mut raw = z_stream::default();
         let config = DeflateConfig {
             window_bits: 16 + crate::MAX_WBITS,
@@ -5310,8 +5310,8 @@ mod test {
     }
 
     #[test]
-    fn huffman_heap_initialization_has_explicit_empty_and_sparse_origins(
-    ) -> Result<(), crate::ReturnCode> {
+    fn huffman_heap_initialization_has_explicit_empty_and_sparse_origins()
+    -> Result<(), crate::ReturnCode> {
         for active in [None, Some(0usize), Some(1), Some(D_CODES - 1)] {
             let mut leaves = [Value::new(0, 0); D_CODES];
             if let Some(code) = active {
@@ -5479,8 +5479,8 @@ mod test {
     }
 
     #[test]
-    fn bit_writer_matches_independent_lsb_first_stream_across_reservoir_boundaries(
-    ) -> Result<(), crate::ReturnCode> {
+    fn bit_writer_matches_independent_lsb_first_stream_across_reservoir_boundaries()
+    -> Result<(), crate::ReturnCode> {
         let mut stream = DeflateStream::new(DeflateConfig::new(6))?;
         let writer = &mut stream.state.bit_writer;
         let mut expected_bits = Vec::new();
@@ -5844,8 +5844,8 @@ mod test {
     }
 
     #[test]
-    fn resetting_a_state_with_invalid_compression_level_preserves_live_cursors(
-    ) -> Result<(), ReturnCode> {
+    fn resetting_a_state_with_invalid_compression_level_preserves_live_cursors()
+    -> Result<(), ReturnCode> {
         let mut stream = DeflateStream::new(DeflateConfig::new(6))?;
         let original_level = stream.state.level;
         let original_total_in = stream.total_in;
@@ -6072,12 +6072,14 @@ mod test {
             0
         );
         assert_eq!(stream.state.strstart, 0);
-        assert!(stream
-            .state
-            .head
-            .as_slice()
-            .iter()
-            .all(|&position| position == 0));
+        assert!(
+            stream
+                .state
+                .head
+                .as_slice()
+                .iter()
+                .all(|&position| position == 0)
+        );
 
         assert_eq!(
             {
@@ -6245,8 +6247,8 @@ mod test {
     }
 
     #[test]
-    fn stored_streaming_fragmentation_preserves_bytes_across_window_slides(
-    ) -> Result<(), ReturnCode> {
+    fn stored_streaming_fragmentation_preserves_bytes_across_window_slides()
+    -> Result<(), ReturnCode> {
         let input: Vec<u8> = (0usize..190_001)
             .map(|index| ((index * 37) ^ (index / 29)).to_le_bytes()[0])
             .collect();
@@ -6267,7 +6269,8 @@ mod test {
                         InflateConfig { window_bits },
                     );
                     assert_eq!(
-                        status, ReturnCode::Ok,
+                        status,
+                        ReturnCode::Ok,
                         "stored roundtrip status for window_bits={window_bits}, mem_level={mem_level}, out_chunk={chunk_size}"
                     );
                     assert_eq!(
@@ -6281,8 +6284,8 @@ mod test {
     }
 
     #[test]
-    fn stored_and_compressed_level_transitions_preserve_long_history(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn stored_and_compressed_level_transitions_preserve_long_history()
+    -> Result<(), SchedulerFixtureError> {
         let before: Vec<u8> = (0usize..160_000)
             .map(|index| ((index * 17) ^ (index / 43)).to_le_bytes()[0])
             .collect();
@@ -6403,8 +6406,8 @@ mod test {
     }
 
     #[test]
-    fn stored_block_large_lengths_preserve_bytes_and_debug_bit_counts(
-    ) -> Result<(), crate::ReturnCode> {
+    fn stored_block_large_lengths_preserve_bytes_and_debug_bit_counts()
+    -> Result<(), crate::ReturnCode> {
         for len in [8_191usize, 8_192, 16_384, 32_768, usize::from(u16::MAX)] {
             let source: Vec<u8> = (0..len)
                 .map(|i| (i * 29 + i / 13).to_le_bytes()[0])
@@ -6450,8 +6453,8 @@ mod test {
     }
 
     #[test]
-    fn window_refill_seeds_hash_by_history_representation_not_tuned_chain(
-    ) -> Result<(), &'static str> {
+    fn window_refill_seeds_hash_by_history_representation_not_tuned_chain()
+    -> Result<(), &'static str> {
         let source = b"ABCDABCD0123456789".repeat(32);
         let rolling_seed = RollHashCalc::update_hash(u32::from(source[0]), u32::from(source[1]));
 
@@ -6573,8 +6576,8 @@ mod test {
     }
 
     #[test]
-    fn call_cursors_commit_all_abi_fields_and_rebind_history_per_turn(
-    ) -> Result<(), crate::ReturnCode> {
+    fn call_cursors_commit_all_abi_fields_and_rebind_history_per_turn()
+    -> Result<(), crate::ReturnCode> {
         let source = *b"cursorruntime";
         let mut destination = [0u8; 16];
         let mut stream = DeflateStream::new(DeflateConfig::new(6))?;
@@ -6857,8 +6860,8 @@ mod test {
     }
 
     #[test]
-    fn data_type_override_round_trips_through_state_only_encoder(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn data_type_override_round_trips_through_state_only_encoder()
+    -> Result<(), SchedulerFixtureError> {
         const CALLER_DATA_TYPE: i32 = 12_345;
         let mut raw = z_stream::default();
         let mut owned = ScopedDeflateStream::new(&mut raw, DeflateConfig::default())?;
@@ -7201,8 +7204,8 @@ mod test {
     /// A valid zalloc callback is not required to return cache-line-aligned
     /// memory. Cover every possible remainder and both initialization/copy.
     #[test]
-    fn custom_unaligned_allocator_preserves_state_layout_and_copy(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn custom_unaligned_allocator_preserves_state_layout_and_copy()
+    -> Result<(), SchedulerFixtureError> {
         for remainder in 0..DEFLATE_ALLOC_ALIGN {
             let mut ctx = MisalignedAlloc {
                 remainder,
@@ -8168,8 +8171,8 @@ mod test {
     }
 
     #[test]
-    fn scoped_deflate_stream_releases_state_on_normal_and_error_exits(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn scoped_deflate_stream_releases_state_on_normal_and_error_exits()
+    -> Result<(), SchedulerFixtureError> {
         fn abort(raw: &mut z_stream) -> Result<(), SchedulerFixtureError> {
             let mut owned = ScopedDeflateStream::new(raw, DeflateConfig::default())?;
             let _stream = owned.stream()?;
@@ -8757,8 +8760,8 @@ mod test {
     }
 
     #[test]
-    fn standard_core_events_can_be_round_robin_scheduled_across_streams(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn standard_core_events_can_be_round_robin_scheduled_across_streams()
+    -> Result<(), SchedulerFixtureError> {
         let mut input = Vec::with_capacity(160_000);
         for i in 0..4_000usize {
             input.extend_from_slice(b"round-robin-standard-core/");
@@ -8887,8 +8890,8 @@ mod test {
     }
 
     #[test]
-    fn tuned_medium_long_chain_still_yields_detached_match_search(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn tuned_medium_long_chain_still_yields_detached_match_search()
+    -> Result<(), SchedulerFixtureError> {
         let input_bytes = b"tuned-medium-detached-search/".repeat(2_000);
         let config = DeflateConfig {
             level: 6,
@@ -8908,8 +8911,8 @@ mod test {
     }
 
     #[test]
-    fn standard_core_rejects_production_before_match_search_completes(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn standard_core_rejects_production_before_match_search_completes()
+    -> Result<(), SchedulerFixtureError> {
         let input_bytes = b"detached-match-search/".repeat(2_000);
         let config = DeflateConfig {
             level: 7,
@@ -8944,8 +8947,8 @@ mod test {
     }
 
     #[test]
-    fn standard_core_rejects_production_before_pending_output_is_drained(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn standard_core_rejects_production_before_pending_output_is_drained()
+    -> Result<(), SchedulerFixtureError> {
         let mut input_bytes = Vec::with_capacity(40_000);
         for i in 0..2_000usize {
             input_bytes.extend_from_slice(b"must-drain-before-producing/");
@@ -9177,8 +9180,8 @@ mod test {
     }
 
     #[test]
-    fn token_producers_are_output_chunking_independent_across_block_boundaries(
-    ) -> Result<(), ReturnCode> {
+    fn token_producers_are_output_chunking_independent_across_block_boundaries()
+    -> Result<(), ReturnCode> {
         let mut input = Vec::with_capacity(160_000);
         for i in 0..4_000usize {
             input.extend_from_slice(b"portable-simd::token-block/");
@@ -9540,16 +9543,15 @@ mod test {
             );
         }
         assert!(
-        finished,
-        "gzip chunk {output_chunk} stuck: produced {written}/{limit}, status={:?}, gzindex={}, pending={}, avail_in={}, last_flush={}",
-        stream.state.status,
-        stream.state.gzindex,
-        stream.state.bit_writer.pending.pending().len(),
-
-        // SAFETY: this fixture initialized the cursor field before use.
-        unsafe { stream.avail_in.assume_init() },
-        stream.state.last_flush
-    );
+            finished,
+            "gzip chunk {output_chunk} stuck: produced {written}/{limit}, status={:?}, gzindex={}, pending={}, avail_in={}, last_flush={}",
+            stream.state.status,
+            stream.state.gzindex,
+            stream.state.bit_writer.pending.pending().len(),
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            stream.state.last_flush
+        );
         assert_eq!(
             // SAFETY: this fixture initialized the cursor field before use.
             unsafe { stream.avail_in.assume_init() },
@@ -9914,8 +9916,8 @@ mod test {
     }
 
     #[test]
-    fn bounded_gzip_metadata_rejects_unterminated_and_invalid_utf8(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn bounded_gzip_metadata_rejects_unterminated_and_invalid_utf8()
+    -> Result<(), SchedulerFixtureError> {
         assert_eq!(bounded_gzip_string(b"ok\0\xff")?, "ok");
         assert!(bounded_gzip_string(b"not terminated").is_err());
         assert!(bounded_gzip_string(b"\xff\0").is_err());
@@ -10068,8 +10070,8 @@ mod test {
     }
 
     #[test]
-    fn gzip_header_supports_binary_extra_with_embedded_nul_and_non_utf8(
-    ) -> Result<(), SchedulerFixtureError> {
+    fn gzip_header_supports_binary_extra_with_embedded_nul_and_non_utf8()
+    -> Result<(), SchedulerFixtureError> {
         // A gzip FEXTRA field is length-prefixed binary data. No NUL
         // terminator or UTF-8 interpretation is required by the decoder.
         gzip_header_roundtrip(b"\0\xff\x80\xaa", 68)

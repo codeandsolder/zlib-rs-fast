@@ -2,7 +2,7 @@
 
 use super::{BlockContinuation, ProduceStatus, TokenProducer};
 use crate::deflate::{
-    match_compare::repeated_prefix_len, State, MIN_LOOKAHEAD, STD_MAX_MATCH, STD_MIN_MATCH,
+    MIN_LOOKAHEAD, STD_MAX_MATCH, STD_MIN_MATCH, State, match_compare::repeated_prefix_len,
 };
 
 pub(super) struct RleProducer;

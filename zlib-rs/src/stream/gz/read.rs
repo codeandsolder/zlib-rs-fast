@@ -1,10 +1,10 @@
 //! Gzip readers use the same owned-buffer adapter as raw DEFLATE and zlib.
 
-use super::{bufread, GzBuilder, GzHeader};
+use super::{GzBuilder, GzHeader, bufread};
 use crate::stream::{
+    Compression,
     bufreader::BufReader,
     read::{BufferedSource, Reader},
-    Compression,
 };
 use std::io::Read;
 

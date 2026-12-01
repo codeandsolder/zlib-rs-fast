@@ -8,32 +8,33 @@ use std::vec::Vec;
 use super::compress_slice;
 #[cfg(feature = "gpu")]
 use super::gpu_match::{
-    validate_search_parameters, GpuMatchError, GpuMatchSearcher, GpuMatchTable,
+    GpuMatchError, GpuMatchSearcher, GpuMatchTable, validate_search_parameters,
 };
 #[cfg(any(feature = "gpu", test))]
 use super::{
+    CallCursors, Status,
     algorithm::{
         Algorithm, EndBlockKind, MatchSourceKind, StandardDriver, StandardSegmentMode,
         StandardTurnOutcome,
     },
     deflate,
     longest_match::{MatchSearchError, MatchSearchResult, MatchSearchWork},
-    CallCursors, Status,
 };
 use super::{
+    DeflateConfig, DeflateFlush, DeflateStream, HashHistoryReset, ReturnCode, State,
     compress_into_stream,
     hash_calc::{self, HashCalcVariant},
-    reset_impl, DeflateConfig, DeflateFlush, DeflateStream, HashHistoryReset, ReturnCode, State,
+    reset_impl,
 };
 #[cfg(feature = "gpu")]
 use super::{STD_MAX_MATCH, STD_MIN_MATCH};
+#[cfg(feature = "parallel")]
+use crate::BatchCodec;
+use crate::BatchJob;
 #[cfg(any(feature = "gpu", test))]
 use crate::abi_cursor::SliceBudget;
 #[cfg(any(feature = "gpu", test))]
 use crate::output_buffer::WritableBytes;
-#[cfg(feature = "parallel")]
-use crate::BatchCodec;
-use crate::BatchJob;
 #[cfg(feature = "gpu")]
 use crate::{MAX_WBITS, MIN_WBITS};
 
@@ -763,52 +764,54 @@ impl<'a> BatchRuntime<'a> {
         // SAFETY: the job lifetime retains the disjoint full slices; both budgets
         // only issue contiguous chunks of those allocations.
         let body = unsafe {
-            CallCursors::with_state(stream, |state, cursors| loop {
-                input_budget.refill(&mut cursors.input.avail_in);
-                output_budget.refill(&mut cursors.output.remaining);
-                if cursors.output.remaining == 0 {
-                    return Err(ReturnCode::BufError);
-                }
-                let mode = if input_budget.pending() == 0 {
-                    StandardSegmentMode::Final
-                } else {
-                    StandardSegmentMode::Continue
-                };
-                match driver.step(
-                    state,
-                    &mut cursors.input,
-                    &mut cursors.output,
-                    &mut cursors.checksum,
-                    mode,
-                ) {
-                    StandardTurnOutcome::Progress => {}
-                    StandardTurnOutcome::MatchSearch(work) => {
-                        let position = absolute_match_position(
-                            input_budget,
-                            cursors.input.avail_in,
-                            state.lookahead,
-                        );
-                        resolve(*job_index, state, position, work)
-                            .and_then(|result| driver.complete_match_search(state, result))
-                            .map_err(|_| ReturnCode::StreamError)?;
+            CallCursors::with_state(stream, |state, cursors| {
+                loop {
+                    input_budget.refill(&mut cursors.input.avail_in);
+                    output_budget.refill(&mut cursors.output.remaining);
+                    if cursors.output.remaining == 0 {
+                        return Err(ReturnCode::BufError);
                     }
-                    StandardTurnOutcome::NeedMoreCallerInput => {
-                        input_budget.refill(&mut cursors.input.avail_in);
-                        if cursors.input.avail_in == 0 {
+                    let mode = if input_budget.pending() == 0 {
+                        StandardSegmentMode::Final
+                    } else {
+                        StandardSegmentMode::Continue
+                    };
+                    match driver.step(
+                        state,
+                        &mut cursors.input,
+                        &mut cursors.output,
+                        &mut cursors.checksum,
+                        mode,
+                    ) {
+                        StandardTurnOutcome::Progress => {}
+                        StandardTurnOutcome::MatchSearch(work) => {
+                            let position = absolute_match_position(
+                                input_budget,
+                                cursors.input.avail_in,
+                                state.lookahead,
+                            );
+                            resolve(*job_index, state, position, work)
+                                .and_then(|result| driver.complete_match_search(state, result))
+                                .map_err(|_| ReturnCode::StreamError)?;
+                        }
+                        StandardTurnOutcome::NeedMoreCallerInput => {
+                            input_budget.refill(&mut cursors.input.avail_in);
+                            if cursors.input.avail_in == 0 {
+                                return Err(ReturnCode::StreamError);
+                            }
+                        }
+                        StandardTurnOutcome::NeedMoreOutput { .. } => {
+                            output_budget.refill(&mut cursors.output.remaining);
+                            if cursors.output.remaining == 0 {
+                                return Err(ReturnCode::BufError);
+                            }
+                        }
+                        StandardTurnOutcome::SegmentDone(EndBlockKind::Final) => return Ok(()),
+                        StandardTurnOutcome::MatchSearchError(_)
+                        | StandardTurnOutcome::InvalidSegmentMode
+                        | StandardTurnOutcome::SegmentDone(EndBlockKind::FlushBoundary) => {
                             return Err(ReturnCode::StreamError);
                         }
-                    }
-                    StandardTurnOutcome::NeedMoreOutput { .. } => {
-                        output_budget.refill(&mut cursors.output.remaining);
-                        if cursors.output.remaining == 0 {
-                            return Err(ReturnCode::BufError);
-                        }
-                    }
-                    StandardTurnOutcome::SegmentDone(EndBlockKind::Final) => return Ok(()),
-                    StandardTurnOutcome::MatchSearchError(_)
-                    | StandardTurnOutcome::InvalidSegmentMode
-                    | StandardTurnOutcome::SegmentDone(EndBlockKind::FlushBoundary) => {
-                        return Err(ReturnCode::StreamError);
                     }
                 }
             })
@@ -934,8 +937,8 @@ fn match_from_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deflate::{compress_bound, Method, Strategy};
-    use crate::{decompress_slice, InflateConfig};
+    use crate::deflate::{Method, Strategy, compress_bound};
+    use crate::{InflateConfig, decompress_slice};
 
     fn independent(input: &[u8], config: DeflateConfig, capacity: usize) -> (Vec<u8>, ReturnCode) {
         let mut output = vec![0u8; capacity];
@@ -946,8 +949,8 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_runtime_reports_initialization_and_unsupported_driver_errors(
-    ) -> Result<(), &'static str> {
+    fn scheduled_runtime_reports_initialization_and_unsupported_driver_errors()
+    -> Result<(), &'static str> {
         let input = b"batch setup failure";
         let mut output = [0u8; 128];
 
@@ -1159,8 +1162,8 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA hardware and NVRTC"]
-    fn cuda_resident_roundtrips_wrappers_strategies_and_exact_caps(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn cuda_resident_roundtrips_wrappers_strategies_and_exact_caps()
+    -> Result<(), Box<dyn std::error::Error>> {
         use super::super::Strategy;
         let searcher = GpuMatchSearcher::new(Some("cuda:0"))?;
         let window = NonZeroUsize::new(65_537).ok_or("window")?;
@@ -1420,8 +1423,8 @@ mod tests {
     #[cfg(feature = "gpu")]
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
-    fn windowed_gpu_matches_whole_input_and_stops_on_exhausted_output(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn windowed_gpu_matches_whole_input_and_stops_on_exhausted_output()
+    -> Result<(), Box<dyn std::error::Error>> {
         let searcher = GpuMatchSearcher::new(None)?;
         let mut seed = 0x9e37_79b9u32;
         let random = (0..230_013)
@@ -1605,8 +1608,8 @@ mod tests {
     }
 
     #[test]
-    fn batch_runtime_propagates_unsolicited_completion_without_advancing(
-    ) -> Result<(), &'static str> {
+    fn batch_runtime_propagates_unsolicited_completion_without_advancing()
+    -> Result<(), &'static str> {
         let input = b"independent batch match completion";
         let mut output = [0u8; 256];
         let mut runtime = BatchRuntime::new(
@@ -1901,14 +1904,14 @@ mod tests {
     }
 
     #[test]
-    fn batch_vectors_reuse_capacity_and_commit_only_written_prefix(
-    ) -> Result<(), std::collections::TryReserveError> {
+    fn batch_vectors_reuse_capacity_and_commit_only_written_prefix()
+    -> Result<(), std::collections::TryReserveError> {
         check_vector_jobs(compress_slices_batch)
     }
 
     #[test]
-    fn independent_vector_jobs_reuse_capacity_and_commit_only_written_prefix(
-    ) -> Result<(), std::collections::TryReserveError> {
+    fn independent_vector_jobs_reuse_capacity_and_commit_only_written_prefix()
+    -> Result<(), std::collections::TryReserveError> {
         check_vector_jobs(|jobs, config| jobs.iter_mut().map(|job| job.compress(config)).collect())
     }
 
@@ -1975,8 +1978,8 @@ mod tests {
     }
 
     #[test]
-    fn reused_compressor_preserves_independent_streams_after_partial_output(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn reused_compressor_preserves_independent_streams_after_partial_output()
+    -> Result<(), Box<dyn std::error::Error>> {
         let big = b"quick-reset-state/".repeat(5000);
         let small = b"independent-neighbor";
         let inputs: [&[u8]; 8] = [&big, small, b"", &big, small, &big, b"", small];

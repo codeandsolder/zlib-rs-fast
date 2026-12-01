@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 use super::{BlockContinuation, MatchSourceKind, ProduceStatus, TokenProducer};
-use crate::deflate::hash_calc::{hash_chain_position, StandardHashCalc};
+use crate::deflate::hash_calc::{StandardHashCalc, hash_chain_position};
 use crate::deflate::longest_match::{
     MatchSearchError, MatchSearchKind, MatchSearchResult, MatchSearchWork,
 };
-use crate::deflate::{MatchCandidate, State, MIN_LOOKAHEAD, STD_MIN_MATCH, WANT_MIN_MATCH};
+use crate::deflate::{MIN_LOOKAHEAD, MatchCandidate, STD_MIN_MATCH, State, WANT_MIN_MATCH};
 
 type Match = MatchCandidate;
 
@@ -95,9 +95,10 @@ impl MediumProducer {
     ) -> ProduceStatus {
         debug_assert_eq!(self.phase, MediumPhase::Ready);
         debug_assert!(self.match_source.maintains_hash_chain());
-        debug_assert!(self
-            .match_source
-            .should_search_locally(state.max_chain_length));
+        debug_assert!(
+            self.match_source
+                .should_search_locally(state.max_chain_length)
+        );
 
         let mut current_match = Match::EMPTY;
         let mut next_match = self.next_match;

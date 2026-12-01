@@ -1,4 +1,4 @@
-use core::simd::{cmp::SimdPartialEq, Simd};
+use core::simd::{Simd, cmp::SimdPartialEq};
 
 // Wasm SIMD has 128-bit native vectors. The pinned Wasm toolchain reverses
 // the 16-bit halves when lowering a 32-lane byte mask to a bitmask there.

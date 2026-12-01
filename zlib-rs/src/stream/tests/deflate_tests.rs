@@ -4,7 +4,7 @@ mod tests {
     use alloc::string::ToString;
     use alloc::vec::Vec;
 
-    use rand::{rngs::SmallRng, RngExt, SeedableRng};
+    use rand::{RngExt, SeedableRng, rngs::SmallRng};
 
     use crate::stream::Compression;
     use crate::stream::{read, write};

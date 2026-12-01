@@ -51,19 +51,19 @@ pub use inflate::InflateConfig;
 #[cfg(feature = "parallel")]
 pub use batch::BatchCodec;
 #[cfg(feature = "std")]
-pub use batch::{decompress_slices_batch, BatchDecompressResult, BatchJob};
+pub use batch::{BatchDecompressResult, BatchJob, decompress_slices_batch};
 #[cfg(feature = "near-optimal")]
 pub use deflate::compress_slice_near_optimal;
-pub use deflate::{compress_bound, compress_slice};
 #[cfg(feature = "std")]
-pub use deflate::{compress_slices_batch, BatchCompressResult};
+pub use deflate::{BatchCompressResult, compress_slices_batch};
 #[cfg(feature = "gpu")]
 pub use deflate::{
-    compress_slices_batch_gpu, compress_slices_batch_gpu_windowed, GpuMatch, GpuMatchError,
-    GpuMatchSearcher, GpuMatchTable,
+    GpuMatch, GpuMatchError, GpuMatchSearcher, GpuMatchTable, compress_slices_batch_gpu,
+    compress_slices_batch_gpu_windowed,
 };
 #[cfg(feature = "cuda")]
 pub use deflate::{GpuResidentStats, GpuTranscodeOptions, GpuTranscodeResult};
+pub use deflate::{compress_bound, compress_slice};
 pub use inflate::decompress_slice;
 
 /// Maximum size of the dynamic table.  The maximum number of code structures is

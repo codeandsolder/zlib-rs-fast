@@ -14,25 +14,25 @@ mod window;
 mod writer;
 
 use crate::abi_cursor::advance_abi_bytes;
-use crate::allocate::{AlignedAllocationBlock, Allocator, ALLOCATION_BLOCK_BYTES};
+use crate::allocate::{ALLOCATION_BLOCK_BYTES, AlignedAllocationBlock, Allocator};
 use crate::c_api::{in_func, internal_state, out_func};
-use crate::output_buffer::{assume_init_prefix, WritableBytes};
+use crate::output_buffer::{WritableBytes, assume_init_prefix};
 use crate::state_ptr::StatePtr;
 use crate::{
+    Code, DEF_WBITS, InflateFlush, MAX_WBITS, MIN_WBITS, ReturnCode,
     adler32::adler32,
-    c_api::{gz_header, z_checksum, z_size, z_stream, Z_DEFLATED},
+    c_api::{Z_DEFLATED, gz_header, z_checksum, z_size, z_stream},
     inflate::writer::Writer,
-    Code, InflateFlush, ReturnCode, DEF_WBITS, MAX_WBITS, MIN_WBITS,
 };
 
-use crate::crc32::{crc32, Crc32Fold};
+use crate::crc32::{Crc32Fold, crc32};
 
 pub use self::infback::back_end;
 use self::window::BackWindow;
 pub use self::window::Window;
 use self::{
     bitreader::{BitBuffer, BitReader},
-    inftrees::{inflate_table, CodeType, InflateTable},
+    inftrees::{CodeType, InflateTable, inflate_table},
 };
 
 const INFLATE_STRICT: bool = false;
@@ -3578,7 +3578,7 @@ mod tests {
             alloc,
         )
     }
-    use crate::allocate::{misaligned_alloc_callback, misaligned_free_callback, MisalignedAlloc};
+    use crate::allocate::{MisalignedAlloc, misaligned_alloc_callback, misaligned_free_callback};
 
     #[test]
     fn fast_decoder_rejects_invalid_table_width_before_consuming_input_or_output() {
@@ -4092,8 +4092,8 @@ mod tests {
     }
 
     #[test]
-    fn inflate_prime_keeps_signed_bit_patterns_and_rejects_overflow_without_mutation(
-    ) -> Result<(), &'static str> {
+    fn inflate_prime_keeps_signed_bit_patterns_and_rejects_overflow_without_mutation()
+    -> Result<(), &'static str> {
         let mut raw = z_stream::default();
         assert_eq!(
             // SAFETY: this fresh stream uses live allocator callbacks.
@@ -5309,8 +5309,8 @@ mod tests {
     }
 
     #[test]
-    fn extended_gzip_header_resumes_across_every_small_chunk_and_rejects_bad_crc(
-    ) -> Result<(), &'static str> {
+    fn extended_gzip_header_resumes_across_every_small_chunk_and_rejects_bad_crc()
+    -> Result<(), &'static str> {
         // Extended gzip prefix including FTEXT/FHCRC/FEXTRA/FNAME/FCOMMENT,
         // with an independently generated CRC16 at the end. The decoder
         // must finish metadata parsing before attempting the payload.

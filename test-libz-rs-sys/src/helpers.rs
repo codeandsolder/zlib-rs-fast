@@ -1,5 +1,5 @@
 use zlib_rs::{
-    deflate::DeflateConfig, inflate::InflateConfig, DeflateFlush, InflateFlush, ReturnCode,
+    DeflateFlush, InflateFlush, ReturnCode, deflate::DeflateConfig, inflate::InflateConfig,
 };
 
 // we use the libz_sys but configure zlib-ng in zlib compat mode

@@ -4,8 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 use zlib_rs::{
-    decompress_slice, BatchCodec, BatchCompressResult, BatchJob, DeflateConfig, GpuMatchSearcher,
-    InflateConfig, ReturnCode,
+    BatchCodec, BatchCompressResult, BatchJob, DeflateConfig, GpuMatchSearcher, InflateConfig,
+    ReturnCode, decompress_slice,
 };
 
 struct Sample {
@@ -302,7 +302,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 budget.parse()?,
                 window.parse()?,
                 None,
-            )
+            );
         }
         [budget, window, cap] => {
             return run_policy(
@@ -313,7 +313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 budget.parse()?,
                 window.parse()?,
                 Some(cap.parse()?),
-            )
+            );
         }
         _ => return Err("expected budget, window and optional cap ratio".into()),
     }

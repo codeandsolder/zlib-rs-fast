@@ -1,7 +1,7 @@
 use std::{env, fs, path::Path};
 
 use zlib_rs::{
-    compress_bound, compress_slice, compress_slice_near_optimal, DeflateConfig, ReturnCode,
+    DeflateConfig, ReturnCode, compress_bound, compress_slice, compress_slice_near_optimal,
 };
 
 /// Produce the exact signed byte delta and a percentage rounded to five

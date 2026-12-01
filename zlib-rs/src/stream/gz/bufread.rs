@@ -4,10 +4,10 @@ use alloc::vec::Vec;
 use core::cmp;
 use core::mem;
 
-use super::{corrupt, read_into, GzBuilder, GzHeader, GzHeaderParser};
+use super::{GzBuilder, GzHeader, GzHeaderParser, corrupt, read_into};
+use crate::stream::Compression;
 use crate::stream::bufread;
 use crate::stream::crc::CrcReader;
-use crate::stream::Compression;
 
 fn copy(into: &mut [u8], from: &[u8], pos: &mut usize) -> usize {
     let min = cmp::min(into.len(), from.len() - *pos);

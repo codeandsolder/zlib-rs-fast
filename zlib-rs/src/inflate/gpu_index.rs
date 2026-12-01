@@ -4,9 +4,10 @@
 //! An index is not proof of a correct checksum: the device must check Adler
 //! against the decoded bytes before publishing any recompressed result.
 use super::{
+    FastDecodeOutput, Flags, INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT, InflateStateKind,
+    MAX_BITS, Mode, State,
     bitreader::{BitBuffer, BitReader},
-    decode_distance_code, decode_huffman_code, inflate_fast_help_impl, FastDecodeOutput, Flags,
-    InflateStateKind, Mode, State, INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT, MAX_BITS,
+    decode_distance_code, decode_huffman_code, inflate_fast_help_impl,
 };
 use crate::ReturnCode;
 
@@ -332,7 +333,7 @@ pub fn index_zlib(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{compress_bound, compress_slice, DeflateConfig};
+    use crate::{DeflateConfig, compress_bound, compress_slice};
 
     #[test]
     fn indexes_stored_fixed_dynamic_and_empty() -> Result<(), ReturnCode> {

@@ -5,7 +5,7 @@ use crate::deflate::hash_calc::HashCalcVariant;
 use crate::deflate::longest_match::{
     MatchSearchError, MatchSearchKind, MatchSearchResult, MatchSearchWork,
 };
-use crate::deflate::{State, Strategy, MIN_LOOKAHEAD, STD_MIN_MATCH, WANT_MIN_MATCH};
+use crate::deflate::{MIN_LOOKAHEAD, STD_MIN_MATCH, State, Strategy, WANT_MIN_MATCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlowPhase {
@@ -204,12 +204,12 @@ impl TokenProducer for SlowProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deflate::{end, tune, DeflateConfig, DeflateStream};
     use crate::ReturnCode;
+    use crate::deflate::{DeflateConfig, DeflateStream, end, tune};
 
     #[test]
-    fn match_result_completion_rejects_unsolicited_and_duplicate_results(
-    ) -> Result<(), crate::ReturnCode> {
+    fn match_result_completion_rejects_unsolicited_and_duplicate_results()
+    -> Result<(), crate::ReturnCode> {
         let mut stream = DeflateStream::new(DeflateConfig::new(7))?;
         let mut producer = SlowProducer::new(&stream.state, MatchSourceKind::HashChain);
         let result = MatchSearchResult::new(4, 1);

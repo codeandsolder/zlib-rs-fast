@@ -2,7 +2,7 @@
 #![cfg(feature = "near-optimal")]
 
 use zlib_rs::{
-    compress_bound, compress_slice_near_optimal, decompress_slice, InflateConfig, ReturnCode,
+    InflateConfig, ReturnCode, compress_bound, compress_slice_near_optimal, decompress_slice,
 };
 
 #[test]

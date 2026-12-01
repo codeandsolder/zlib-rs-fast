@@ -5,7 +5,7 @@ use crate::deflate::hash_calc::StandardHashCalc;
 use crate::deflate::longest_match::{
     MatchSearchError, MatchSearchKind, MatchSearchResult, MatchSearchWork,
 };
-use crate::deflate::{State, MIN_LOOKAHEAD, STD_MIN_MATCH, WANT_MIN_MATCH};
+use crate::deflate::{MIN_LOOKAHEAD, STD_MIN_MATCH, State, WANT_MIN_MATCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FastPhase {
@@ -183,8 +183,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn match_result_completion_rejects_wrong_phase_without_mutating_state(
-    ) -> Result<(), crate::ReturnCode> {
+    fn match_result_completion_rejects_wrong_phase_without_mutating_state()
+    -> Result<(), crate::ReturnCode> {
         use crate::deflate::{DeflateConfig, DeflateStream};
         let mut stream = DeflateStream::new(DeflateConfig::new(2))?;
         let mut producer = FastProducer::new(MatchSourceKind::HashChain);

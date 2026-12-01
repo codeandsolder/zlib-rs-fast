@@ -116,8 +116,8 @@ impl MetadataBuffers {
 }
 
 #[test]
-fn gzip_header_abi_inflate_writes_outputs_and_skips_unused_capacities(
-) -> Result<(), TryFromIntError> {
+fn gzip_header_abi_inflate_writes_outputs_and_skips_unused_capacities()
+-> Result<(), TryFromIntError> {
     for (input, capture, has_metadata) in [
         (GZIP_WITH_METADATA, false, true),
         (GZIP_WITH_METADATA, true, true),

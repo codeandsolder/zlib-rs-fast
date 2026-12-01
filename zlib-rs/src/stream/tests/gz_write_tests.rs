@@ -197,8 +197,8 @@ fn decode_extra_data() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn finishing_retries_every_output_boundary_without_duplicate_bytes(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn finishing_retries_every_output_boundary_without_duplicate_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
     #[derive(Default)]
     struct ShortWriter {
         bytes: Vec<u8>,

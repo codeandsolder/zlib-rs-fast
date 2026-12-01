@@ -3,7 +3,7 @@ name = "zlib-rs-fuzz"
 version = "0.0.0"
 authors = ["Automatically generated"]
 publish = false
-edition = "2021"
+edition = "2024"
 
 [package.metadata]
 cargo-fuzz = true
@@ -44,6 +44,7 @@ default-features = false
 
 # Prevent this from interfering with workspaces
 [workspace]
+resolver = "3"
 members = ["."]
 
 [[bin]]

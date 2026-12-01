@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-use super::{ensure_input, InputStatus};
+use super::{InputStatus, ensure_input};
 use crate::deflate::hash_calc::StandardHashCalc;
 use crate::{
-    deflate::{
-        drain_pending_output, BlockState, BlockType, Compressor, DrainOutcome, State,
-        StaticTreeDesc, MIN_LOOKAHEAD, STD_MAX_MATCH, STD_MIN_MATCH, WANT_MIN_MATCH,
-    },
     DeflateFlush,
+    deflate::{
+        BlockState, BlockType, Compressor, DrainOutcome, MIN_LOOKAHEAD, STD_MAX_MATCH,
+        STD_MIN_MATCH, State, StaticTreeDesc, WANT_MIN_MATCH, drain_pending_output,
+    },
 };
 
 const PENDING_WORD_BYTES: usize = State::BIT_BUF_SIZE.div_ceil(8) as usize;
@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn quick_probe_preserves_match_length_and_terminal_bounds() -> Result<(), crate::ReturnCode> {
-        use crate::deflate::{end, reset, set_dictionary, DeflateConfig, DeflateStream};
+        use crate::deflate::{DeflateConfig, DeflateStream, end, reset, set_dictionary};
 
         let mut stream = DeflateStream::new(DeflateConfig::new(1))?;
         // Include all first mismatches across the complete match limit,
@@ -258,9 +258,9 @@ mod tests {
     }
 
     #[test]
-    fn hash_distance_checks_sentinels_underflow_and_window_boundary(
-    ) -> Result<(), crate::ReturnCode> {
-        use crate::deflate::{end, DeflateConfig, DeflateStream};
+    fn hash_distance_checks_sentinels_underflow_and_window_boundary()
+    -> Result<(), crate::ReturnCode> {
+        use crate::deflate::{DeflateConfig, DeflateStream, end};
 
         let mut stream = DeflateStream::new(DeflateConfig::new(1))?;
         let state = &mut stream.state;

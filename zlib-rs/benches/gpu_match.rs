@@ -5,8 +5,8 @@ use std::{
 };
 
 use zlib_rs::{
-    compress_bound, compress_slice, compress_slices_batch_gpu, decompress_slice, BatchJob,
-    DeflateConfig, GpuMatch, GpuMatchSearcher, GpuMatchTable, InflateConfig, ReturnCode,
+    BatchJob, DeflateConfig, GpuMatch, GpuMatchSearcher, GpuMatchTable, InflateConfig, ReturnCode,
+    compress_bound, compress_slice, compress_slices_batch_gpu, decompress_slice,
 };
 
 const HASH_SIZE: usize = 1 << 16;

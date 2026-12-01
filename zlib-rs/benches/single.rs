@@ -8,7 +8,7 @@ use std::{
 mod measurement;
 
 use measurement::{approximately_f64, iterations_for, repeating_phase};
-use zlib_rs::{compress_bound, compress_slice, DeflateConfig, ReturnCode};
+use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
 
 const MIB: f64 = (1024 * 1024) as f64;
 const QUICK_SAMPLE_TARGET: Duration = Duration::from_millis(100);

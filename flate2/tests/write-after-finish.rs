@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 
-use flate2::{read, write, Compression};
+use flate2::{Compression, read, write};
 
 #[test]
 fn deflate_write_after_finish() -> Result<(), Box<dyn std::error::Error>> {

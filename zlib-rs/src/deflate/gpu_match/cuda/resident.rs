@@ -2,8 +2,8 @@
 //! decoded input, compact compressed output and four metadata words.
 use super::{allocation_capacity, failure, reserve};
 use crate::{
-    deflate::gpu_match::{GpuMatchError, ResidentSchedule, MAX_MATCH, WORKGROUP_SIZE},
     DeflateConfig, ReturnCode,
+    deflate::gpu_match::{GpuMatchError, MAX_MATCH, ResidentSchedule, WORKGROUP_SIZE},
 };
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
@@ -884,7 +884,7 @@ impl Checksum {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deflate::gpu_match::{build_predecessors, predecessor_distance, GpuMatchSearcher};
+    use crate::deflate::gpu_match::{GpuMatchSearcher, build_predecessors, predecessor_distance};
     use std::num::NonZeroUsize;
 
     #[test]

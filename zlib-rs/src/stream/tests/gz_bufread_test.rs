@@ -1,7 +1,7 @@
+use crate::stream::Compression;
 use crate::stream::bufread::GzDecoder;
 use crate::stream::gz::write;
 use crate::stream::io::{Read, Write};
-use crate::stream::Compression;
 use alloc::vec::Vec;
 
 // GzDecoder consumes one gzip member and then returns 0 for subsequent reads, allowing any
@@ -46,8 +46,8 @@ fn decode_extra_data() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn compress_data(data: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    use crate::stream::write::GzEncoder;
     use crate::stream::Compression;
+    use crate::stream::write::GzEncoder;
 
     let mut e = GzEncoder::new(Vec::new(), Compression::default());
     e.write_all(data)?;

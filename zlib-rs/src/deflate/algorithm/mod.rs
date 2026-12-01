@@ -1,11 +1,11 @@
 use crate::{
-    deflate::{
-        drain_pending_output, fill_window_core, fill_window_core_with_hash_maintenance,
-        longest_match::{MatchSearchError, MatchSearchResult, MatchSearchWork},
-        BlockState, Compressor, DrainOutcome, InputCursor, State, Strategy, StreamChecksum,
-        MIN_LOOKAHEAD,
-    },
     DeflateFlush,
+    deflate::{
+        BlockState, Compressor, DrainOutcome, InputCursor, MIN_LOOKAHEAD, State, Strategy,
+        StreamChecksum, drain_pending_output, fill_window_core,
+        fill_window_core_with_hash_maintenance,
+        longest_match::{MatchSearchError, MatchSearchResult, MatchSearchWork},
+    },
 };
 
 use super::hash_calc::HashCalcVariant;
@@ -601,7 +601,7 @@ impl StandardDriver {
         let event = match self.core.next_event(state) {
             CoreEvent::MatchSearch(request) => return StandardTurnOutcome::MatchSearch(request),
             CoreEvent::MatchSearchError(error) => {
-                return StandardTurnOutcome::MatchSearchError(error)
+                return StandardTurnOutcome::MatchSearchError(error);
             }
             CoreEvent::NeedInput(demand) => OwnedCoreEvent::NeedInput(demand),
             CoreEvent::TokenBlockReady(work) => OwnedCoreEvent::TokenBlockReady(work),
@@ -1004,8 +1004,8 @@ mod tests {
     }
 
     #[test]
-    fn continue_mode_cannot_resume_an_already_finalized_input_segment(
-    ) -> Result<(), crate::ReturnCode> {
+    fn continue_mode_cannot_resume_an_already_finalized_input_segment()
+    -> Result<(), crate::ReturnCode> {
         use crate::deflate::{DeflateConfig, DeflateStream};
         let mut stream = DeflateStream::new(DeflateConfig::new(2))?;
         let mut driver = StandardDriver::for_algorithm(Algorithm::Fast, &stream.state)

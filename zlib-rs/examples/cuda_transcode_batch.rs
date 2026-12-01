@@ -2,8 +2,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{fs, num::NonZeroUsize, time::Instant};
     use zlib_rs::{
-        decompress_slice, BatchCodec, DeflateConfig, GpuMatchSearcher, GpuTranscodeOptions,
-        InflateConfig, ReturnCode,
+        BatchCodec, DeflateConfig, GpuMatchSearcher, GpuTranscodeOptions, InflateConfig,
+        ReturnCode, decompress_slice,
     };
     let mut args = std::env::args().skip(1);
     let manifest = fs::read_to_string(args.next().ok_or("manifest")?)?;

@@ -2,7 +2,7 @@
 //! arithmetic and portable SIMD. Target features select the available
 //! hardware width; all loads, arithmetic and permutations are safe Rust.
 
-use core::simd::{simd_swizzle, Simd, ToBytes};
+use core::simd::{Simd, ToBytes, simd_swizzle};
 
 type Polynomial = Simd<u8, 16>;
 type Polynomial256 = Simd<u8, 32>;

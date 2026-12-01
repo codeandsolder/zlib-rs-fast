@@ -312,8 +312,8 @@ fn differential_back_callback_delivery_on_abort_and_truncation() {
 
 #[test]
 fn differential_valid_raw_streams_cover_block_modes_and_window_transitions() {
-    use zlib_rs::deflate::{compress_bound, compress_slice, DeflateConfig, Strategy};
     use zlib_rs::ReturnCode;
+    use zlib_rs::deflate::{DeflateConfig, Strategy, compress_bound, compress_slice};
 
     let mut corpus = vec![
         Vec::new(),

@@ -1,7 +1,7 @@
+use crate::stream::Compression;
 use crate::stream::bufread::ZlibDecoder;
 use crate::stream::io::{Read, Write};
 use crate::stream::write;
-use crate::stream::Compression;
 use alloc::vec::Vec;
 
 // ZlibDecoder consumes one zlib archive and then returns 0 for subsequent reads, allowing any

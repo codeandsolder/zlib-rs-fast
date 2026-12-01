@@ -2,13 +2,13 @@
 //! compressed source bytes are uploaded. Decoded windows never leave CUDA.
 use super::super::{allocation_capacity, failure, reserve};
 use super::{
-    append, stream_header, Checksum, DeviceInput, Geometry, LaneCapacity, ResidentEncoder,
-    ResidentPool, Wrapper, MAX_WINDOW, WORKGROUP_SIZE,
+    Checksum, DeviceInput, Geometry, LaneCapacity, MAX_WINDOW, ResidentEncoder, ResidentPool,
+    WORKGROUP_SIZE, Wrapper, append, stream_header,
 };
 use crate::{
+    ReturnCode,
     deflate::gpu_match::{GpuMatchError, GpuTranscodeOptions, GpuTranscodeResult},
     inflate::gpu_index::{IndexScanner, InflateSegment},
-    ReturnCode,
 };
 use cudarc::driver::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
@@ -691,7 +691,7 @@ impl ResidentPool {
                     device_indexed: false,
                     device_tokens: 0,
                     code,
-                }))
+                }));
             }
         };
         if options.minimum_decoded_len != 0 {
@@ -714,8 +714,8 @@ mod tests {
     use super::*;
     use crate::DeflateConfig;
     use crate::{
-        compress_bound, compress_slice, compress_slices_batch_gpu_windowed, decompress_slice,
-        BatchJob, GpuMatchSearcher, InflateConfig, Strategy,
+        BatchJob, GpuMatchSearcher, InflateConfig, Strategy, compress_bound, compress_slice,
+        compress_slices_batch_gpu_windowed, decompress_slice,
     };
     use std::num::NonZeroUsize;
 
@@ -822,8 +822,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA hardware and NVRTC"]
-    fn cuda_transcode_source_windows_and_oversize_index_fallback(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn cuda_transcode_source_windows_and_oversize_index_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
         let searcher = GpuMatchSearcher::new(Some("cuda:0"))?;
         let input = b"resident token ranges with small source dictionaries".repeat(8193);
         let config = DeflateConfig::new(9);
@@ -898,8 +898,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA hardware and NVRTC"]
-    fn cuda_transcode_matches_raw_encoder_and_checks_source(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn cuda_transcode_matches_raw_encoder_and_checks_source()
+    -> Result<(), Box<dyn std::error::Error>> {
         let searcher = GpuMatchSearcher::new(Some("cuda:0"))?;
         let config = DeflateConfig::new(9);
         let mut seed = 0x1234_5678u32;

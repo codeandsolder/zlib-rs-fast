@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    deflate::{
-        drain_pending_output, emit_stored_block_header, unflushed_block_span, zng_tr_stored_block,
-        BlockState, Compressor, State, MAX_STORED,
-    },
     DeflateFlush,
+    deflate::{
+        BlockState, Compressor, MAX_STORED, State, drain_pending_output, emit_stored_block_header,
+        unflushed_block_span, zng_tr_stored_block,
+    },
 };
 
 /// Stored output may reference only bytes still resident in the window.

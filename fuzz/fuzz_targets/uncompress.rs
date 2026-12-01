@@ -10,7 +10,7 @@
 #![cfg_attr(not(any(miri, test)), no_main)]
 
 use core::ffi::{c_int, c_uint};
-use libfuzzer_sys::{fuzz_target, Corpus};
+use libfuzzer_sys::{Corpus, fuzz_target};
 use libz_rs_sys::{
     gz_header, inflate, inflateEnd, inflateGetHeader, inflateInit2_, z_stream, zlibVersion,
 };
@@ -101,8 +101,9 @@ fn inflate_payload(input: &[u8]) -> (Vec<u8>, ReturnCode) {
 
             // SAFETY: next_in refers to this live input chunk; next_out refers
             // to spare output capacity. Neither span moves during inflate.
-            let code =
-                ReturnCode::try_from(unsafe { inflate(&raw mut stream, InflateFlush::NoFlush as _) });
+            let code = ReturnCode::try_from(unsafe {
+                inflate(&raw mut stream, InflateFlush::NoFlush as _)
+            });
 
             let written = usize::try_from(before_out - stream.avail_out)
                 .expect("the ABI output count fits in Rust addressable memory");

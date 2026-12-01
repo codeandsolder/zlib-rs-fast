@@ -2,8 +2,8 @@
 use libfuzzer_sys::fuzz_target;
 
 use std::mem::MaybeUninit;
-use zlib_rs::deflate::{compress, DeflateConfig};
 use zlib_rs::ReturnCode;
+use zlib_rs::deflate::{DeflateConfig, compress};
 
 // Round-trip test for deflate and inflate
 fuzz_target!(|data: &[u8]| {

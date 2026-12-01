@@ -2,14 +2,14 @@ use core::ffi::{c_char, c_int, c_uint, c_ulong};
 use std::{ffi::CString, mem::MaybeUninit};
 
 use libz_rs_sys::{
-    deflate, deflateEnd, deflateInit2_, inflate, inflateEnd, inflateInit2_, Z_DEFLATED, Z_FILTERED,
-    Z_NO_FLUSH, Z_OK,
+    Z_DEFLATED, Z_FILTERED, Z_NO_FLUSH, Z_OK, deflate, deflateEnd, deflateInit2_, inflate,
+    inflateEnd, inflateInit2_,
 };
 use zlib_rs::{
+    DeflateFlush, ReturnCode,
     c_api::Z_BEST_COMPRESSION,
     deflate::{DeflateConfig, Method, Strategy},
     inflate::InflateConfig,
-    DeflateFlush, ReturnCode,
 };
 
 use super::inflate::{test_c_stream_size, test_c_uint_len, test_c_ulong_len};
@@ -1675,9 +1675,11 @@ fn small_window_dictionary_round_trip(
         );
         let produced = usize::try_from(encoder.total_out).unwrap_or(usize::MAX);
         assert!(produced <= compressed_output.len());
-        assert!(compressed_output[produced..]
-            .iter()
-            .all(|&byte| byte == 0xa5));
+        assert!(
+            compressed_output[produced..]
+                .iter()
+                .all(|&byte| byte == 0xa5)
+        );
         // SAFETY: this finished encoder is ended once.
         assert_eq!(unsafe { deflateEnd(encoder) }, Z_OK);
 
@@ -2235,8 +2237,8 @@ fn test_sync(compressed: &[u8], expected_suffix: &[u8]) {
 #[test]
 fn test_deflate_hash_head_0() {
     use libz_rs_sys::{
-        deflate, deflateEnd, deflateInit2_, deflateParams, Z_DEFLATED, Z_FILTERED, Z_FINISH,
-        Z_FULL_FLUSH, Z_HUFFMAN_ONLY, Z_OK, Z_STREAM_END, Z_SYNC_FLUSH,
+        Z_DEFLATED, Z_FILTERED, Z_FINISH, Z_FULL_FLUSH, Z_HUFFMAN_ONLY, Z_OK, Z_STREAM_END,
+        Z_SYNC_FLUSH, deflate, deflateEnd, deflateInit2_, deflateParams,
     };
 
     let mut original = [0x30u8; 9_698];
@@ -2530,7 +2532,7 @@ fn test_deflate_copy_help(input: &[u8]) {
 #[test]
 fn version_error() {
     use libz_rs_sys::{
-        deflateInit_, z_stream, zlibVersion, Z_DEFAULT_STRATEGY, Z_OK, Z_VERSION_ERROR,
+        Z_DEFAULT_STRATEGY, Z_OK, Z_VERSION_ERROR, deflateInit_, z_stream, zlibVersion,
     };
 
     let mut raw = MaybeUninit::<z_stream>::zeroed();
@@ -2872,9 +2874,9 @@ mod fuzz_based_tests {
     use crate::helpers::{compress_slice_ng, uncompress_slice_ng};
     use libz_rs_sys::gz_header;
     use zlib_rs::{
-        deflate::{compress_slice, DeflateConfig, Method, Strategy},
-        inflate::{decompress_slice, InflateConfig},
         ReturnCode,
+        deflate::{DeflateConfig, Method, Strategy, compress_slice},
+        inflate::{InflateConfig, decompress_slice},
     };
 
     fn fuzz_based_test(input: &[u8], config: DeflateConfig, expected: &[u8]) {
@@ -4023,9 +4025,11 @@ fn test_deflate_get_dict() {
         );
         let dictionary_len = usize::try_from(dictionary_len).unwrap_or(usize::MAX);
         assert!(dictionary_len <= dictionary_storage.len());
-        assert!(dictionary_storage[dictionary_len..]
-            .iter()
-            .all(|&b| b == 0xa5));
+        assert!(
+            dictionary_storage[dictionary_len..]
+                .iter()
+                .all(|&b| b == 0xa5)
+        );
         let dictionary = dictionary_storage[..dictionary_len].to_vec();
 
         // SAFETY: encoder initialized successfully and is closed once.
@@ -4265,8 +4269,8 @@ mod deflate_reset_deterministic {
     use super::{test_c_stream_size, test_c_uint_len};
     use core::mem::MaybeUninit;
     use libz_rs_sys::{
-        deflate, deflateEnd, deflateInit2_, deflateReset, z_stream, Z_DEFAULT_STRATEGY, Z_DEFLATED,
-        Z_FINISH, Z_OK, Z_STREAM_END,
+        Z_DEFAULT_STRATEGY, Z_DEFLATED, Z_FINISH, Z_OK, Z_STREAM_END, deflate, deflateEnd,
+        deflateInit2_, deflateReset, z_stream,
     };
 
     const DATA_A: &[u8] = b"\0AAAA\0AAAAAAAA";
@@ -4376,8 +4380,8 @@ mod stable_api {
     use core::mem::MaybeUninit;
 
     use zlib_rs::{
-        inflate::{decompress_slice, InflateConfig},
         DeflateFlush, ReturnCode, Status,
+        inflate::{InflateConfig, decompress_slice},
     };
 
     #[test]
@@ -4484,9 +4488,10 @@ mod stable_api {
 
         {
             let mut output = vec![MaybeUninit::<u8>::uninit(); 512];
-            assert!(d
-                .compress_uninit(&input, &mut output, DeflateFlush::NoFlush)
-                .is_ok());
+            assert!(
+                d.compress_uninit(&input, &mut output, DeflateFlush::NoFlush)
+                    .is_ok()
+            );
         }
 
         // Due to NoFlush there is data to write, but no buffer to write it into.
@@ -4505,8 +4510,9 @@ mod stable_api {
 
         let input = vec![b'a'; 128];
         let mut output = vec![MaybeUninit::<u8>::uninit(); 512];
-        assert!(d
-            .compress_uninit(&input, &mut output, DeflateFlush::NoFlush)
-            .is_ok());
+        assert!(
+            d.compress_uninit(&input, &mut output, DeflateFlush::NoFlush)
+                .is_ok()
+        );
     }
 }

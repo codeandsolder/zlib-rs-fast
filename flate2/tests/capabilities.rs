@@ -112,8 +112,10 @@ fn set_dictionary_with_zlib_header() -> Result<(), Box<dyn std::error::Error>> {
         .needs_dictionary()
         .ok_or("missing dictionary checksum")?;
 
-    assert_eq!(required_adler, dictionary_adler,
-               "the Adler-32 checksum should match the value when the dictionary was set on the compressor");
+    assert_eq!(
+        required_adler, dictionary_adler,
+        "the Adler-32 checksum should match the value when the dictionary was set on the compressor"
+    );
 
     let actual_adler = inflater.set_dictionary(dictionary)?;
 
