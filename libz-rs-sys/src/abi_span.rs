@@ -2,13 +2,13 @@
 //! These checks cannot establish provenance or allocation liveness.
 
 #[derive(Clone, Copy)]
-pub(super) struct Span {
+struct Span {
     start: usize,
     end: usize,
 }
 
 impl Span {
-    pub(super) fn new<T>(pointer: *const T, count: usize) -> Option<Self> {
+    fn new<T>(pointer: *const T, count: usize) -> Option<Self> {
         let bytes = count.checked_mul(core::mem::size_of::<T>())?;
         let start = pointer.addr();
         if bytes > isize::MAX as usize
@@ -30,7 +30,7 @@ impl Span {
     }
 }
 
-pub(super) fn disjoint(spans: &[Span]) -> bool {
+fn disjoint(spans: &[Span]) -> bool {
     let mut remaining = spans;
     while let Some((first, rest)) = remaining.split_first() {
         if rest.iter().any(|other| first.overlaps(*other)) {

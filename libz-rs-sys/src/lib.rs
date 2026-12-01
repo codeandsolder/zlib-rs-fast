@@ -2805,24 +2805,6 @@ const unsafe fn slice_from_raw_parts<'a, T>(ptr: *const T, len: usize) -> Option
     }
 }
 
-/// # Safety
-///
-/// Either
-///
-/// - `ptr` is `NULL`
-/// - `ptr` and `len` satisfy the requirements of [`core::slice::from_raw_parts_mut`]
-const unsafe fn slice_from_raw_parts_uninit_mut<'a, T>(
-    ptr: *mut T,
-    len: usize,
-) -> Option<&'a mut [MaybeUninit<T>]> {
-    if ptr.is_null() {
-        None
-    } else {
-        // SAFETY: Non-null ptr spans len writable MaybeUninit<T> elements under the caller contract; the helper has checked null.
-        Some(unsafe { core::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<T>>(), len) })
-    }
-}
-
 #[cfg(test)]
 mod allocator_policy_tests;
 
