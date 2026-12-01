@@ -1,36 +1,28 @@
-# Release checklist
+# Fork release checklist
 
-- [ ] Checkout the target commit for a release. On `main` (or other branches)
-      make sure you pull the latest upstream commits.
-- [ ] Set the new version as an environment variable: `export VERSION=[version]`
-- [ ] In `Cargo.toml`, update the `workspace.package.version` key to the new
-      version for all the crates (all crates have the same version).
-- [ ] In `Cargo.toml` update the dependency version of `libz-rs-sys` and
-      `zlib-rs` so that they have the same version (otherwise `libz-rs-sys` will
-      attempt to compile with the older version).
-- [ ] In `libz-rs-sys-cdylib/Cargo.toml` update the `package.version` key to the
-      new version.
-- [ ] In `libz-rs-sys-cdylib/Cargo.toml` update the dependency on `libz-rs-sys`
-      to the new version.
-- [ ] Run `cargo clean`
-- [ ] Run `cargo build --release`
-- [ ] Run `cargo test --release`
-- [ ] Run `(cd libz-rs-sys-cdylib && cargo check)`
-- [ ] `git commit -a -S -m "Release $VERSION"` (where `$VERSION` is the actual
-      version to be released, making sure the commit is signed)
-- [ ] Run `cargo publish --dry-run -p zlib-rs`
-- [ ] Run `cargo publish -p zlib-rs`
-- [ ] Run `cargo publish --dry-run -p libz-rs-sys`
-- [ ] Run `cargo publish -p libz-rs-sys`
-- [ ] Run `(cd libz-rs-sys-cdylib && cargo publish --dry-run)`
-- [ ] Run `(cd libz-rs-sys-cdylib && cargo publish)`
-- [ ] `git tag -a -s -m "Release $VERSION" "v$VERSION"` replacing both
-      occurences of `$VERSION` with the version we are releasing
-- [ ] Push the tag to the remote repository: `git push origin "v$VERSION"`
-- [ ] If the commit was made on a branch, make sure to update the branch as
-      well, i.e.: `git push origin main` when pushing the main branch
-- [ ] Create a new release on the GitHub webinterface:
-      https://github.com/trifectatechfoundation/zlib-rs/releases/new
-      Choose the tag from the dropdown and click `Generate release notes`. If
-      everything looks alright, publish the release (optionally setting
-      pre-release and latest release if that is the case)
+This fork is distributed by Git revision. The retained upstream package names
+are for dependency replacement, not registry publication; every fork package
+has publication disabled in its manifest. Do not publish under the upstream
+package names or push tags/releases to the upstream repository.
+
+- [ ] Start from the current protected `main` and prepare version changes in a PR.
+- [ ] If changing the codec version, update `workspace.package.version`, both
+      matching workspace path-dependency requirements, the standalone cdylib's
+      version and both of its path-dependency requirements, and the Flate2
+      facade's codec dependency requirement. The Flate2 facade's own package
+      version is a separate API identity.
+- [ ] Regenerate affected lockfiles with the pinned toolchain and review the
+      exact diff. Avoid unrelated dependency updates.
+- [ ] Pass routine, strict, optional-codec and relevant target checks on the
+      actual revision. Keep builds in a dedicated output directory and use
+      the configured managed compiler cache.
+- [ ] Merge via branch protection. Verify the merged tree and sync `main`.
+- [ ] If a named release is requested, create a signed tag on that exact merged
+      revision and push it to the fork's origin. Use the fork's
+      [release page](https://github.com/codeandsolder/zlib-rs-fast/releases/new)
+      to publish notes and any explicitly built artifacts.
+- [ ] Record the source revision, compiler, feature set and target for each
+      distributed artifact; remove temporary build products after verification.
+
+A successful PR does not require creating a release. Do not run redundant
+release-profile builds solely for an ordinary documentation or source change.

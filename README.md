@@ -1,80 +1,39 @@
-![checks](https://github.com/trifectatechfoundation/zlib-rs/actions/workflows/checks.yaml/badge.svg?branch=main)
-[![codecov](https://codecov.io/gh/trifectatechfoundation/zlib-rs/graph/badge.svg?token=KZLDE24YVL)](https://codecov.io/gh/trifectatechfoundation/zlib-rs)
-[![Crates.io](https://img.shields.io/crates/v/libz-rs-sys.svg)](https://crates.io/crates/libz-rs-sys)
+[![checks](https://github.com/codeandsolder/zlib-rs-fast/actions/workflows/checks.yaml/badge.svg?branch=main)](https://github.com/codeandsolder/zlib-rs-fast/actions/workflows/checks.yaml)
 
+# zlib-rs-fast
 
-# zlib-rs: a safer zlib
+A performance-focused fork of [zlib-rs](https://github.com/trifectatechfoundation/zlib-rs), a Rust implementation of DEFLATE, zlib and gzip with native Rust and zlib-compatible C interfaces.
 
-This repository contains a Rust implementation of the zlib file format that is compatible with the zlib API.
+## Packages
 
-This workspace contains three public packages:
+- [`zlib-rs`](zlib-rs): codec, streaming I/O and bounded whole-buffer operations. Optional features provide parallel batch scheduling, near-optimal compression and GPU acceleration.
+- [`libz-rs-sys`](libz-rs-sys): C ABI and optional `gz*` file interfaces.
+- [`flate2`](flate2): Flate2 API facade backed exclusively by this codec.
+- [`libz-rs-sys-cdylib`](libz-rs-sys-cdylib): standalone shared/static C library package.
 
-* [zlib-rs](https://crates.io/crates/zlib-rs/), a Rust implementation based on [zlib](https://www.zlib.net/manual.html)
-  with a safe rust API. This API is under development and still unstable.
-* [libz-rs-sys](https://crates.io/crates/libz-rs-sys/), a zlib-compatible C API for usage in non-Rust
-  applications.
-* `flate2` (workspace package), a thin facade for external Rust consumers of the Flate2 API.
-  It has no alternative codec implementations.
+The fork retains package names for Cargo dependency replacement. It is not the upstream crates.io release; these packages are intentionally not publishable to a registry. Use the fork's Git source at an explicit revision or a local checkout.
 
-## How to use zlib-rs in your project
+## Rust projects
 
-zlib-rs can be used in both Rust and C projects.
+Use `zlib_rs::stream::{read, write, bufread}` for streaming raw DEFLATE, zlib and gzip. The I/O adapters require `std`. The same public streaming types are re-exported by the workspace's `flate2` package.
 
-### Rust projects
+For dependency graphs that require the Flate2 package name, patch `flate2` and `zlib-rs` together at the same Git source and revision. The facade has no alternate compression backend; external backend feature names satisfy Cargo resolution without selecting a different engine. See the stream module's [provenance and licenses](zlib-rs/src/stream/PROVENANCE.md).
 
-Use `zlib_rs::stream::{read, write, bufread}` for streaming raw DEFLATE, zlib and gzip.
-The I/O adapters require the `std` feature; the existing native codec and C ABI remain separate.
-The same public streaming types are re-exported by the workspace's `flate2` package.
-For dependency graphs that need the upstream Flate2 package name, patch `flate2` and
-`zlib-rs` together at the same Git source and revision; the workspace facade has no
-alternate compression backend. External backend feature names only satisfy Cargo
-resolution and never select a different engine. See the stream module's
-[provenance and licenses](zlib-rs/src/stream/PROVENANCE.md).
+## C projects
 
-### C projects
+Build the [shared or static library](libz-rs-sys-cdylib) and use the bundled headers. The C ABI supports explicit allocator selection and caller-supplied callbacks. See the package README for build instructions and the [C API crate](libz-rs-sys) for allocator and feature details.
 
-zlib-rs can be built as a shared object file for usage by C programs that dynamically link to zlib. Please see the example in [libz-rs-sys-cdylib](https://github.com/trifectatechfoundation/zlib-rs/tree/main/libz-rs-sys-cdylib).
+## Development and benchmarking
 
-## Performance
+The checked-in [toolchain file](rust-toolchain.toml) selects the nightly compiler used by CI. Portable SIMD requires nightly; this fork does not claim a stable Rust MSRV. Use the configured managed sccache on the project build fleet.
 
-Performance is generally on-par with [zlib-ng].
-
-### Compiler Flags
-
-Compiler flags that can be used to improve performance.
-
-#### `-Ctarget-cpu=...`
-
-Providing more information about the SIMD capabilities of the target machine can improve performance. E.g.
-
-```
-RUSTFLAGS="-Ctarget-cpu=native" cargo build --release ...
+```sh
+cargo fmt --all --check
+cargo test --locked --workspace --lib --features gzprintf
 ```
 
-The resulting binary statically assumes the SIMD capabilities of the current machine.
+Optional features and supported targets have additional CI checks. See [benchmarking](docs/benchmarking.md) for controlled comparisons. Compression levels differ in quality and speed across implementations, so compare actual compressed size as well as throughput on representative input. See [release policy](docs/release.md) for Git-based releases and [security reporting](SECURITY.md) for private vulnerability reports.
 
-Note: binaries built with `-Ctarget-cpu` almost certainly crash on systems that don't have the specified CPU! Only use this flag if you control how the binary is deployed, and can guarantee that the CPU assumptions are never violated.
+## Provenance
 
-#### `-Cllvm-args=-enable-dfa-jump-thread`
-
-For best performance with very small input sizes, compile with:
-
-```
-RUSTFLAGS="-Cllvm-args=-enable-dfa-jump-thread" cargo build --release ...
-```
-
-This flag gives around a 10% boost when the input arrives in chunks of 16 bytes, and a couple percent when input arrives in chunks of under 1024 bytes. Beyond that, the effect is not significant. Using this flag can lead to longer compile times, but otherwise has no adverse effects.
-
-## Acknowledgments
-
-This project is heavily based on the [zlib](https://github.com/madler/zlib) and [zlib-ng] projects.
-
-## About
-
-zlib-rs is part of Trifecta Tech Foundation's [Data compression initiative](https://trifectatech.org/initiatives/data-compression/).
-
-## History
-
-The initial development of zlib-rs was started and funded by the [Internet Security Research Group](https://www.abetterinternet.org/) as part of the [Prossimo project](https://www.memorysafety.org/).
-
-[zlib-ng]: https://github.com/zlib-ng/zlib-ng
+Upstream zlib-rs is part of Trifecta Tech Foundation's [Data compression initiative](https://trifectatech.org/initiatives/data-compression/) and builds on [zlib](https://github.com/madler/zlib) and [zlib-ng](https://github.com/zlib-ng/zlib-ng). Its initial development was started and funded by the [Internet Security Research Group](https://www.abetterinternet.org/) as part of the [Prossimo project](https://www.memorysafety.org/). This fork is independently maintained; upstream licenses and attribution are retained.

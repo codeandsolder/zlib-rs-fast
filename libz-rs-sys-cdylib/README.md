@@ -1,18 +1,17 @@
 # `libz-rs-sys-cdylib`
 
-Build `zlib-rs` as a drop-in replacement for the zlib dynamic library.
+Build the zlib-rs-fast fork as a zlib-compatible dynamic or static library. The following example targets Linux; library filenames and linker options differ on other platforms.
+
+Run from this package directory using the repository-pinned nightly:
 
 ```sh
-# build the cdylib
-# using `cargo build` will work but has limitations, see below
-cargo build --release
-
-# the extension of a cdylib varies per platform
-cc -o zpipe zpipe.c target/release/libz_rs.so -I .
-
-# verify the implementation can compress and decompress our Cargo.toml
-./zpipe < Cargo.toml | ./zpipe -d
+# Export the final library explicitly, including with ephemeral intermediates.
+cargo build --locked --release -Z unstable-options --artifact-dir ./build-artifacts
+cc -o build-artifacts/zpipe zpipe.c -Iinclude -Lbuild-artifacts -lz_rs -Wl,-rpath,'$ORIGIN'
+./build-artifacts/zpipe < Cargo.toml | ./build-artifacts/zpipe -d | cmp Cargo.toml -
 ```
+
+Remove the dedicated build-artifacts directory after collecting the outputs.
 
 By default this build uses libc `malloc`/`free` to (de)allocate memory and enables Rust `std` for runtime CPU feature detection. Disable default features and select `c-allocator` for a core-only build.
 See below for the available feature flags.
@@ -20,7 +19,7 @@ See below for the available feature flags.
 The cdylib enables `panic="abort"`, meaning that when the rust code runs into a panic (e.g. from an assert), the program is aborted.
 Panics indicate bugs, and we'd appreciate a bug report for them if they ever appear in the wild.
 
-The `include/` directory contains a `zlib.h` and `zconf.h`. We are compatible with most system versions of these headers.
+The `include/` directory points to the bundled C headers and version script. Use these headers to compile against the selected ABI.
 
 ## Feature Flags
 
@@ -53,7 +52,7 @@ No allocator is configured automatically. This means that, before [`inflateInit_
 the user must set the `zalloc` and `zfree` fields of the `z_stream` to valid allocation and deallocation functions,
 and the `opaque` field to either `NULL` or a pointer expected by the (de)allocation functions.
 
-If no allocator is configured, the initialization functions will return `Z_STREAM_ERROR`.
+If neither default nor a complete custom allocator pair is configured, streaming initialization returns `Z_STREAM_ERROR`.
 
 ### Symbol Prefix
 
@@ -79,9 +78,8 @@ flag. When enabled, the value of the `LIBZ_RS_SYS_PREFIX` is used as a prefix fo
 The dynamic library can be built without the rust `std` crate, e.g. for embedded devices that don't support it. Disabling
 the standard library has the following limitations:
 
-- CPU feature detection is currently disabled. This is true for both compile-time and run-time feature detection.
-    This means `zlib-rs` will not make use of SIMD or other custom instructions.
-- The `rust-allocator` should not be used. It internally enables the standard library, causing issues. Using `c-allocator`
+- Runtime CPU feature detection is unavailable. Portable SIMD and code supported by the compilation target still work; runtime-dispatched ISA-specific paths are not selected.
+- The cdylib’s `rust-allocator` feature enables `std`, so do not select it for a core-only build. Using `c-allocator`
     or not providing an allocator at build time is still supported. On embedded it is most common to provide a custom allocator
     that "allocates" into a custom array.
 
@@ -120,41 +118,16 @@ target
 
 ## Performance
 
-Performance is generally on-par with [zlib-ng].
-
-### Compiler Flags
-
-Compiler flags that can be used to improve performance.
-
-#### `-Ctarget-cpu=...`
-
-Providing more information about the SIMD capabilities of the target machine can improve performance. E.g.
-
-```
-RUSTFLAGS="-Ctarget-cpu=native" cargo build --release ...
-```
-
-The resulting binary statically assumes the SIMD capabilities of the current machine.
-
-Note: binaries built with `-Ctarget-cpu` almost certainly crash on systems that don't have the specified CPU! Only use this flag if you control how the binary is deployed, and can guarantee that the CPU assumptions are never violated.
-
-#### `-Cllvm-args=-enable-dfa-jump-thread`
-
-For best performance with very small input sizes, compile with:
-
-```
-RUSTFLAGS="-Cllvm-args=-enable-dfa-jump-thread" cargo build --release ...
-```
-
-This flag gives around a 10% boost when the input arrives in chunks of 16 bytes, and a couple percent when input arrives in chunks of under 1024 bytes. Beyond that, the effect is not significant. Using this flag can lead to longer compile times, but otherwise has no adverse effects.
-
+Use the [fork benchmarking procedure](../docs/benchmarking.md). Compare actual
+compressed size and elapsed time on the same target and input; upstream
+measurements do not describe the fork.
 
 ## Symbol versioning
 
 Rust does not natively support symbol versioning. Because the rust compiler does version its own symbols, and most linkers only consider the first version script, applying custom versions to symbols requires post-processing of the binary. Here we use the rust compiler to build a static library, which is then converted by the linker to a dynamic library with versioned symbols.
 
 ```sh
-RUSTFLAGS="-Cpanic=abort" cargo +nightly build --release --features=gz,gzprintf
+cargo build --locked --release --features=gz,gzprintf
 
 cc -shared \
   -Wl,--gc-sections \
