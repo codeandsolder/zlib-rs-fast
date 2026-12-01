@@ -144,26 +144,33 @@ macro_rules! with_stream_buffers {
         let attachment = BufferAttachment {
             stream: &mut *$stream,
             detach: |stream| {
-                stream.next_in = core::ptr::null_mut();
-                stream.next_out = core::ptr::null_mut();
-                stream.avail_in = 0;
-                stream.avail_out = 0;
+                stream.next_in.write(core::ptr::null_mut());
+                stream.next_out.write(core::ptr::null_mut());
+                stream.avail_in.write(0);
+                stream.avail_out.write(0);
             },
         };
         let stream = &mut *attachment.stream;
         // ABI avail is a u32, even when a caller passes a larger slice.
-        stream.avail_in = abi_avail($input.len());
-        stream.avail_out = abi_avail($output.len());
+        let initial_in = abi_avail($input.len());
+        let initial_out = abi_avail($output.len());
+        stream.avail_in.write(initial_in);
+        stream.avail_out.write(initial_out);
         // The ABI declares next_in mutable even though neither engine writes to input.
-        stream.next_in = $input.as_ptr().cast_mut();
-        stream.next_out = $output.byte_ptr();
+        stream.next_in.write($input.as_ptr().cast_mut());
+        stream.next_out.write($output.byte_ptr());
 
-        let initial_in = stream.avail_in;
-        let initial_out = stream.avail_out;
         let result = ($operation)(&mut *stream);
 
-        let consumed = transferred(initial_in, stream.avail_in);
-        let produced = transferred(initial_out, stream.avail_out);
+        // SAFETY: the attachment initialized both counts and the operation only advances them.
+        let (remaining_in, remaining_out) = unsafe {
+            (
+                stream.avail_in.assume_init(),
+                stream.avail_out.assume_init(),
+            )
+        };
+        let consumed = transferred(initial_in, remaining_in);
+        let produced = transferred(initial_out, remaining_out);
         drop(attachment);
 
         (result, consumed, produced)
@@ -571,11 +578,11 @@ impl Deflate {
     pub fn set_level(&mut self, level: i32) -> Result<Status, DeflateError> {
         let inner = self.inner.as_mut().map_err(|error| *error)?;
         // Clear these pointers so there can be no use after free.
-        inner.next_in = core::ptr::null_mut();
-        inner.next_out = core::ptr::null_mut();
+        inner.next_in.write(core::ptr::null_mut());
+        inner.next_out.write(core::ptr::null_mut());
 
-        inner.avail_in = 0;
-        inner.avail_out = 0;
+        inner.avail_in.write(0);
+        inner.avail_out.write(0);
 
         // SAFETY: this owned stream has no attached caller buffers; a flush cannot access them.
         match unsafe { crate::deflate::params(inner, level, crate::deflate::Strategy::default()) } {
@@ -602,15 +609,33 @@ mod tests {
                 input,
                 output.as_mut_slice(),
                 |stream: &mut crate::deflate::DeflateStream<'_>| {
-                    assert!(stream.next_in.is_null(), "injected operation failure");
+                    assert!(
+                        // SAFETY: this fixture initialized the cursor field before use.
+                        unsafe { stream.next_in.assume_init() }.is_null(),
+                        "injected operation failure"
+                    );
                 }
             );
         }));
         assert!(result.is_err());
-        assert!(inner.next_in.is_null());
-        assert!(inner.next_out.is_null());
-        assert_eq!(inner.avail_in, 0);
-        assert_eq!(inner.avail_out, 0);
+        assert!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { inner.next_in.assume_init() }.is_null()
+        );
+        assert!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { inner.next_out.assume_init() }.is_null()
+        );
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { inner.avail_in.assume_init() },
+            0
+        );
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { inner.avail_out.assume_init() },
+            0
+        );
         assert_eq!(
             deflate.compress(input, &mut output, DeflateFlush::Finish),
             Ok(Status::StreamEnd)
@@ -717,10 +742,24 @@ mod tests {
                 .inner
                 .as_ref()
                 .map_err(|_| "encoder initialization failed")?;
-            assert!(inner.next_in.is_null());
-            assert!(inner.next_out.is_null());
-            assert_eq!(inner.avail_in, 0);
-            assert_eq!(inner.avail_out, 0);
+            assert!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { inner.next_in.assume_init() }.is_null()
+            );
+            assert!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { inner.next_out.assume_init() }.is_null()
+            );
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { inner.avail_in.assume_init() },
+                0
+            );
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { inner.avail_out.assume_init() },
+                0
+            );
 
             let written = usize::try_from(encoder.total_out() - before_out)
                 .map_err(|_| "compressed chunk exceeds usize")?;
@@ -758,10 +797,24 @@ mod tests {
             .inner
             .as_ref()
             .map_err(|_| "decoder initialization failed")?;
-        assert!(inner.next_in.is_null());
-        assert!(inner.next_out.is_null());
-        assert_eq!(inner.avail_in, 0);
-        assert_eq!(inner.avail_out, 0);
+        assert!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { inner.next_in.assume_init() }.is_null()
+        );
+        assert!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { inner.next_out.assume_init() }.is_null()
+        );
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { inner.avail_in.assume_init() },
+            0
+        );
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { inner.avail_out.assume_init() },
+            0
+        );
         Ok(())
     }
 

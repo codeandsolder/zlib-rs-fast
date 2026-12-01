@@ -108,7 +108,8 @@ pub unsafe fn back_init_raw(
 /// Run callback-driven raw DEFLATE decompression.
 ///
 /// # Safety
-/// The initial `strm.next_in` span must be readable for `strm.avail_in` bytes when non-null.
+/// `strm.next_in` must be initialized. If non-null, `strm.avail_in` must also
+/// be initialized and the pointer must be readable for that many bytes.
 /// `in_` must provide readable, unchanged spans until its next invocation or this function returns.
 /// `out` must not mutate or invalidate the caller-provided output window while this function runs.
 /// Both descriptors must remain valid for their callback's use for the duration of the call.
@@ -125,23 +126,32 @@ pub unsafe fn back(
 
     // SAFETY: `back` inherits zlib's input-span and callback contracts from its caller for this
     // invocation. Once bound, `decode_back` uses only safe cursor operations.
-    let input =
-        unsafe { back_io::BackInput::new(strm.next_in.cast_const(), strm.avail_in, in_, in_desc) };
+    let input = unsafe {
+        let next = strm.next_in.assume_init();
+        // inflateBack permits an uninitialized avail_in when next_in is null.
+        let available = if next.is_null() {
+            0
+        } else {
+            strm.avail_in.assume_init()
+        };
+        back_io::BackInput::new(next.cast_const(), available, in_, in_desc)
+    };
     // SAFETY: same contract for the output callback and caller-owned window.
     let output = unsafe { back_io::BackOutput::new(out, out_desc) };
 
     infback::decode_back(strm, input, output)
 }
 
-// SAFETY: This struct must have the same layout as [`z_stream`], so that casts and transmutations
-// between the two can work without UB.
+// ABI layout is checked below. Caller-owned cursor fields may be uninitialized
+// until the operation that actually consumes them; copying their storage does
+// not read their values. All library-owned fields are initialized by init.
 #[repr(C)]
 pub struct InflateStream<'a> {
-    pub(crate) next_in: *mut crate::c_api::Bytef,
-    pub(crate) avail_in: crate::c_api::uInt,
+    pub(crate) next_in: MaybeUninit<*mut crate::c_api::Bytef>,
+    pub(crate) avail_in: MaybeUninit<crate::c_api::uInt>,
     pub(crate) total_in: crate::c_api::z_size,
-    pub(crate) next_out: *mut crate::c_api::Bytef,
-    pub(crate) avail_out: crate::c_api::uInt,
+    pub(crate) next_out: MaybeUninit<*mut crate::c_api::Bytef>,
+    pub(crate) avail_out: MaybeUninit<crate::c_api::uInt>,
     pub(crate) total_out: crate::c_api::z_size,
     pub(crate) msg: *mut c_char,
     pub(crate) state: StatePtr<State<'a>>,
@@ -191,7 +201,8 @@ impl<'a> InflateStream<'a> {
     /// Behavior is undefined if any of the following conditions are violated:
     ///
     /// - `strm` satisfies the conditions of [`pointer::as_ref`]
-    /// - if not `NULL`, `strm` as initialized using [`init`] or similar
+    /// - if not `NULL`, `strm` was initialized using [`init`] or the C ABI initializer;
+    ///   the caller cursor fields need not be initialized.
     ///
     /// [`pointer::as_ref`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_ref
     #[inline]
@@ -199,16 +210,13 @@ impl<'a> InflateStream<'a> {
         strm: *const z_stream,
         kind: InflateStateKind,
     ) -> Option<&'a Self> {
-        // SAFETY: caller guarantees `strm` is either null or points to a valid z_stream.
-        let stream = unsafe { strm.as_ref() }?;
-        if stream.zalloc.is_none() || stream.zfree.is_none() || stream.state.is_null() {
-            return None;
-        }
+        // SAFETY: the caller guarantees initialized allocator and state fields.
+        let state = unsafe { crate::c_api::checked_state(strm)? };
 
         // SAFETY: initialized inflate streams store a `State` behind the ABI `internal_state`
         // pointer. Checking the kind before materializing `InflateStream` keeps the regular and
         // callback-driven APIs from accidentally sharing incompatible window/storage invariants.
-        let state = unsafe { stream.state.cast::<State>().as_ref() }?;
+        let state = unsafe { state.cast::<State>().as_ref() }?;
         if state.kind != kind {
             return None;
         }
@@ -308,11 +316,11 @@ impl<'a> InflateStream<'a> {
         };
 
         Ok(Self {
-            next_in: inner.next_in.cast_mut(),
-            avail_in: inner.avail_in,
+            next_in: MaybeUninit::new(inner.next_in.cast_mut()),
+            avail_in: MaybeUninit::new(inner.avail_in),
             total_in: inner.total_in,
-            next_out: inner.next_out,
-            avail_out: inner.avail_out,
+            next_out: MaybeUninit::new(inner.next_out),
+            avail_out: MaybeUninit::new(inner.avail_out),
             total_out: inner.total_out,
             msg: inner.msg,
             // SAFETY: successful init created a live regular-inflate State.
@@ -3142,30 +3150,41 @@ const unsafe fn caller_input<'a>(
 /// or the live stream/state objects. Null input with zero length is valid; null output is rejected
 /// before it is dereferenced.
 pub unsafe fn inflate(stream: &mut InflateStream, flush: InflateFlush) -> ReturnCode {
-    if stream.next_out.is_null() {
+    // SAFETY: inflate requires all four cursor fields to be initialized.
+    let (next_in, avail_in, next_out, avail_out) = unsafe {
+        (
+            stream.next_in.assume_init(),
+            stream.avail_in.assume_init(),
+            stream.next_out.assume_init(),
+            stream.avail_out.assume_init(),
+        )
+    };
+    if next_out.is_null() {
         return ReturnCode::StreamError;
     }
     // SAFETY: the public inflate contract guarantees a live readable input span.
-    let Some(input) = (unsafe { caller_input(stream.next_in, stream.avail_in) }) else {
+    let Some(input) = (unsafe { caller_input(next_in, avail_in) }) else {
         return ReturnCode::StreamError;
     };
     // SAFETY: the public inflate contract guarantees a live writable output span.
-    let output =
-        unsafe { InflateOutput::new_uninit(stream.next_out.cast(), stream.avail_out as usize) };
+    let output = unsafe { InflateOutput::new_uninit(next_out.cast(), avail_out as usize) };
 
-    inflate_bound_io(stream, input, output, flush)
+    inflate_bound_io(stream, next_in, input, output, flush)
 }
 
 /// Safe per-call inflate core after the caller's raw input/output spans have been bound to typed
 /// cursors. No raw caller buffer is dereferenced or materialized below this boundary.
 fn inflate_bound_io(
     stream: &mut InflateStream,
+    mut next_in: *mut u8,
     input: &[u8],
     mut output: InflateOutput<'_>,
     flush: InflateFlush,
 ) -> ReturnCode {
-    debug_assert_eq!(stream.avail_in as usize, input.len());
     let initial_avail_in = input.len();
+    let Ok(mut avail_in) = u32::try_from(initial_avail_in) else {
+        return ReturnCode::StreamError;
+    };
     let state = &mut *stream.state;
 
     // skip check
@@ -3179,12 +3198,9 @@ fn inflate_bound_io(
     let in_read = initial_avail_in - bit_reader.bytes_remaining();
     let out_written = output.written_since_accounted();
     // The shared ABI cursor preserves null input on zero consumption and wraps C totals.
-    advance_abi_bytes(
-        &mut stream.next_in,
-        &mut stream.avail_in,
-        &mut stream.total_in,
-        in_read,
-    );
+    advance_abi_bytes(&mut next_in, &mut avail_in, &mut stream.total_in, in_read);
+    stream.next_in.write(next_in);
+    stream.avail_in.write(avail_in);
     state.total = state.total.wrapping_add(out_written);
     stream.total_out = state.total as _;
 
@@ -3195,8 +3211,8 @@ fn inflate_bound_io(
     let Ok(remaining) = u32::try_from(output.remaining()) else {
         return ReturnCode::StreamError;
     };
-    stream.avail_out = remaining;
-    stream.next_out = output.next_out().cast::<u8>();
+    stream.avail_out.write(remaining);
+    stream.next_out.write(output.next_out().cast::<u8>());
 
     stream.adler = z_checksum::from(state.checksum);
 
@@ -3263,13 +3279,17 @@ const fn syncsearch(mut got: usize, buf: &[u8]) -> (usize, usize) {
 /// Find a recoverable full-flush marker in the caller's raw input.
 ///
 /// # Safety
-/// If `avail_in` is nonzero, `next_in` must point to that many readable bytes.
+/// Both input cursor fields must be initialized. If `avail_in` is nonzero,
+/// `next_in` must point to that many readable bytes.
 /// Buffers may be replaced between calls.
 pub unsafe fn sync(stream: &mut InflateStream) -> ReturnCode {
     let state = &mut *stream.state;
 
-    // SAFETY: the caller supplies a live readable input span.
-    let Some(input) = (unsafe { caller_input(stream.next_in, stream.avail_in) }) else {
+    // SAFETY: the caller supplies initialized cursor fields and a live readable input span.
+    let (mut next_in, mut avail_in) =
+        unsafe { (stream.next_in.assume_init(), stream.avail_in.assume_init()) };
+    // SAFETY: the caller supplies a readable span of the advertised length.
+    let Some(input) = (unsafe { caller_input(next_in, avail_in) }) else {
         return ReturnCode::StreamError;
     };
     if input.is_empty() && state.bit_buffer.bits_in_buffer() < 8 {
@@ -3286,12 +3306,9 @@ pub unsafe fn sync(stream: &mut InflateStream) -> ReturnCode {
 
     let len;
     (state.have, len) = syncsearch(state.have, input);
-    advance_abi_bytes(
-        &mut stream.next_in,
-        &mut stream.avail_in,
-        &mut stream.total_in,
-        len,
-    );
+    advance_abi_bytes(&mut next_in, &mut avail_in, &mut stream.total_in, len);
+    stream.next_in.write(next_in);
+    stream.avail_in.write(avail_in);
 
     /* return no joy or set up to restart inflate() on a new block */
     if state.have != 4 {
@@ -3948,30 +3965,42 @@ mod tests {
         // SAFETY: init created an exclusively borrowed regular inflate state.
         let stream = unsafe { InflateStream::from_stream_mut(&raw mut raw) }
             .ok_or("raw inflate stream was not initialized")?;
-        stream.next_out = destination.as_mut_ptr();
-        stream.avail_out = 8;
+        stream.next_out.write(destination.as_mut_ptr());
+        stream.avail_out.write(8);
 
-        stream.next_in = prefix.as_mut_ptr();
-        stream.avail_in = 1;
+        stream.next_in.write(prefix.as_mut_ptr());
+        stream.avail_in.write(1);
         // SAFETY: both input spans and output allocation stay live and disjoint.
         let status = unsafe { inflate(stream, InflateFlush::NoFlush) };
         assert_eq!(status, ReturnCode::Ok);
         assert!(matches!(stream.state.mode, Mode::Stored));
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
 
-        stream.next_in = payload.as_mut_ptr();
-        stream.avail_in = 7;
+        stream.next_in.write(payload.as_mut_ptr());
+        stream.avail_in.write(7);
         // SAFETY: payload and destination are live, disjoint, and lengths are exact.
         let status = unsafe { inflate(stream, InflateFlush::Trees) };
         assert_eq!(status, ReturnCode::Ok);
         assert!(matches!(stream.state.mode, Mode::CopyBlock));
-        assert_eq!(stream.avail_in, 3);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            3
+        );
         assert_eq!(stream.total_out, 0);
 
         // SAFETY: the ABI pointers now address the valid unconsumed payload suffix.
         let status = unsafe { inflate(stream, InflateFlush::NoFlush) };
         assert_eq!(status, ReturnCode::StreamEnd);
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
         assert_eq!(stream.total_out, 3);
         assert_eq!(&destination[..3], b"abc");
         assert_eq!(&destination[3..], &[0xa5; 5]);
@@ -4452,11 +4481,14 @@ mod tests {
                     let (consumed, decoded, code) =
                         uncompress2(&mut direct[..cap], &input[..n], config);
                     let mut stream = InflateStream::new(config)?;
-                    stream.next_in = input.as_ptr().cast_mut();
-                    stream.avail_in = u32::try_from(n).map_err(|_| ReturnCode::StreamError)?;
-                    stream.next_out = streamed.as_mut_ptr();
-                    stream.avail_out =
-                        u32::try_from(cap.max(1)).map_err(|_| ReturnCode::StreamError)?;
+                    stream.next_in.write(input.as_ptr().cast_mut());
+                    stream
+                        .avail_in
+                        .write(u32::try_from(n).map_err(|_| ReturnCode::StreamError)?);
+                    stream.next_out.write(streamed.as_mut_ptr());
+                    stream
+                        .avail_out
+                        .write(u32::try_from(cap.max(1)).map_err(|_| ReturnCode::StreamError)?);
                     let err = loop {
                         // SAFETY: each cursor describes an exclusive, live output
                         // span or the bounded immutable input prefix above.
@@ -4467,13 +4499,18 @@ mod tests {
                     };
                     let written =
                         usize::try_from(stream.total_out).map_err(|_| ReturnCode::StreamError)?;
-                    let used = n - usize::try_from(stream.avail_in)
-                        .map_err(|_| ReturnCode::StreamError)?;
+                    let used = n - usize::try_from(
+                        // SAFETY: this fixture initialized the cursor field before use.
+                        unsafe { stream.avail_in.assume_init() },
+                    )
+                    .map_err(|_| ReturnCode::StreamError)?;
                     let expected_status = match err {
                         ReturnCode::StreamEnd => ReturnCode::Ok,
                         ReturnCode::NeedDict => ReturnCode::DataError,
                         ReturnCode::BufError
-                            if stream.avail_out != 0 || (cap == 0 && written != 0) =>
+                            if
+                            // SAFETY: this fixture initialized the cursor field before use.
+                            unsafe { stream.avail_out.assume_init() } != 0 || (cap == 0 && written != 0) =>
                         {
                             ReturnCode::DataError
                         }
@@ -4557,14 +4594,18 @@ mod tests {
         // SAFETY: init succeeded and the stream owns a live, exclusively borrowed inflate state.
         let stream = unsafe { InflateStream::from_stream_mut(&raw mut raw) }
             .ok_or("freshly initialized inflate stream was not usable")?;
-        stream.next_in = marker.as_mut_ptr();
-        stream.avail_in = 4; // Four-byte stored-block sync marker.
+        stream.next_in.write(marker.as_mut_ptr());
+        stream.avail_in.write(4); // Four-byte stored-block sync marker.
         stream.total_in = z_size::MAX - 1;
 
         // SAFETY: the marker is a live, readable caller input span.
         assert_eq!(unsafe { sync(stream) }, ReturnCode::Ok);
         assert_eq!(stream.total_in, 2);
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
         end_and_assert_detached(stream);
         Ok(())
     }
@@ -4585,8 +4626,8 @@ mod tests {
         stream.total_in = z_size::MAX - 2;
 
         for index in 0..marker.len() {
-            stream.next_in = marker[index..].as_mut_ptr();
-            stream.avail_in = 1;
+            stream.next_in.write(marker[index..].as_mut_ptr());
+            stream.avail_in.write(1);
             // SAFETY: the supplied byte is readable for this call.
             let result = unsafe { sync(stream) };
             assert_eq!(
@@ -4597,19 +4638,34 @@ mod tests {
                     ReturnCode::DataError
                 }
             );
-            assert_eq!(stream.avail_in, 0);
-            assert_eq!(stream.next_in, marker[index..].as_mut_ptr().wrapping_add(1));
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_in.assume_init() },
+                0
+            );
+            assert_eq!(
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.next_in.assume_init() },
+                marker[index..].as_mut_ptr().wrapping_add(1)
+            );
             assert_eq!(
                 stream.total_in,
                 (z_size::MAX - 2).wrapping_add(index as z_size + 1)
             );
 
             if index == 0 {
-                stream.next_in = core::ptr::null_mut();
+                stream.next_in.write(core::ptr::null_mut());
                 // SAFETY: zero available bytes require no input allocation.
                 assert_eq!(unsafe { sync(stream) }, ReturnCode::BufError);
-                assert!(stream.next_in.is_null());
-                assert_eq!(stream.avail_in, 0);
+                assert!(
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.next_in.assume_init() }.is_null()
+                );
+                assert_eq!(
+                    // SAFETY: this fixture initialized the cursor field before use.
+                    unsafe { stream.avail_in.assume_init() },
+                    0
+                );
                 assert_eq!(stream.total_in, z_size::MAX - 1);
             }
         }
@@ -4631,17 +4687,21 @@ mod tests {
         // SAFETY: init succeeded and the stream owns a live, exclusively borrowed inflate state.
         let stream = unsafe { InflateStream::from_stream_mut(&raw mut raw) }
             .ok_or("freshly initialized inflate stream was not usable")?;
-        stream.next_in = input.as_mut_ptr();
-        stream.avail_in = 8; // Eight-byte RFC1950 empty stream.
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out = 1;
+        stream.next_in.write(input.as_mut_ptr());
+        stream.avail_in.write(8); // Eight-byte RFC1950 empty stream.
+        stream.next_out.write(output.as_mut_ptr());
+        stream.avail_out.write(1);
         stream.total_in = z_size::MAX - 1;
 
         // SAFETY: the input and output spans remain live and non-overlapping for this call.
         let status = unsafe { inflate(stream, InflateFlush::Finish) };
         assert_eq!(status, ReturnCode::StreamEnd);
         assert_eq!(stream.total_in, 6);
-        assert_eq!(stream.avail_in, 0);
+        assert_eq!(
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() },
+            0
+        );
         end_and_assert_detached(stream);
         Ok(())
     }
@@ -4968,7 +5028,9 @@ mod tests {
                 (&raw mut calls).cast(),
             )
         };
-        let remaining = back.avail_in;
+        let remaining =
+        // SAFETY: this fixture initialized the cursor field before use.
+        unsafe { back.avail_in.assume_init() };
         back_end(back);
 
         assert_eq!(status, ReturnCode::BufError);
@@ -5071,22 +5133,30 @@ mod tests {
             (32, ReturnCode::StreamEnd),
         ] {
             let mut stream = InflateStream::new(InflateConfig { window_bits: bits })?;
-            stream.next_in = input.as_ptr().cast_mut();
-            stream.avail_in = u32::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?;
+            stream.next_in.write(input.as_ptr().cast_mut());
+            stream
+                .avail_in
+                .write(u32::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?);
             let mut decoded = Vec::new();
             let mut chunk = [0u8; 256];
             let status = loop {
-                stream.next_out = chunk.as_mut_ptr();
-                stream.avail_out = 256;
+                stream.next_out.write(chunk.as_mut_ptr());
+                stream.avail_out.write(256);
                 // SAFETY: input is immutable and live; output is the exclusive
                 // 256-byte chunk rebound before every call.
                 let status = unsafe { inflate(&mut stream, InflateFlush::NoFlush) };
-                let written = chunk.len() - stream.avail_out as usize;
+                let written = chunk.len() -
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_out.assume_init() } as usize;
                 decoded.extend_from_slice(&chunk[..written]);
                 if !matches!(status, ReturnCode::Ok) {
                     break status;
                 }
-                assert!(written != 0 || stream.avail_in != 0);
+                assert!(
+                    written != 0 ||
+                // SAFETY: this fixture initialized the cursor field before use.
+                unsafe { stream.avail_in.assume_init() } != 0
+                );
             };
             assert_eq!(status, expected_status);
             if status == ReturnCode::StreamEnd {
@@ -5111,10 +5181,10 @@ mod tests {
         let mut output = [0u8; 1];
         // CMF=0x18 advertises 512 bytes; 0x19 makes CMF/FLG divisible by 31.
         let header = [0x18, 0x19];
-        stream.next_in = header.as_ptr().cast_mut();
-        stream.avail_in = 2;
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out = 1;
+        stream.next_in.write(header.as_ptr().cast_mut());
+        stream.avail_in.write(2);
+        stream.next_out.write(output.as_mut_ptr());
+        stream.avail_out.write(1);
         // SAFETY: two live immutable header bytes and one exclusive output byte.
         let status = unsafe { inflate(&mut stream, InflateFlush::NoFlush) };
         assert_eq!(status, ReturnCode::Ok);
@@ -5126,8 +5196,8 @@ mod tests {
         );
         // A valid FCHECK with impossible CINFO=8 must not resize or panic.
         let invalid = [0x88, 0x1c];
-        stream.next_in = invalid.as_ptr().cast_mut();
-        stream.avail_in = 2;
+        stream.next_in.write(invalid.as_ptr().cast_mut());
+        stream.avail_in.write(2);
         // SAFETY: same live writable output and independent invalid header.
         let status = unsafe { inflate(&mut stream, InflateFlush::NoFlush) };
         assert_eq!(status, ReturnCode::DataError);
@@ -5162,11 +5232,14 @@ mod tests {
             let mut source = InflateStream::new(InflateConfig::default())?;
             let mut source_output = vec![0xa5; expected.len() + 16];
             let mut copied_output = source_output.clone();
-            source.next_in = input.as_ptr().cast_mut();
-            source.avail_in = u32::try_from(split).map_err(|_| ReturnCode::StreamError)?;
-            source.next_out = source_output.as_mut_ptr();
-            source.avail_out =
-                u32::try_from(source_output.len()).map_err(|_| ReturnCode::StreamError)?;
+            source.next_in.write(input.as_ptr().cast_mut());
+            source
+                .avail_in
+                .write(u32::try_from(split).map_err(|_| ReturnCode::StreamError)?);
+            source.next_out.write(source_output.as_mut_ptr());
+            source
+                .avail_out
+                .write(u32::try_from(source_output.len()).map_err(|_| ReturnCode::StreamError)?);
             // SAFETY: both ABI spans point into live, independent arrays and
             // the avail counts are bounded by their lengths.
             let status = unsafe { inflate(&mut source, InflateFlush::NoFlush) };
@@ -5191,12 +5264,14 @@ mod tests {
                 (&mut source, &mut source_output),
                 (&mut copied, &mut copied_output),
             ] {
-                stream.next_in = input[consumed..].as_ptr().cast_mut();
-                stream.avail_in =
-                    u32::try_from(input.len() - consumed).map_err(|_| ReturnCode::StreamError)?;
-                stream.next_out = output[produced..].as_mut_ptr();
-                stream.avail_out =
-                    u32::try_from(output.len() - produced).map_err(|_| ReturnCode::StreamError)?;
+                stream.next_in.write(input[consumed..].as_ptr().cast_mut());
+                stream.avail_in.write(
+                    u32::try_from(input.len() - consumed).map_err(|_| ReturnCode::StreamError)?,
+                );
+                stream.next_out.write(output[produced..].as_mut_ptr());
+                stream.avail_out.write(
+                    u32::try_from(output.len() - produced).map_err(|_| ReturnCode::StreamError)?,
+                );
                 // SAFETY: each cloned stream is rebound to its own live output
                 // span and the remaining immutable input.
                 let status = unsafe { inflate(stream, InflateFlush::NoFlush) };
@@ -5260,17 +5335,22 @@ mod tests {
                 let mut status = ReturnCode::Ok;
                 while consumed < input.len() && destination.done == 0 {
                     let offered = chunk.min(input.len() - consumed);
-                    stream.next_in = input[consumed..].as_ptr().cast_mut();
-                    stream.avail_in = u32::try_from(offered).map_err(|_| "chunk too large")?;
-                    stream.next_out = scratch.as_mut_ptr();
-                    stream.avail_out = 1;
+                    stream.next_in.write(input[consumed..].as_ptr().cast_mut());
+                    stream
+                        .avail_in
+                        .write(u32::try_from(offered).map_err(|_| "chunk too large")?);
+                    stream.next_out.write(scratch.as_mut_ptr());
+                    stream.avail_out.write(1);
 
                     // SAFETY: both ABI slices are live and bounded by the
                     // exact current per-call avail_in/avail_out counts.
                     status = unsafe { inflate(stream, InflateFlush::NoFlush) };
                     let taken = offered
-                        - usize::try_from(stream.avail_in)
-                            .map_err(|_| "invalid input remainder")?;
+                        - usize::try_from(
+                            // SAFETY: this fixture initialized the cursor field before use.
+                            unsafe { stream.avail_in.assume_init() },
+                        )
+                        .map_err(|_| "invalid input remainder")?;
                     assert!(taken > 0, "gzip header parser stalled at {consumed}");
                     consumed += taken;
                     if matches!(status, ReturnCode::DataError) {
@@ -5337,10 +5417,14 @@ mod tests {
         // Configure I/O before copying, but do not call inflate yet: both states must retain the
         // same caller-owned header destination just as zlib's copied C pointer does.
         let mut source_out = [0u8; 1];
-        source.next_in = input.as_ptr().cast_mut();
-        source.avail_in = u32::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?;
-        source.next_out = source_out.as_mut_ptr();
-        source.avail_out = u32::try_from(source_out.len()).map_err(|_| ReturnCode::StreamError)?;
+        source.next_in.write(input.as_ptr().cast_mut());
+        source
+            .avail_in
+            .write(u32::try_from(input.len()).map_err(|_| ReturnCode::StreamError)?);
+        source.next_out.write(source_out.as_mut_ptr());
+        source
+            .avail_out
+            .write(u32::try_from(source_out.len()).map_err(|_| ReturnCode::StreamError)?);
 
         let mut copied = MaybeUninit::<InflateStream>::uninit();
         assert_eq!(copy(&mut copied, &source), ReturnCode::Ok);
@@ -5348,8 +5432,10 @@ mod tests {
         // owned storage calls Drop even when later assertions or errors fail.
         let mut copied = unsafe { copied.assume_init() };
         let mut copied_out = [0u8; 1];
-        copied.next_out = copied_out.as_mut_ptr();
-        copied.avail_out = u32::try_from(copied_out.len()).map_err(|_| ReturnCode::StreamError)?;
+        copied.next_out.write(copied_out.as_mut_ptr());
+        copied
+            .avail_out
+            .write(u32::try_from(copied_out.len()).map_err(|_| ReturnCode::StreamError)?);
 
         // SAFETY: live input, output and header storage are disjoint for this decoder call.
         let source_ret = unsafe { inflate(&mut source, InflateFlush::NoFlush) };
@@ -5388,21 +5474,31 @@ mod tests {
         let mut next_output = 0usize;
 
         loop {
-            if stream.avail_in == 0 && next_input < compressed.len() {
+            if
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_in.assume_init() } == 0 && next_input < compressed.len() {
                 let len = input_chunk.min(compressed.len() - next_input);
-                stream.next_in = compressed[next_input..].as_ptr().cast_mut();
-                stream.avail_in = u32::try_from(len).map_err(|_| ReturnCode::StreamError)?;
+                stream
+                    .next_in
+                    .write(compressed[next_input..].as_ptr().cast_mut());
+                stream
+                    .avail_in
+                    .write(u32::try_from(len).map_err(|_| ReturnCode::StreamError)?);
                 next_input += len;
             }
 
-            if stream.avail_out == 0 {
+            if
+            // SAFETY: this fixture initialized the cursor field before use.
+            unsafe { stream.avail_out.assume_init() } == 0 {
                 let len = output_chunk.min(output.len() - next_output);
                 assert!(
                     len > 0,
                     "fragmented inflate exhausted its output allocation"
                 );
-                stream.next_out = output[next_output..].as_mut_ptr();
-                stream.avail_out = u32::try_from(len).map_err(|_| ReturnCode::StreamError)?;
+                stream.next_out.write(output[next_output..].as_mut_ptr());
+                stream
+                    .avail_out
+                    .write(u32::try_from(len).map_err(|_| ReturnCode::StreamError)?);
                 next_output += len;
             }
 
