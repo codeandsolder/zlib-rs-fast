@@ -142,8 +142,8 @@ fn allocator_policy_preserves_custom_callbacks() {
         let mut stream = z_stream::default();
         let custom = failing_allocator(&mut calls);
         stream.configure_allocator(custom);
-        // SAFETY: validated custom callbacks, fresh state, live window.
         assert_eq!(
+            // SAFETY: validated custom callbacks, fresh state, live window.
             unsafe { codec.init(&raw mut stream, &mut window) },
             Z_MEM_ERROR
         );
