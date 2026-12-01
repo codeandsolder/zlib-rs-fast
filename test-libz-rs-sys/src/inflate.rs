@@ -5,7 +5,7 @@ use zlib_rs::c_api::{
     Z_DATA_ERROR, Z_ERRNO, Z_NEED_DICT, Z_OK, Z_STREAM_END, Z_STREAM_ERROR, Z_VERSION_ERROR,
 };
 use zlib_rs::deflate::{DeflateConfig, compress_slice};
-use zlib_rs::inflate::{INFLATE_STATE_SIZE, InflateConfig, decompress_slice, set_mode_dict};
+use zlib_rs::inflate::{INFLATE_STATE_SIZE, InflateConfig, decompress_slice};
 use zlib_rs::{InflateFlush, MAX_WBITS, ReturnCode};
 
 use crate::assert_eq_rs_ng;
@@ -735,9 +735,8 @@ fn inf(input: &[u8], what: &str, step: usize, win: i32, len: usize, err: c_int) 
             let ret = unsafe { inflateSetDictionary(&raw mut stream, input.as_ptr(), 1) };
             assert_eq!(ret, Z_DATA_ERROR);
 
-            // SAFETY: this intentional test-only state mutation restores
-            // the dictionary-request state before trying a zero-byte span.
-            unsafe { set_mode_dict(&mut stream) }
+            // A rejected dictionary must preserve the dictionary-request
+            // state, so the correct dictionary can be supplied immediately.
             // SAFETY: zero-length dictionary requires no dereference of out.
             let ret = unsafe { inflateSetDictionary(&raw mut stream, out.as_ptr(), 0) };
             assert_eq!(ret, Z_OK);

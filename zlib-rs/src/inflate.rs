@@ -184,30 +184,6 @@ crate::abi_cursor::assert_stream_layout!(InflateStream<'static>);
 #[doc(hidden)]
 pub const INFLATE_STATE_SIZE: usize = core::mem::size_of::<crate::inflate::State>();
 
-#[cfg(feature = "__internal-test")]
-#[doc(hidden)]
-/// # Safety
-///
-/// The stream must be initialized for inflate, and its state pointer must
-/// refer to a live, exclusively borrowed inflate State allocation.
-pub unsafe fn set_mode_dict(strm: &mut z_stream) {
-    // SAFETY: the caller guarantees an initialized inflate state, exclusively
-    // borrowed through this z_stream for the duration of the assignment.
-    unsafe { (*strm.state.cast::<State>()).mode = Mode::Dict };
-}
-
-#[cfg(feature = "__internal-test")]
-#[doc(hidden)]
-/// # Safety
-///
-/// The pointer must be non-null, aligned, and valid for exclusive access
-/// to a live initialized inflate stream and its state allocation.
-pub unsafe fn set_mode_sync(strm: *mut z_stream) {
-    // SAFETY: the caller guarantees a non-null, exclusive z_stream and its
-    // initialized inflate state, both live for the duration of this call.
-    unsafe { (*(*strm).state.cast::<State>()).mode = Mode::Sync };
-}
-
 impl<'a> InflateStream<'a> {
     #[inline]
     unsafe fn from_stream_mut_kind(strm: *mut z_stream, kind: CodecKind) -> Option<&'a mut Self> {
