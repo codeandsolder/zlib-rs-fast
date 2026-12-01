@@ -1148,6 +1148,75 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_shared_pool_reclaims_real_dense_and_resident_allocations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{DenseBounds, GpuBatch, InputLayout};
+        let (mut backend, _) = super::super::CudaBackend::new(0, true)?;
+        let capacity = LaneCapacity::compression(MIB);
+        let resident_bytes = capacity.bytes()?;
+        // Make both requests fit individually, but not together. Use a
+        // real device with a small deterministic admission ceiling instead
+        // of attempting to exhaust all physical GPU memory.
+        let ceiling = resident_bytes + resident_bytes / 2;
+        let input_len = resident_bytes / (4 * size_of::<u32>());
+        let input = (0..input_len).map(|i| b"abc"[i % 3]).collect::<Vec<_>>();
+        let prepared = super::super::super::prepare_input(
+            0,
+            &input,
+            1,
+            32_506,
+            super::super::super::InputPreparation::ForcedCuda(InputLayout::Aligned),
+        )?;
+        let mut batch = GpuBatch::new(vec![prepared])?;
+        let dense_bounds = DenseBounds::for_batch(&batch)?;
+        let dense_bytes = dense_bounds.bytes()?;
+        assert!(dense_bytes < ceiling && dense_bytes + resident_bytes > ceiling - ceiling / 4);
+        let pool = Arc::new(Pool::new(ceiling, Resource::retire));
+        backend.pool = Arc::clone(&pool);
+        let resident = backend.resident.as_mut().ok_or("resident encoder")?;
+        resident.pool = Arc::clone(&pool);
+        backend.execute(&mut batch)?;
+        assert!(pool.stats().dense_idle);
+        assert_eq!(pool.stats().reserved_bytes, dense_bytes);
+        pool.inspect_idle(|cached| {
+            if let Resource::Dense { workspace, .. } = &cached.resource {
+                assert_eq!(workspace.allocated_bytes(), cached.bytes);
+            }
+            Ok(())
+        })?;
+        let resident = backend.resident.as_deref().ok_or("resident encoder")?;
+        let small_input = b"shared dense and resident pool".repeat(4096);
+        let (encoded, code) = resident.compress(
+            &small_input,
+            crate::compress_bound(small_input.len()),
+            DeflateConfig::new(6),
+            7,
+            ResidentSchedule {
+                window: NonZeroUsize::new(MIB).ok_or("window")?,
+                parallel: false,
+            },
+            32_506,
+        )?;
+        assert_eq!(code, ReturnCode::Ok);
+        let mut decoded = vec![0; small_input.len()];
+        let (decoded, code) =
+            crate::decompress_slice(&mut decoded, &encoded, crate::InflateConfig::default());
+        assert_eq!(code, ReturnCode::Ok);
+        assert_eq!(decoded, small_input);
+        assert!(!pool.stats().dense_idle);
+        assert_eq!(pool.stats().reserved_bytes, resident_bytes);
+        assert_idle_allocation_bounds(resident)?;
+        let expected = batch.tables[0].entries.clone();
+        backend.execute(&mut batch)?;
+        assert!(pool.stats().dense_idle);
+        assert_eq!(pool.stats().reserved_bytes, dense_bytes);
+        assert_eq!(batch.tables[0].entries, expected);
+        assert!(pool.stats().peak_reserved_bytes <= ceiling);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
     fn cuda_resident_admission_reclaims_idle_size_classes() -> Result<(), Box<dyn std::error::Error>>
     {
         let (backend, _) = super::super::CudaBackend::new(0, true)?;

@@ -944,6 +944,53 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_transcode_uses_streaming_when_device_index_exceeds_admission_ceiling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::{Pool, Resource};
+        let (mut backend, _) = super::super::super::CudaBackend::new(0, true)?;
+        let input = b"bounded streaming admission fixture".repeat(16384);
+        let mut source = vec![0; compress_bound(input.len())];
+        let config = DeflateConfig::new(6);
+        let (source, code) = compress_slice(&mut source, &input, config);
+        assert_eq!(code, ReturnCode::Ok);
+        assert!(index::eligible(source));
+        let window = NonZeroUsize::new(super::super::MIB).ok_or("window")?;
+        let streaming = LaneCapacity::transcode(window.get(), 0).bytes()?;
+        let indexed = LaneCapacity::transcode(window.get(), source.len()).bytes()?;
+        assert!(indexed > streaming);
+        let pool = Arc::new(Pool::new(streaming, Resource::retire));
+        backend.pool = Arc::clone(&pool);
+        let resident = backend.resident.as_mut().ok_or("resident encoder")?;
+        resident.pool = Arc::clone(&pool);
+        let result = resident
+            .recompress_zlib(
+                source,
+                GpuTranscodeOptions {
+                    output_limit: compress_bound(input.len()),
+                    decoded_limit: u32::try_from(input.len())?,
+                    minimum_decoded_len: 0,
+                    config,
+                    search_budget: 7,
+                    window,
+                },
+                32_506,
+            )?
+            .ok_or("transcode result")?;
+        assert_eq!(result.code, ReturnCode::Ok);
+        assert!(!result.device_indexed);
+        assert_eq!(result.decoded_len, Some(input.len()));
+        let mut decoded = vec![0; input.len()];
+        let (decoded, code) =
+            decompress_slice(&mut decoded, &result.output, InflateConfig::default());
+        assert_eq!(code, ReturnCode::Ok);
+        assert_eq!(decoded, input);
+        assert_eq!(pool.stats().reserved_bytes, streaming);
+        assert_eq!(pool.stats().peak_reserved_bytes, streaming);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
     #[expect(
         unsafe_code,
         reason = "exercise the actual resolve ABI with a bounded synthetic segment"
