@@ -695,10 +695,9 @@ fn prepare_indexed_input(
     if preparation.allows_local()
         && input_layout == InputLayout::Packed
         && input.len() <= MAX_LOCAL_INPUT_BYTES
+        && let Some(matches) = resolve_bounded(input, &predecessors, search_budget, max_dist)
     {
-        if let Some(matches) = resolve_bounded(input, &predecessors, search_budget, max_dist) {
-            return Ok(PreparedSearch::Local(matches));
-        }
+        return Ok(PreparedSearch::Local(matches));
     }
     let dispatch = dispatch_grid(input_len, max_workgroups)?;
     let repeat_groups = u32::from(cooperative_groups_likely(input, &predecessors));
