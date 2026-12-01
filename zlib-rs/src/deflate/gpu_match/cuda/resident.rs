@@ -374,10 +374,7 @@ impl ResidentPool {
 
     fn acquire(&self, capacity: LaneCapacity) -> Result<Lane<'_>, GpuMatchError> {
         let bytes = capacity.bytes()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+        let mut state = self.state.lock().map_err(GpuMatchError::poisoned)?;
         loop {
             if let Some((index, _)) = state
                 .idle
@@ -431,10 +428,7 @@ impl ResidentPool {
                     });
                 }
             }
-            state = self
-                .ready
-                .wait(state)
-                .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+            state = self.ready.wait(state).map_err(GpuMatchError::poisoned)?;
         }
     }
 
@@ -628,19 +622,13 @@ impl ResidentEncoder {
         g: Geometry,
         limit: usize,
     ) -> Result<WindowOutput, GpuMatchError> {
-        let mut device = self
-            .host_input
-            .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+        let mut device = self.host_input.lock().map_err(GpuMatchError::poisoned)?;
         reserve(&self.stream, &mut device, input.len().next_multiple_of(4))?;
         self.stream
             .memcpy_htod(input, &mut *device)
             .map_err(failure)?;
         let source = DeviceInput::new(&device, 0, g.size)?;
-        let mut b = self
-            .buffers
-            .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+        let mut b = self.buffers.lock().map_err(GpuMatchError::poisoned)?;
         b.prepare(&self.stream, g)?;
         self.submit_window(&mut b, g, source)?;
         let result = self.read_window(&b, g, limit, false);
@@ -1056,15 +1044,9 @@ mod tests {
             Wrapper::Zlib(15),
         )?
         .with_index_tiles(pool.index_tiles);
-        let mut b = encoder
-            .buffers
-            .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+        let mut b = encoder.buffers.lock().map_err(GpuMatchError::poisoned)?;
         b.prepare(&encoder.stream, g)?;
-        let mut device = encoder
-            .host_input
-            .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+        let mut device = encoder.host_input.lock().map_err(GpuMatchError::poisoned)?;
         let mut padded = vec![0x65; 3];
         padded.extend_from_slice(&input);
         reserve(

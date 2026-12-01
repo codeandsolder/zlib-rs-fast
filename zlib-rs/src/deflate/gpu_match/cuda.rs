@@ -169,10 +169,7 @@ impl CudaBackend {
     }
 
     pub(super) fn execute(&self, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
-        let mut workspace = self
-            .workspace
-            .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+        let mut workspace = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
         for dispatch in &batch.dispatches {
             batch.tables[dispatch.input.input_index] =
                 self.search(&mut workspace, &dispatch.input)?;

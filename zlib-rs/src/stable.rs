@@ -392,7 +392,7 @@ impl fmt::Display for DeflateError {
 impl core::error::Error for DeflateError {}
 
 // Translate the native compression operation, not arbitrary public ABI conversions.
-fn deflate_status(value: ReturnCode) -> Result<Status, DeflateError> {
+const fn deflate_status(value: ReturnCode) -> Result<Status, DeflateError> {
     match value {
         ReturnCode::Ok => Ok(Status::Ok),
         ReturnCode::StreamEnd => Ok(Status::StreamEnd),

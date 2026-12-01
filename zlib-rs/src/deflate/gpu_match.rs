@@ -334,6 +334,10 @@ pub enum GpuMatchError {
 }
 
 impl GpuMatchError {
+    fn poisoned<T>(_: std::sync::PoisonError<T>) -> Self {
+        Self::WorkspacePoisoned
+    }
+
     fn caused_by(
         context: &'static str,
         source: impl core::error::Error + Send + Sync + 'static,
@@ -1474,10 +1478,7 @@ impl VulkanBackend {
     }
 
     fn execute(&self, batch: &mut GpuBatch, max_buffer_size: u64) -> Result<(), GpuMatchError> {
-        let mut workspace = self
-            .workspace
-            .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+        let mut workspace = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
         workspace.ensure_batch(&self.device, &batch.layout, max_buffer_size)?;
         workspace.upload(&self.queue, &batch.dispatches);
         self.dispatch_batch(&workspace, &batch.dispatches);

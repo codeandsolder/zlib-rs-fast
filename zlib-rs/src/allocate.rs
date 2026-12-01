@@ -1,4 +1,4 @@
-#[cfg(unix)]
+#[cfg(all(unix, feature = "c-allocator"))]
 use core::ffi::c_int;
 use core::{
     alloc::Layout,
@@ -8,6 +8,7 @@ use core::{
     ptr::NonNull,
 };
 
+#[cfg(feature = "c-allocator")]
 #[expect(
     non_camel_case_types,
     reason = "size_t is the standard C allocator ABI type"
@@ -32,6 +33,7 @@ const _: () = assert!(ALIGN.is_power_of_two());
 const _: () = assert!(ALIGN.is_multiple_of(mem::size_of::<*mut c_void>()));
 
 /// Check the C callback's multiplication without wrapping to an undersized allocation.
+#[cfg(any(test, feature = "rust-allocator", feature = "c-allocator"))]
 fn allocation_size(items: c_uint, size: c_uint) -> Option<usize> {
     usize::try_from(items)
         .ok()?
@@ -41,7 +43,7 @@ fn allocation_size(items: c_uint, size: c_uint) -> Option<usize> {
 /// # Safety
 ///
 /// This function is safe, but must have this type signature to be used elsewhere in the library
-#[cfg(unix)]
+#[cfg(all(unix, feature = "c-allocator"))]
 unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) -> *mut c_void {
     extern "C" {
         fn posix_memalign(memptr: *mut *mut c_void, align: size_t, size: size_t) -> c_int;
@@ -67,7 +69,7 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
 /// # Safety
 ///
 /// This function is safe, but must have this type signature to be used elsewhere in the library
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "c-allocator"))]
 unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) -> *mut c_void {
     let _ = opaque;
 
@@ -91,6 +93,7 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
 /// # Safety
 ///
 /// The `ptr` must be allocated with the allocator that is used internally by `zcfree`
+#[cfg(feature = "c-allocator")]
 unsafe extern "C" fn zfree_c(opaque: *mut c_void, ptr: *mut c_void) {
     extern "C" {
         fn free(p: *mut c_void);
@@ -765,13 +768,16 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "c-allocator", feature = "rust-allocator"))]
     #[test]
     fn test_allocate_zero_size() {
         // Verify that zero-size allocation requests return a null pointer.
         // SAFETY: zero-sized requests are handled explicitly by these C callbacks;
         // no caller memory or opaque state is read or written.
         unsafe {
+            #[cfg(feature = "c-allocator")]
             assert!(zalloc_c(ptr::null_mut(), 1, 0).is_null());
+            #[cfg(feature = "c-allocator")]
             assert!(zalloc_c(ptr::null_mut(), 0, 1).is_null());
             #[cfg(feature = "rust-allocator")]
             assert!(zalloc_rust(ptr::null_mut(), 1, 0).is_null());

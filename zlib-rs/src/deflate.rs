@@ -3030,15 +3030,15 @@ fn gen_codes(tree: &mut [Value], max_code: usize, bl_count: &[u16]) {
         "inconsistent bit counts"
     );
 
-    for n in 0..=max_code {
-        let len = tree[n].len();
+    for entry in &mut tree[..=max_code] {
+        let len = entry.len();
         if len == 0 {
             continue;
         }
 
         /* Now reverse the bits */
         assert!((1..=15).contains(&len), "code length must be 1-15");
-        *tree[n].code_mut() = next_code[len as usize].reverse_bits() >> (16 - len);
+        *entry.code_mut() = next_code[len as usize].reverse_bits() >> (16 - len);
         next_code[len as usize] += 1;
     }
 }

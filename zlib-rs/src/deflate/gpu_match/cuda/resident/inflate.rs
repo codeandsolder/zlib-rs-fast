@@ -208,10 +208,7 @@ impl Decoder {
         limit: u32,
         compression_window: u32,
     ) -> Result<Option<index::DeviceIndex>, GpuMatchError> {
-        let mut w = self
-            .workspace
-            .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+        let mut w = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
         self.indexer
             .prepare(&mut w.index, source, limit, compression_window)
     }
@@ -522,7 +519,7 @@ impl ResidentEncoder {
             .decoder
             .workspace
             .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+            .map_err(GpuMatchError::poisoned)?;
         reserve(
             &self.stream,
             &mut w.raw,
@@ -536,10 +533,7 @@ impl ResidentEncoder {
         self.stream.memset_zeros(&mut w.error).map_err(failure)?;
         let source_window = scan.window();
         let history = (source_window as usize).max(distance as usize - 1);
-        let mut b = self
-            .buffers
-            .lock()
-            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
+        let mut b = self.buffers.lock().map_err(GpuMatchError::poisoned)?;
         let mut start = 0;
         while start < scan.decoded() {
             if output.len() == limit {

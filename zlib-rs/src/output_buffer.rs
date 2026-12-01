@@ -11,7 +11,7 @@ use core::mem::MaybeUninit;
 /// `len()` bytes through `byte_ptr()`, for the lifetime of the mutable borrow.
 /// The span must remain valid while the codec uses it; `discards_tail()` may
 /// be true only if bytes beyond the initialized prefix will never be exposed.
-pub(crate) unsafe trait WritableBytes {
+pub unsafe trait WritableBytes {
     fn byte_ptr(&mut self) -> *mut u8;
     fn len(&self) -> usize;
 
