@@ -48,6 +48,7 @@ jobs:
       validation-tier: routine
       rustflags: ""
       command: |
+        cargo check --locked -p zlib-rs --lib --features gpu,cuda,parallel,near-optimal
         cargo test --locked --workspace --lib --features gz,gpu,cuda,parallel,near-optimal
 
   merge-gate:

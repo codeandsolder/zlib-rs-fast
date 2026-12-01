@@ -81,13 +81,15 @@ unsafe extern "C" fn pull_cb<const CHUNK: usize>(
     desc: *mut c_void,
     buf: *mut *const c_uchar,
 ) -> c_uint {
-    let Some(ctx) = desc.cast::<InputCtx>().as_mut() else {
+    // SAFETY: the test supplies a live, exclusively borrowed InputCtx.
+    let Some(ctx) = (unsafe { desc.cast::<InputCtx>().as_mut() }) else {
         return 0;
     };
 
     if ctx.pos >= ctx.data.len() {
         // No more data
-        *buf = core::ptr::null();
+        // SAFETY: inflateBack supplies a writable pointer slot.
+        unsafe { *buf = core::ptr::null() };
         return 0;
     }
 
@@ -96,7 +98,8 @@ unsafe extern "C" fn pull_cb<const CHUNK: usize>(
     let chunk = Ord::min(CHUNK, remaining);
 
     let ptr = ctx.data[ctx.pos..].as_ptr();
-    *buf = ptr;
+    // SAFETY: inflateBack supplies a writable pointer slot.
+    unsafe { *buf = ptr };
 
     ctx.pos += chunk;
     chunk as c_uint
@@ -107,12 +110,14 @@ unsafe extern "C" fn pull_cb<const CHUNK: usize>(
 /// C signature:
 ///   int out_func(void *desc, unsigned char *buf, unsigned len);
 unsafe extern "C" fn push_cb(desc: *mut c_void, buf: *mut c_uchar, len: c_uint) -> c_int {
-    let Some(ctx) = desc.cast::<OutputCtx>().as_mut() else {
+    // SAFETY: the test supplies a live, exclusively borrowed OutputCtx.
+    let Some(ctx) = (unsafe { desc.cast::<OutputCtx>().as_mut() }) else {
         // Signal error; inflateBack will return Z_BUF_ERROR.
         return 1;
     };
 
-    let slice = core::slice::from_raw_parts(buf as *const u8, len as usize);
+    // SAFETY: inflateBack supplies an initialized readable output chunk for the callback.
+    let slice = unsafe { core::slice::from_raw_parts(buf.cast_const(), len as usize) };
     ctx.buf.extend_from_slice(slice);
 
     // 0 means "ok, continue"

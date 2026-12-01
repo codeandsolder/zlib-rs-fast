@@ -602,7 +602,7 @@ impl<'a> DeflateStream<'a> {
     }
 
     #[must_use = "The counts describe pending compressed output."]
-    #[cfg(any(test, feature = "__internal-api"))]
+    #[cfg(feature = "__internal-api")]
     pub fn pending(&self) -> (usize, u8) {
         (
             self.state.bit_writer.pending.len(),
@@ -612,7 +612,7 @@ impl<'a> DeflateStream<'a> {
 
     /// Last number of used bits when going to a byte boundary.
     #[must_use = "The count is needed to track the bit stream."]
-    #[cfg(any(test, feature = "__internal-api"))]
+    #[cfg(feature = "__internal-api")]
     pub fn bits_used(&self) -> u8 {
         self.state.bit_writer.bits_used
     }
@@ -4489,7 +4489,7 @@ pub fn bound(stream: Option<&DeflateStream>, source_len: usize) -> usize {
 /// Raw caller-buffer handling belongs to the C ABI layer; the compression core exposes only a
 /// checked slice over its initialized window storage.
 #[must_use = "The returned bytes describe the current history."]
-#[cfg(any(test, feature = "__internal-api"))]
+#[cfg(feature = "__internal-api")]
 pub fn dictionary<'stream>(stream: &'stream DeflateStream<'_>) -> &'stream [u8] {
     let state = &*stream.state;
     state

@@ -1,6 +1,8 @@
-use core::ffi::{c_char, c_int};
+#[cfg(feature = "__internal-api")]
+use core::ffi::c_long;
 #[cfg(any(test, feature = "__internal-api"))]
-use core::ffi::{c_long, c_void};
+use core::ffi::c_void;
+use core::ffi::{c_char, c_int};
 use core::mem::MaybeUninit;
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
@@ -260,7 +262,7 @@ impl<'a> InflateStream<'a> {
     /// and remain alive for the returned lifetime. There must be no concurrent
     /// exclusive access to the returned stream view.
     #[must_use = "The returned option indicates whether the stream has the requested state."]
-    #[cfg(any(test, feature = "__internal-api"))]
+    #[cfg(feature = "__internal-api")]
     pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
         // SAFETY: the caller's validity and lifetime contract is passed
         // unchanged to the kind-checking regular-inflate constructor.
@@ -3169,7 +3171,7 @@ impl State<'_> {
 }
 
 #[must_use = "The count describes the current decode table."]
-#[cfg(any(test, feature = "__internal-api"))]
+#[cfg(feature = "__internal-api")]
 pub fn codes_used(stream: &InflateStream) -> usize {
     stream.state.next
 }
@@ -3401,7 +3403,7 @@ pub unsafe fn sync(stream: &mut InflateStream) -> ReturnCode {
   inflate is waiting for these length bytes.
 */
 #[must_use = "The boolean reports whether the decoder is at a synchronization point."]
-#[cfg(any(test, feature = "__internal-api"))]
+#[cfg(feature = "__internal-api")]
 pub fn sync_point(stream: &InflateStream) -> bool {
     matches!(stream.state.mode, Mode::Stored) && stream.state.bit_buffer.bits_in_buffer() == 0
 }
@@ -3445,7 +3447,7 @@ pub fn copy<'a>(
     ReturnCode::Ok
 }
 
-#[cfg(any(test, feature = "__internal-api"))]
+#[cfg(feature = "__internal-api")]
 pub fn undermine(stream: &mut InflateStream, subvert: i32) -> ReturnCode {
     stream.state.flags.update(Flags::SANE, subvert == 0);
 
@@ -3453,7 +3455,7 @@ pub fn undermine(stream: &mut InflateStream, subvert: i32) -> ReturnCode {
 }
 
 /// Configures whether the checksum is calculated and checked.
-#[cfg(any(test, feature = "__internal-api"))]
+#[cfg(feature = "__internal-api")]
 pub fn validate(stream: &mut InflateStream, check: bool) -> ReturnCode {
     if check && stream.state.wrap != 0 {
         stream.state.wrap |= 0b100;
@@ -3465,7 +3467,7 @@ pub fn validate(stream: &mut InflateStream, check: bool) -> ReturnCode {
 }
 
 #[must_use = "The returned mark describes the current inflate position."]
-#[cfg(any(test, feature = "__internal-api"))]
+#[cfg(feature = "__internal-api")]
 pub fn mark(stream: &InflateStream) -> c_long {
     // inflateMark inspects only the initialized state machine. The caller may
     // legitimately detach or replace input/output buffers between inflate calls.

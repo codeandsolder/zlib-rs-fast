@@ -10,6 +10,8 @@ publish.workspace = true
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+dead_code = "deny"
+unused_imports = "deny"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
