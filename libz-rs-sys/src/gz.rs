@@ -3625,12 +3625,14 @@ fn gzrewind_help(state: &mut GzState) -> c_int {
 ///
 /// # Safety
 ///
-/// - The `format`  must be a valid C string
+/// - `file`, if non-null, must be an open, exclusively borrowed gzip handle.
+/// - The `format` must be a valid C string
 /// - The variadic arguments must correspond with the format string in number and type
 #[cfg(feature = "gzprintf")]
 #[cfg_attr(docsrs, doc(cfg(feature = "gzprintf")))]
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(gzprintf))]
 pub unsafe extern "C" fn gzprintf(file: gzFile, format: *const c_char, va: ...) -> c_int {
+    // SAFETY: the live-handle and format/argument preconditions are forwarded unchanged.
     unsafe { gzvprintf(file, format, va) }
 }
 
@@ -3647,7 +3649,8 @@ pub unsafe extern "C" fn gzprintf(file: gzFile, format: *const c_char, va: ...) 
 ///
 /// # Safety
 ///
-/// - The `format`  must be a valid C string
+/// - `file`, if non-null, must be an open, exclusively borrowed gzip handle.
+/// - The `format` must be a valid C string
 /// - The variadic arguments must correspond with the format string in number and type
 #[cfg(feature = "gzprintf")]
 #[cfg_attr(docsrs, doc(cfg(feature = "gzprintf")))]
@@ -3657,61 +3660,6 @@ pub unsafe extern "C" fn gzvprintf(
     format: *const c_char,
     va: core::ffi::VaList,
 ) -> c_int {
-    let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
-        return Z_STREAM_ERROR;
-    };
-
-    // Check that we're writing and that there's no error.
-    if state.mode != GzMode::Write || state.err != Z_OK {
-        return Z_STREAM_ERROR;
-    }
-
-    // Make sure we have some buffer space.
-    if state.input.is_none() && gz_init(state).is_err() {
-        return state.err;
-    }
-
-    // Check for seek request.
-    if state.seek {
-        state.seek = false;
-        if gz_zero_pending(state).is_err() {
-            return state.err;
-        }
-    }
-
-    // Do the printf() into the input buffer, put length in len -- the input
-    // buffer is double-sized just for this function, so there is guaranteed to
-    // be state.size bytes available after the current contents
-    if state.stream.avail_in == 0 {
-        let Ok(input_ptr) = state.input_ptr() else {
-            return state.err;
-        };
-        state.stream.next_in = input_ptr;
-    }
-
-    // The write input allocation is twice `in_size()` specifically for this function,
-    // so at least one full `in_size()` span remains available after the current prefix.
-    let Some(have) = state.owned_write_input_end() else {
-        state.invalid_write_cursor();
-        return Z_STREAM_ERROR;
-    };
-    let Some(input) = state.input.as_ref() else {
-        state.invalid_write_cursor();
-        return Z_STREAM_ERROR;
-    };
-    if have > state.in_size() {
-        state.invalid_write_cursor();
-        return Z_STREAM_ERROR;
-    }
-    // SAFETY: there is one full input-sized block of reserved owned capacity.
-    let next = unsafe { input.as_ptr().add(have) };
-
-    // NOTE: zlib-ng writes a NULL byte to the last position of the input buffer. It must do so
-    // because in some cases it falls back to the `vsprintf` function, which contrary to
-    // `vsnprintf` does not guarantee NULL-termination.
-    //
-    // We do not support using `vsprintf`, and therefore don't need to write or check that byte.
-
     // The libc crate does not expose vsnprintf on all supported targets.
     extern "C" {
         fn vsnprintf(
@@ -3722,35 +3670,100 @@ pub unsafe extern "C" fn gzvprintf(
         ) -> c_int;
     }
 
-    // Safety: as described earlier, there are at least `state.in_size()` bytes available starting at
-    // `next`. We forward `format` and `va`, so the caller is responsible for guarenteeing that
-    // these are valid.
-    let len = unsafe { vsnprintf(next.cast::<c_char>(), state.in_size(), format, va) };
+    // SAFETY: the caller supplies an exclusive live gzip handle or null.
+    let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
+        return Z_STREAM_ERROR;
+    };
 
-    // Check that printf() results fit in buffer.
-    if len == 0 || len as usize >= state.in_size() {
-        return 0;
-    }
-
-    // Validate the signed logical position before publishing formatted data.
-    if state.advance_position(len as usize).is_err() {
+    if state.mode != GzMode::Write || state.err != Z_OK {
         return Z_STREAM_ERROR;
     }
-    state.stream.avail_in += len as u32;
-    if state.stream.avail_in as usize >= state.in_size() {
-        let left = state.stream.avail_in - state.in_size() as u32;
-        state.stream.avail_in = state.in_size() as u32;
+    if state.input.is_none() && gz_init(state).is_err() {
+        return state.err;
+    }
+    if state.seek {
+        state.seek = false;
+        if gz_zero_pending(state).is_err() {
+            return state.err;
+        }
+    }
+
+    if state.stream.avail_in == 0 {
+        let Ok(input_ptr) = state.input_ptr() else {
+            return state.err;
+        };
+        state.stream.next_in = input_ptr;
+    }
+
+    let Some(input) = state.input.as_mut() else {
+        state.invalid_write_cursor();
+        return Z_STREAM_ERROR;
+    };
+    let Some(pending) = input.checked_range(state.stream.next_in, state.stream.avail_in as usize)
+    else {
+        state.invalid_write_cursor();
+        return Z_STREAM_ERROR;
+    };
+    let have = pending.len();
+    let block_size = input.usable();
+    let block_abi = input.usable_abi;
+    if block_size == 0 || block_size > input.capacity - have {
+        state.invalid_write_cursor();
+        return Z_STREAM_ERROR;
+    }
+    // Keep pending input at the beginning of the first owned block. This also
+    // handles a valid advanced cursor without losing its initialized suffix.
+    if pending.start != 0 {
+        input.usable_uninit_mut().copy_within(pending, 0);
+        state.stream.next_in = input.as_ptr();
+    }
+
+    // SAFETY: the checked pending length and spare capacity establish a
+    // block_size-byte writable suffix. The caller guarantees the format and
+    // variadic arguments. vsnprintf writes at most block_size bytes.
+    let len = unsafe {
+        vsnprintf(
+            input.as_ptr().add(have).cast::<c_char>(),
+            block_size,
+            format,
+            va,
+        )
+    };
+    let Ok(written) = usize::try_from(len) else {
+        return 0;
+    };
+    if written == 0 || written >= block_size {
+        return 0;
+    }
+    let Some(written_abi) = checked_gz_abi_len(written) else {
+        state.invalid_write_cursor();
+        return Z_STREAM_ERROR;
+    };
+    let Some(available) = state.stream.avail_in.checked_add(written_abi) else {
+        state.invalid_write_cursor();
+        return Z_STREAM_ERROR;
+    };
+    if state.advance_position(written).is_err() {
+        return Z_STREAM_ERROR;
+    }
+
+    state.stream.avail_in = available;
+    if available >= block_abi {
+        let left = available - block_abi;
+        state.stream.avail_in = block_abi;
         if gz_comp(state, Z_NO_FLUSH).is_err() {
             return state.err;
         }
         let Ok(input_ptr) = state.input_ptr() else {
             return state.err;
         };
-        unsafe { core::ptr::copy(input_ptr.add(state.in_size()), input_ptr, left as usize) };
+        // SAFETY: formatting initialized the pending prefix and the returned
+        // bytes, at most two owned blocks. gz_comp consumed the first block;
+        // the remaining initialized suffix fits in the first block.
+        unsafe { core::ptr::copy(input_ptr.add(block_size), input_ptr, left as usize) };
         state.stream.next_in = input_ptr;
         state.stream.avail_in = left;
     }
-
     len
 }
 
@@ -4893,6 +4906,53 @@ mod tests {
         assert_eq!(state.in_size(), 64);
         assert_eq!(state.input.as_ref().ok_or(())?.capacity, 128);
         assert_eq!(state.output.as_ref().map_or(0, GzBuffer::usable), 64);
+        Ok(())
+    }
+
+    #[cfg(feature = "gzprintf")]
+    #[test]
+    fn formatted_write_validates_pending_cursor_and_position() -> Result<(), ()> {
+        let mut state = GzState::new();
+        state.mode = GzMode::Write;
+        state.direct = true;
+        state.want = 8;
+        state.input = state.allocate_input_buffer();
+        let input = state.input.as_mut().ok_or(())?;
+        input.usable_uninit_mut()[2].write(b'a');
+        input.usable_uninit_mut()[3].write(b'b');
+        // SAFETY: the initialized two-byte suffix is inside the owned block.
+        state.stream.next_in = unsafe { input.as_ptr().add(2) };
+        state.stream.avail_in = 2;
+        state.pos = 2;
+        let handle = core::ptr::from_mut(&mut state).cast();
+
+        // SAFETY: handle refers to the live exclusive state and the format
+        // is a NUL-terminated literal with no variadic arguments.
+        assert_eq!(unsafe { gzprintf(handle, c"cd".as_ptr()) }, 2);
+        assert_eq!(state.pos, 4);
+        assert_eq!(state.stream.avail_in, 4);
+        let input = state.input.as_ref().ok_or(())?;
+        assert_eq!(state.stream.next_in, input.as_ptr().cast_const());
+        // SAFETY: the initialized two-byte suffix was compacted and followed
+        // by the two formatted bytes; the verified pending length is four.
+        let bytes = unsafe { core::slice::from_raw_parts(input.as_ptr(), 4) };
+        assert_eq!(bytes, b"abcd");
+
+        state.pos = i64::MAX - 1;
+        let handle = core::ptr::from_mut(&mut state).cast();
+        // SAFETY: the handle and literal format remain valid; the attempted
+        // position overflow must not publish the two formatted bytes.
+        assert_eq!(unsafe { gzprintf(handle, c"ef".as_ptr()) }, Z_STREAM_ERROR);
+        assert_eq!(state.pos, i64::MAX - 1);
+        assert_eq!(state.stream.avail_in, 4);
+
+        gz_error(&mut state, None);
+        state.stream.next_in = ptr::null();
+        let handle = core::ptr::from_mut(&mut state).cast();
+        // SAFETY: the handle and format are valid. The internal cursor is
+        // deliberately invalid and must be rejected before dereferencing it.
+        assert_eq!(unsafe { gzprintf(handle, c"g".as_ptr()) }, Z_STREAM_ERROR);
+        assert_eq!(state.stream.avail_in, 4);
         Ok(())
     }
 

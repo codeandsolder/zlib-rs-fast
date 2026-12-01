@@ -2682,218 +2682,132 @@ mod gzprintf {
     use super::*;
     use libz_rs_sys::{gzeof, gzprintf};
 
-    macro_rules! cstr {
-        ($str:literal) => {
-            CStr::from_ptr(concat!($str, "\0").as_ptr().cast::<c_char>())
-        };
-    }
-
-    macro_rules! gz_error {
-        ($fmt:literal, $err:expr) => {
-            panic!($fmt, CStr::from_ptr($err).to_str().unwrap());
-        };
-    }
-
     #[test]
-    fn test_gzio() {
-        let temp_dir_path = temp_base();
-        let temp_dir = tempfile::TempDir::new_in(temp_dir_path).unwrap();
-        let temp_path = temp_dir.path();
+    fn test_gzio() -> Result<(), ()> {
+        let temp_dir = tempfile::TempDir::new_in(temp_base()).map_err(|_| ())?;
+        let fname = CString::new(path(temp_dir.path(), "test_gzio.gz")).map_err(|_| ())?;
+        let hello = c"hello, hello!";
+        let expected = hello.to_bytes_with_nul();
+        let mut uncompr = [0u8; 64];
 
-        let path = CString::from_vec_with_nul(path(temp_path, "test_gzio.gz\0").into()).unwrap();
-        let fname = &path;
-        let mut uncompr = vec![0i8; 10000 * size_of::<i32>()];
-
-        test_gzio_help(fname, &mut uncompr);
-    }
-
-    fn test_gzio_help(fname: &CStr, uncompr: &mut [i8]) {
+        // SAFETY: all handles are exclusively owned and checked after opening,
+        // C strings remain live through calls, and all successful reads/writes
+        // use the actual buffer lengths. Variadic %s receives a live C string.
         unsafe {
-            let hello = cstr!("hello, hello!");
-
-            let mut err: i32 = 0;
-            let len: usize = hello.to_bytes_with_nul().len();
-            let pos: i64;
-
-            /* Write gz file with test data */
-            let mut file = gzopen(fname.as_ptr(), cstr!("wb").as_ptr());
-            if file.is_null() {
-                panic!("gzopen error");
-            }
-
-            /* Write hello, hello! using gzputs and gzprintf */
-            gzputc(file, b'h' as i32);
-            if gzputs(file, cstr!("ello").as_ptr()) != 4 {
-                gz_error!("gzputs err: {}", gzerror(file, &raw mut err));
-            }
-            if gzprintf(file, cstr!(", %s!").as_ptr(), cstr!("hello").as_ptr()) != 8 {
-                gz_error!("gzprintf err: {}", gzerror(file, &raw mut err));
-            }
-            /* Write string null-teriminator using gzseek */
-            if gzseek(file, 1, libc::SEEK_CUR) < 0 {
-                panic!("gzseek error, gztell={}", gztell(file));
-            }
-            /* Write hello, hello! using gzfwrite using best compression level */
-            if gzsetparams(file, Z_BEST_COMPRESSION, Z_DEFAULT_STRATEGY) != Z_OK {
-                gz_error!("gzsetparams err: {}", gzerror(file, &raw mut err));
-            }
-            if gzfwrite(hello.as_ptr().cast(), len, 1, file) == 0 {
-                gz_error!("gzfwrite err: {}", gzerror(file, &raw mut err));
-            }
-            /* Flush compressed bytes to file */
-            if gzflush(file, Z_SYNC_FLUSH) != Z_OK {
-                gz_error!("gzflush err: {}", gzerror(file, &raw mut err));
-            }
-            let compr_len = gzoffset(file);
-            if compr_len <= 0 {
-                gz_error!("gzoffset err: {}", gzerror(file, &raw mut err));
-            }
-            gzclose(file);
-
-            /* Open gz file we previously wrote */
-            file = gzopen(fname.as_ptr(), cstr!("rb").as_ptr());
-            if file.is_null() {
-                gz_error!("gzopen error: {}", gzerror(file, &raw mut err));
-            }
-
-            /* Read uncompressed data - hello, hello! string twice */
-            libc::strcpy(uncompr.as_mut_ptr(), cstr!("garbages").as_ptr());
-            if gzread(
-                file,
-                uncompr.as_mut_ptr().cast(),
-                checked_test_len(uncompr.len()),
-            ) as usize
-                != (len + len)
-            {
-                gz_error!("gzread err: {}", gzerror(file, &raw mut err));
-            }
-            if libc::strcmp(uncompr.as_ptr(), hello.as_ptr()) != 0 {
-                panic!(
-                    "bad gzread: {}",
-                    CStr::from_ptr(uncompr.as_ptr()).to_str().unwrap()
-                );
-            } else {
-                println!(
-                    "gzread(): {}",
-                    CStr::from_ptr(uncompr.as_ptr()).to_str().unwrap()
-                );
-            }
-            /* Check position at the end of the gz file */
-            if gzeof(file) != 1 {
-                panic!("gzeof err: not reporting end of stream");
-            }
-
-            /* Seek backwards mid-string and check char reading with gzgetc and gzungetc */
-            pos = gzseek(file, -22, libc::SEEK_CUR);
-            if pos != 6 || gztell(file) != pos {
-                panic!("gzseek error, pos={}, gztell={}", pos, gztell(file));
-            }
-            if gzgetc(file) != i32::from(b' ') {
-                panic!("gzgetc error");
-            }
-            if gzungetc(i32::from(b' '), file) != i32::from(b' ') {
-                panic!("gzungetc error");
-            }
-            /* Read first hello, hello! string with gzgets */
-            libc::strcpy(uncompr.as_mut_ptr(), cstr!("garbages").as_ptr());
-            gzgets(file, uncompr.as_mut_ptr(), checked_test_len(uncompr.len()));
-            if libc::strlen(uncompr.as_mut_ptr()) != 7
-            /* " hello!" */
-            {
-                gz_error!("gzgets err after gzseek: {}", gzerror(file, &raw mut err));
-            }
-            if libc::strcmp(uncompr.as_mut_ptr(), hello.as_ptr().add(6)) != 0 {
-                panic!("bad gzgets after gzseek");
-            } else {
-                println!(
-                    "gzgets() after gzseek: {}",
-                    CStr::from_ptr(uncompr.as_ptr()).to_str().unwrap()
-                );
-            }
-            /* Seek to second hello, hello! string */
-            let pos = gzseek(file, 14, libc::SEEK_SET);
-            if pos != 14 || gztell(file) != pos {
-                panic!("gzseek error, pos={}, gztell={}", pos, gztell(file));
-            }
-            /* Check position not at end of file */
-            if gzeof(file) != 0 {
-                panic!("gzeof err: reporting end of stream");
-            }
-            /* Read first hello, hello! string with gzfread */
-            libc::strcpy(uncompr.as_mut_ptr(), cstr!("garbages").as_ptr());
-            let read = gzfread(
-                uncompr.as_mut_ptr().cast(),
-                checked_test_len(uncompr.len()),
-                1,
-                file,
+            let file = gzopen(fname.as_ptr(), c"wb".as_ptr());
+            assert!(!file.is_null());
+            assert_eq!(gzputc(file, i32::from(b'h')), i32::from(b'h'));
+            assert_eq!(gzputs(file, c"ello".as_ptr()), 4);
+            assert_eq!(gzprintf(file, c", %s!".as_ptr(), c"hello".as_ptr()), 8);
+            assert_eq!(gzseek(file, 1, libc::SEEK_CUR), 14);
+            assert_eq!(
+                gzsetparams(file, Z_BEST_COMPRESSION, Z_DEFAULT_STRATEGY),
+                Z_OK
             );
-            if libc::strcmp(uncompr.as_mut_ptr(), hello.as_ptr()) != 0 {
-                panic!("bad gzgets");
-            } else {
-                println!(
-                    "gzgets(): {}",
-                    CStr::from_ptr(uncompr.as_ptr()).to_str().unwrap()
-                );
-            }
-            let pos = gzoffset(file);
-            if pos < 0 || pos != (compr_len + 10) {
-                panic!("gzoffset err: wrong offset at end");
-            }
-            /* Trigger an error and clear it with gzclearerr */
-            gzfread(uncompr.as_mut_ptr().cast(), usize::MAX, usize::MAX, file);
+            assert_eq!(gzfwrite(hello.as_ptr().cast(), expected.len(), 1, file), 1);
+            assert_eq!(gzflush(file, Z_SYNC_FLUSH), Z_OK);
+            let compr_len = gzoffset(file);
+            assert!(compr_len > 0);
+            assert_eq!(gzclose(file), Z_OK);
+
+            let file = gzopen(fname.as_ptr(), c"rb".as_ptr());
+            assert!(!file.is_null());
+            assert_eq!(
+                gzread(
+                    file,
+                    uncompr.as_mut_ptr().cast(),
+                    checked_test_len(uncompr.len())
+                ),
+                checked_test_len(expected.len() * 2)
+            );
+            assert_eq!(&uncompr[..expected.len()], expected);
+            assert_eq!(&uncompr[expected.len()..2 * expected.len()], expected);
+            assert_eq!(gzeof(file), 1);
+
+            assert_eq!(gzseek(file, -22, libc::SEEK_CUR), 6);
+            assert_eq!(gztell(file), 6);
+            assert_eq!(gzgetc(file), i32::from(b' '));
+            assert_eq!(gzungetc(i32::from(b' '), file), i32::from(b' '));
+            uncompr.fill(0x5a);
+            assert_eq!(
+                gzgets(
+                    file,
+                    uncompr.as_mut_ptr().cast(),
+                    checked_test_len(uncompr.len())
+                ),
+                uncompr.as_mut_ptr().cast()
+            );
+            assert_eq!(&uncompr[..expected.len() - 6], &expected[6..]);
+
+            assert_eq!(gzseek(file, 14, libc::SEEK_SET), 14);
+            assert_eq!(gztell(file), 14);
+            assert_eq!(gzeof(file), 0);
+            uncompr.fill(0x5a);
+            assert_eq!(
+                gzfread(uncompr.as_mut_ptr().cast(), uncompr.len(), 1, file),
+                0
+            );
+            assert_eq!(&uncompr[..expected.len()], expected);
+            assert_eq!(gzoffset(file), compr_len + 10);
+
+            // The deliberately overflowing item geometry is rejected before
+            // accessing caller storage, exercising error reporting/clearing.
+            assert_eq!(
+                gzfread(uncompr.as_mut_ptr().cast(), usize::MAX, usize::MAX, file),
+                0
+            );
+            let mut err = Z_OK;
             gzerror(file, &raw mut err);
-            if err == 0 {
-                panic!("gzerror err: no error returned");
-            }
+            assert_ne!(err, Z_OK);
             gzclearerr(file);
             gzerror(file, &raw mut err);
-            if err != 0 {
-                panic!("gzclearerr err: not zero {}", err);
-            }
+            assert_eq!(err, Z_OK);
 
-            gzclose(file);
-
-            if gzclose(core::ptr::null_mut()) != Z_STREAM_ERROR {
-                panic!("gzclose unexpected return when handle null");
-            }
-
-            let _ = read;
+            assert_eq!(gzclose(file), Z_OK);
+            assert_eq!(gzclose(ptr::null_mut()), Z_STREAM_ERROR);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_gzprintf_buffer_too_large() {
-        let _ = crate::assert_eq_rs_ng!({
-            // Use a small buffer so we can hit the limit easily.
-            let temp_dir = tempfile::TempDir::new_in(temp_base()).unwrap();
-            let path = path(temp_dir.path(), "gzprintf-too-large.gz");
-            let file = unsafe {
-                gzopen(
-                    CString::new(path.as_str()).unwrap().as_ptr(),
-                    CString::new("w").unwrap().as_ptr(),
-                )
-            };
-            assert!(!file.is_null());
+    fn test_gzprintf_buffer_too_large() -> Result<(), ()> {
+        for mode in [c"wb", c"wbT"] {
+            let decoded = crate::assert_eq_rs_ng!({
+                let temp_dir = tempfile::TempDir::new_in(temp_base()).map_err(|_| ())?;
+                let path =
+                    CString::new(path(temp_dir.path(), "gzprintf-too-large.gz")).map_err(|_| ())?;
+                // SAFETY: each opened handle is exclusive, checked and closed
+                // exactly once. C string formats have no variadic arguments;
+                // the read buffer is sized to the supplied count.
+                unsafe {
+                    let file = gzopen(path.as_ptr(), mode.as_ptr());
+                    assert!(!file.is_null());
+                    assert_eq!(gzbuffer(file, 16), 0);
+                    assert_eq!(gzprintf(file, c"1234567890abcdef".as_ptr()), 0);
+                    assert_eq!(gztell(file), 0);
+                    assert_eq!(gzprintf(file, c"1234567890abcde".as_ptr()), 15);
+                    assert_eq!(gzprintf(file, c"XYZ".as_ptr()), 3);
+                    assert_eq!(gzprintf(file, c"".as_ptr()), 0);
+                    assert_eq!(gztell(file), 18);
+                    assert_eq!(gzclose(file), Z_OK);
 
-            // Make the buffer just 16 bytes.
-            assert_eq!(unsafe { gzbuffer(file, 16) }, 0);
-
-            // This input does not fit, and hence gzprintf returns 0.
-            let too_large = CString::new("1234567890abcdef").unwrap();
-            assert_eq!(too_large.as_bytes().len(), 16);
-            let written = unsafe { gzprintf(file, too_large.as_ptr()) };
-            assert_eq!(written, 0);
-
-            // Now write something that does fit (15 bytes).
-            let fits = CString::new("1234567890abcde").unwrap();
-            assert_eq!(fits.as_bytes().len(), 15);
-
-            let written_ok = unsafe { gzprintf(file, fits.as_ptr()) };
-            assert_eq!(written_ok, 15);
-
-            assert_eq!(unsafe { gzclose(file) }, Z_OK);
-
-            std::fs::read(path).unwrap()
-        });
+                    let file = gzopen(path.as_ptr(), c"rb".as_ptr());
+                    assert!(!file.is_null());
+                    let mut output = [0u8; 32];
+                    assert_eq!(
+                        gzread(
+                            file,
+                            output.as_mut_ptr().cast(),
+                            checked_test_len(output.len())
+                        ),
+                        18
+                    );
+                    assert_eq!(gzclose(file), Z_OK);
+                    output
+                }
+            });
+            assert_eq!(&decoded[..18], b"1234567890abcdeXYZ");
+        }
+        Ok(())
     }
 }
