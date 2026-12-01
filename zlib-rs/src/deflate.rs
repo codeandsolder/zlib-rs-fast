@@ -246,20 +246,16 @@ impl StreamChecksum {
 /// Only the fields used for compression need to be initialized. Keep the
 /// raw handle so unused fields are never read and copies share the registration.
 #[derive(Clone, Copy)]
-struct GzipHeaderRef<'a> {
+struct GzipHeaderRef {
     ptr: NonNull<gz_header>,
-    _lifetime: PhantomData<&'a gz_header>,
 }
 
-impl<'a> GzipHeaderRef<'a> {
+impl GzipHeaderRef {
     /// # Safety
     /// The caller guarantees the complete `set_header` contract for the
     /// lifetime of this registration and any copies.
     const unsafe fn new(head: NonNull<gz_header>) -> Self {
-        Self {
-            ptr: head,
-            _lifetime: PhantomData,
-        }
+        Self { ptr: head }
     }
 
     const fn flags(self) -> u8 {
@@ -296,7 +292,7 @@ impl<'a> GzipHeaderRef<'a> {
         unsafe { (*self.ptr.as_ptr()).hcrc != 0 }
     }
 
-    const fn extra(&self) -> Option<&[u8]> {
+    const fn encoded_extra(&self) -> Option<&[u8]> {
         let head = self.ptr.as_ptr();
         // SAFETY: the extra pointer is initialized even when the length is not.
         let extra = unsafe { (*head).extra };
@@ -304,12 +300,11 @@ impl<'a> GzipHeaderRef<'a> {
             return None;
         }
         // SAFETY: a non-null extra requires an initialized length and readable span.
-        Some(unsafe { core::slice::from_raw_parts(extra, (*head).extra_len as usize) })
-    }
-
-    fn encoded_extra(&self) -> Option<&[u8]> {
-        self.extra()
-            .map(|extra| &extra[..usize::from(gzip_extra_wire_len(extra.len()))])
+        // Construct only the actual RFC 1952 wire prefix, never an oversized Rust slice.
+        unsafe {
+            let length = usize::from(gzip_extra_wire_len((*head).extra_len as usize));
+            Some(core::slice::from_raw_parts(extra, length))
+        }
     }
 
     const fn name(&self) -> Option<&CStr> {
@@ -2008,7 +2003,7 @@ pub struct State<'a> {
 
     /// Caller-owned gzip header. zlib permits `deflateCopy()` to duplicate this pointer, so this
     /// must not be represented as a long-lived Rust `&mut` reference.
-    gzhead: Option<GzipHeaderRef<'a>>,
+    gzhead: Option<GzipHeaderRef>,
     gzindex: usize,
 
     /// Medium's speculative next match must survive an output-blocking return. Keeping it here
@@ -4343,7 +4338,7 @@ impl Heap {
 ///     - `head.extra` is `NULL` or is readable for at least `head.extra_len` bytes
 ///     - `head.name` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
 ///     - `head.comment` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
-pub unsafe fn set_header<'a>(stream: &mut DeflateStream<'a>, head: *mut gz_header) -> ReturnCode {
+pub unsafe fn set_header(stream: &mut DeflateStream<'_>, head: *mut gz_header) -> ReturnCode {
     if stream.state.wrap == 2 {
         stream.state.gzhead = NonNull::new(head).map(|head| {
             // SAFETY: this function's contract establishes all invariants required by the view.

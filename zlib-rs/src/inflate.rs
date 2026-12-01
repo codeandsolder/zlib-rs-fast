@@ -615,22 +615,22 @@ impl GzipHeaderOutput {
         Self(head)
     }
 
-    fn set_done(&mut self, done: i32) {
+    fn set_done(self, done: i32) {
         // SAFETY: done is writable output storage, even before initialization.
         unsafe { (&raw mut (*self.0.as_ptr()).done).write(done) };
     }
 
-    fn set_text(&mut self, text: i32) {
+    fn set_text(self, text: i32) {
         // SAFETY: text is writable output storage.
         unsafe { (&raw mut (*self.0.as_ptr()).text).write(text) };
     }
 
-    fn set_time(&mut self, time: z_size) {
+    fn set_time(self, time: z_size) {
         // SAFETY: time is writable output storage.
         unsafe { (&raw mut (*self.0.as_ptr()).time).write(time) };
     }
 
-    fn set_os(&mut self, xflags: i32, os: i32) {
+    fn set_os(self, xflags: i32, os: i32) {
         // SAFETY: both fields are writable output storage.
         unsafe {
             let head = self.0.as_ptr();
@@ -639,27 +639,27 @@ impl GzipHeaderOutput {
         }
     }
 
-    fn set_extra_len(&mut self, len: u16) {
+    fn set_extra_len(self, len: u16) {
         // SAFETY: extra_len is writable output storage.
         unsafe { (&raw mut (*self.0.as_ptr()).extra_len).write(u32::from(len)) };
     }
 
-    fn clear_extra(&mut self) {
+    fn clear_extra(self) {
         // SAFETY: the caller permits clearing absent metadata pointers.
         unsafe { (&raw mut (*self.0.as_ptr()).extra).write(core::ptr::null_mut()) };
     }
 
-    fn clear_name(&mut self) {
+    fn clear_name(self) {
         // SAFETY: the caller permits clearing absent metadata pointers.
         unsafe { (&raw mut (*self.0.as_ptr()).name).write(core::ptr::null_mut()) };
     }
 
-    fn clear_comment(&mut self) {
+    fn clear_comment(self) {
         // SAFETY: the caller permits clearing absent metadata pointers.
         unsafe { (&raw mut (*self.0.as_ptr()).comment).write(core::ptr::null_mut()) };
     }
 
-    fn finish(&mut self, hcrc: i32) {
+    fn finish(self, hcrc: i32) {
         // SAFETY: hcrc and done are writable output storage.
         unsafe {
             let head = self.0.as_ptr();
@@ -690,7 +690,7 @@ impl GzipHeaderOutput {
     }
 
     fn write_extra(
-        &mut self,
+        self,
         declared: u16,
         remaining_before: usize,
         bytes: &[u8],
@@ -712,7 +712,7 @@ impl GzipHeaderOutput {
         Ok(())
     }
 
-    fn write_string(&mut self, field: GzipStringField, offset: usize, bytes: &[u8]) -> usize {
+    fn write_string(self, field: GzipStringField, offset: usize, bytes: &[u8]) -> usize {
         let head = self.0.as_ptr();
         // SAFETY: both metadata pointers are required initialized inputs.
         let ptr = unsafe {
@@ -752,7 +752,7 @@ fn consume_gzip_header_string(
     let count = terminator.map_or(available.len(), |position| position + 1);
     let bytes = &available[..count];
 
-    if let Some(mut header) = header {
+    if let Some(header) = header {
         *stored += header.write_string(field, *stored, bytes);
     }
     if update_crc {
@@ -1753,7 +1753,7 @@ impl State<'_> {
             return Ok(Mode::Flags);
         }
 
-        if let Some(mut header) = self.head {
+        if let Some(header) = self.head {
             header.set_done(-1);
         }
 
@@ -1799,7 +1799,7 @@ impl State<'_> {
             return Err(self.invalid_header("unknown header flags set\0"));
         }
 
-        if let Some(mut head) = self.head {
+        if let Some(head) = self.head {
             head.set_text(i32::from(bytes[1] & 1));
         }
         if self.gzip_flags & 0x0200 != 0 && self.wrap & 4 != 0 {
@@ -1812,7 +1812,7 @@ impl State<'_> {
     fn decode_gzip_time(&mut self, bit_reader: &mut BitReader<'_>) -> Result<Mode, DispatchExit> {
         need_bits_for_mode(bit_reader, 32, Mode::Time)?;
         let timestamp = bit_reader.bits_u32(32);
-        if let Some(mut head) = self.head {
+        if let Some(head) = self.head {
             head.set_time(z_size::from(timestamp));
         }
         if self.gzip_flags & 0x0200 != 0 && self.wrap & 4 != 0 {
@@ -1825,7 +1825,7 @@ impl State<'_> {
     fn decode_gzip_os(&mut self, bit_reader: &mut BitReader<'_>) -> Result<Mode, DispatchExit> {
         need_bits_for_mode(bit_reader, 16, Mode::Os)?;
         let bytes = bit_reader.bits_u16(16).to_le_bytes();
-        if let Some(mut head) = self.head {
+        if let Some(head) = self.head {
             head.set_os(i32::from(bytes[0]), i32::from(bytes[1]));
         }
         if self.gzip_flags & 0x0200 != 0 && self.wrap & 4 != 0 {
@@ -1844,14 +1844,14 @@ impl State<'_> {
             let extra_len = reader.bits_u16(16);
             self.gzip_extra_len = extra_len;
             self.length = usize::from(extra_len);
-            if let Some(mut head) = self.head {
+            if let Some(head) = self.head {
                 head.set_extra_len(extra_len);
             }
             if self.gzip_flags & 0x0200 != 0 && self.wrap & 4 != 0 {
                 self.checksum = crc32(self.checksum, &extra_len.to_le_bytes());
             }
             reader.init_bits();
-        } else if let Some(mut head) = self.head {
+        } else if let Some(head) = self.head {
             head.clear_extra();
         }
         Ok(Mode::Extra)
@@ -1867,7 +1867,7 @@ impl State<'_> {
             let available = self.length.min(reader.bytes_remaining());
             if available > 0 {
                 let bytes = &reader.as_slice()[..available];
-                if let Some(mut head) = self.head {
+                if let Some(head) = self.head {
                     head.write_extra(self.gzip_extra_len, self.length, bytes)
                         .map_err(|code| DispatchExit {
                             mode: Mode::Extra,
@@ -1910,7 +1910,7 @@ impl State<'_> {
             ) {
                 return None;
             }
-        } else if let Some(mut head) = self.head {
+        } else if let Some(head) = self.head {
             match field {
                 GzipStringField::Name => head.clear_name(),
                 GzipStringField::Comment => head.clear_comment(),
@@ -1933,7 +1933,7 @@ impl State<'_> {
             reader.init_bits();
         }
 
-        if let Some(mut head) = self.head {
+        if let Some(head) = self.head {
             head.finish((self.gzip_flags >> 9) & 1);
         }
 
@@ -3537,7 +3537,7 @@ pub unsafe fn get_header(stream: &mut InflateStream<'_>, head: *mut gz_header) -
 
     stream.state.head = NonNull::new(head).map(|head| {
         // SAFETY: this function's contract establishes the header and nested-buffer invariants.
-        let mut output = unsafe { GzipHeaderOutput::new(head) };
+        let output = unsafe { GzipHeaderOutput::new(head) };
         output.set_done(0);
         output
     });
@@ -4317,7 +4317,7 @@ mod tests {
 
         // SAFETY: every nested pointer refers to its independent, uniquely
         // writable stack buffer, with capacities no larger than those buffers.
-        let mut destination = unsafe { GzipHeaderOutput::new(NonNull::from(&mut header)) };
+        let destination = unsafe { GzipHeaderOutput::new(NonNull::from(&mut header)) };
         assert_eq!(destination.write_extra(8, 8, b"abc"), Ok(()));
         assert_eq!(destination.write_extra(8, 5, b"defgh"), Ok(()));
         // Invalid fragment ordering and overlong fragments must leave the
