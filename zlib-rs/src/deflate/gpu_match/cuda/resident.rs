@@ -1,6 +1,6 @@
 //! Whole GPU-resident DEFLATE windows. The only host-device payloads are
 //! decoded input, compact compressed output and four metadata words.
-use super::{allocation_capacity, failure, reserve};
+use super::{Retirement, allocation_capacity, failure, reserve, retire_workspace};
 use crate::{
     DeflateConfig, ReturnCode,
     deflate::gpu_match::{GpuMatchError, MAX_MATCH, ResidentSchedule, WORKGROUP_SIZE},
@@ -292,7 +292,7 @@ struct LaneState<T> {
     reserved: usize,
     peak_reserved: usize,
     peak_active: usize,
-    retirement_error: Option<Arc<GpuMatchError>>,
+    retirement: Retirement,
 }
 
 impl<T> Default for LaneState<T> {
@@ -303,30 +303,12 @@ impl<T> Default for LaneState<T> {
             reserved: 0,
             peak_reserved: 0,
             peak_active: 0,
-            retirement_error: None,
+            retirement: Retirement::default(),
         }
     }
 }
 
 impl<T> LaneState<T> {
-    fn check_retirement(&self) -> Result<(), GpuMatchError> {
-        if let Some(error) = &self.retirement_error {
-            return Err(GpuMatchError::caused_by(
-                "CUDA workspace retirement failed",
-                Arc::clone(error),
-            ));
-        }
-        Ok(())
-    }
-
-    fn record_retirement(&mut self, result: Result<(), GpuMatchError>) {
-        if let Err(error) = result
-            && self.retirement_error.is_none()
-        {
-            self.retirement_error = Some(Arc::new(error));
-        }
-    }
-
     fn retire(
         &mut self,
         cached: CachedLane<T>,
@@ -338,7 +320,7 @@ impl<T> LaneState<T> {
         }
         // If asynchronous frees could not be confirmed, keep the reservation
         // and stop admissions rather than reporting memory as available.
-        self.record_retirement(result);
+        self.retirement.record(result);
     }
 
     fn release(
@@ -348,7 +330,7 @@ impl<T> LaneState<T> {
         retire: impl FnOnce(T) -> Result<(), GpuMatchError>,
     ) {
         self.active -= 1;
-        if reusable && self.retirement_error.is_none() {
+        if reusable && self.retirement.is_healthy() {
             self.idle.push(cached);
         } else {
             self.retire(cached, retire);
@@ -481,7 +463,7 @@ impl ResidentPool {
         let bytes = capacity.bytes()?;
         let mut state = self.state.lock().map_err(GpuMatchError::poisoned)?;
         loop {
-            state.check_retirement()?;
+            state.retirement.check()?;
             if let Some((index, _)) = state
                 .idle
                 .iter()
@@ -517,7 +499,7 @@ impl ResidentPool {
                     let lane = state.idle.swap_remove(index);
                     state.retire(lane, ResidentEncoder::retire);
                     self.ready.notify_all();
-                    state.check_retirement()?;
+                    state.retirement.check()?;
                 }
                 // Permit one oversized request on small devices, preserving
                 // the existing single-lane behavior instead of waiting forever.
@@ -554,12 +536,12 @@ impl ResidentPool {
             Err(error) => {
                 // A failed constructor may already have enqueued allocations
                 // and their corresponding destructor frees on this stream.
-                let cleanup = stream.synchronize().map_err(failure);
+                let cleanup = retire_workspace(&stream, ());
                 if cleanup.is_err() {
                     state.reserved += bytes;
                     state.peak_reserved = state.peak_reserved.max(state.reserved);
                 }
-                state.record_retirement(cleanup);
+                state.retirement.record(cleanup);
                 self.ready.notify_all();
                 Err(error)
             }
@@ -625,12 +607,7 @@ impl ResidentEncoder {
     /// reservation. cudarc may enqueue frees rather than perform them inline.
     fn retire(self: Box<Self>) -> Result<(), GpuMatchError> {
         let stream = Arc::clone(&self.stream);
-        // Retirement can run on a different worker than the last operation.
-        let deferred = stream.context().check_err().map_err(failure);
-        let bind = stream.context().bind_to_thread().map_err(failure);
-        drop(self);
-        let completion = stream.synchronize().map_err(failure);
-        deferred.and(bind).and(completion)
+        retire_workspace(&stream, self)
     }
 
     pub(super) fn new(
@@ -1202,7 +1179,7 @@ mod tests {
             .ok_or_else(|| GpuMatchError::Message("missing reusable test workspace".into()))?;
         current.retire(idle, retire_test_workspace);
         assert_eq!(current.reserved, 0);
-        current.check_retirement()?;
+        current.retirement.check()?;
         drop(current);
         assert_eq!(retired.load(Ordering::Relaxed), 3);
         Ok(())
@@ -1221,7 +1198,8 @@ mod tests {
             state
                 .lock()
                 .map_err(GpuMatchError::poisoned)?
-                .check_retirement()
+                .retirement
+                .check()
                 .is_err()
         );
         pending.run(|_| Ok(()))?;
@@ -1230,7 +1208,7 @@ mod tests {
             (current.active, current.idle.len(), current.reserved),
             (0, 0, 123)
         );
-        let Err(error) = current.check_retirement() else {
+        let Err(error) = current.retirement.check() else {
             return Err(GpuMatchError::Message("retirement failure was lost".into()));
         };
         drop(current);
