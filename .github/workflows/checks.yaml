@@ -37,12 +37,12 @@ jobs:
       rustflags: ""
       command: |
         cargo fmt --all --check
-        cargo test --locked --workspace --lib --features gz
+        cargo test --locked --workspace --lib --features gzprintf
         cargo test --locked -p flate2 --tests
         cargo test --locked -p zlib-rs --features __internal-api --doc
         cargo check --locked -p zlib-rs --no-default-features --features rust-allocator,__internal-api
         cargo test --locked --manifest-path tests/flate2-compat/Cargo.toml
-        cargo check --locked --workspace --all-targets --features gz
+        cargo check --locked --workspace --all-targets --features gzprintf
         bash .github/scripts/test-wasm-codec.sh
 
   miri-focused:
@@ -78,7 +78,7 @@ jobs:
       CC_wasm32_wasip1: /tmp/wasi-sdk-24.0-x86_64-linux/bin/clang
       CXX_wasm32_wasip1: /tmp/wasi-sdk-24.0-x86_64-linux/bin/clang++
       AR_wasm32_wasip1: /tmp/wasi-sdk-24.0-x86_64-linux/bin/llvm-ar
-      CARGO_TARGET_WASM32_WASIP1_RUNNER: "wasmtime --dir ${{ github.workspace }}/test-libz-rs-sys --dir /tmp/"
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: "wasmtime --dir . --dir /tmp/"
       CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: "-Ctarget-feature=+simd128"
       BINDGEN_EXTRA_CLANG_ARGS_wasm32_wasip1: "--sysroot=/tmp/wasi-sdk-24.0-x86_64-linux/share/wasi-sysroot"
       RUSTFLAGS: ${{ matrix.sanitizer == true && '-Zsanitizer=address' || '' }}

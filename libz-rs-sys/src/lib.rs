@@ -1,4 +1,3 @@
-#![cfg_attr(feature = "gzprintf", feature(c_variadic))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![expect(
