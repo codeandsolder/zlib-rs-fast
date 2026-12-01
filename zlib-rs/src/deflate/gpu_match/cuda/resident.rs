@@ -1,6 +1,6 @@
 //! Whole GPU-resident DEFLATE windows. The only host-device payloads are
 //! decoded input, compact compressed output and four metadata words.
-use super::{Retirement, allocation_capacity, failure, reserve, retire_workspace};
+use super::{Retirement, Scratch, allocation_bytes, failure, retire_workspace};
 use crate::{
     DeflateConfig, ReturnCode,
     deflate::gpu_match::{GpuMatchError, MAX_MATCH, ResidentSchedule, WORKGROUP_SIZE},
@@ -83,42 +83,44 @@ kernel_set! {
     resident_adler, resident_crc, resident_parallel_offsets, resident_parallel_compact,
 }
 
-macro_rules! buffer_set {
-    ($($name:ident: $ty:ty),+ $(,)?) => {
-        struct Buffers { $($name: CudaSlice<$ty>),+ }
-        // Keep the reservation and the accounting in one place. All products
-// are bounded by the validated MAX_WINDOW and fixed kernel geometry.
-macro_rules! workspace_geometry {
-    ($macro:ident, $g:ident) => {
-        $macro! {
-            aligned: u32 => $g.size,
-            heads: u16 => $g.index_tiles * HASH_COUNT, predecessors: u16 => $g.size.next_multiple_of(2),
-            matches: u32 => $g.core,
-            exits: u32 => $g.segments, transitions: u16 => $g.segments * MAX_MATCH,
-            entries: u32 => $g.segments + 1, counts: u32 => $g.segments,
-            block_ids: u32 => $g.segments, blocks: u32 => $g.segments * BLOCK_WORDS,
-            hist: u32 => $g.segments * HIST_WORDS, arena: u32 => $g.arena_bytes() / 4,
-            bits: u32 => $g.segments, bit_offsets: u32 => $g.segments,
-            checksums: u32 => $g.tiles * 2, offsets: u32 => $g.segments, meta: u32 => 5,
-            compact: u8 => $g.arena_bytes(),
-        }
-    };
-}
-
-impl Buffers {
-            fn new(stream: &Arc<CudaStream>) -> Result<Self, GpuMatchError> {
-                Ok(Self { $($name: stream.alloc_zeros(1).map_err(failure)?),+ })
+// A single field declaration drives allocation, growth, retirement and
+// retained-capacity accounting. Geometry bounds all products.
+macro_rules! resident_buffers {
+    ($g:ident; $($field:ident : $ty:ty => $count:expr),+ $(,)?) => {
+        scratch_set! { struct Buffers { buffers { $($field: $ty = 1),+ } } }
+        impl Buffers {
+            fn prepare(&mut self, $g: Geometry) -> Result<(), GpuMatchError> {
+                $(self.$field.reserve($count as usize)?;)+
+                Ok(())
+            }
+            fn upper_bound($g: Geometry) -> Result<usize, GpuMatchError> {
+                Ok(0 $(+ allocation_bytes($count as usize, core::mem::size_of::<$ty>())?)+)
             }
         }
     };
 }
 
-buffer_set! {
-    aligned: u32, heads: u16, predecessors: u16, matches: u32,
-    exits: u32, transitions: u16, entries: u32, counts: u32,
-    block_ids: u32, blocks: u32, block_count: u32, hist: u32, arena: u32,
-    bits: u32, bit_offsets: u32, checksums: u32, offsets: u32, meta: u32,
-    compact: u8,
+resident_buffers! {
+    g;
+    aligned: u32 => g.size,
+    heads: u16 => g.index_tiles * HASH_COUNT,
+    predecessors: u16 => g.size.next_multiple_of(2),
+    matches: u32 => g.core,
+    exits: u32 => g.segments,
+    transitions: u16 => g.segments * MAX_MATCH,
+    entries: u32 => g.segments + 1,
+    counts: u32 => g.segments,
+    block_ids: u32 => g.segments,
+    blocks: u32 => g.segments * BLOCK_WORDS,
+    block_count: u32 => 1,
+    hist: u32 => g.segments * HIST_WORDS,
+    arena: u32 => g.arena_bytes() / 4,
+    bits: u32 => g.segments,
+    bit_offsets: u32 => g.segments,
+    checksums: u32 => g.tiles * 2,
+    offsets: u32 => g.segments,
+    meta: u32 => 5,
+    compact: u8 => g.arena_bytes(),
 }
 
 #[derive(Clone, Copy)]
@@ -195,32 +197,11 @@ impl Geometry {
     }
 }
 
-impl Buffers {
-    fn prepare(&mut self, stream: &Arc<CudaStream>, g: Geometry) -> Result<(), GpuMatchError> {
-        macro_rules! grow {
-            ($($field:ident : $ty:ty => $count:expr),+ $(,)?) => {
-                $(reserve(stream, &mut self.$field, $count as usize)?;)+
-            };
-        }
-        workspace_geometry!(grow, g);
-        Ok(())
-    }
-
-    fn upper_bound(g: Geometry) -> usize {
-        macro_rules! count {
-            ($($field:ident : $ty:ty => $count:expr),+ $(,)?) => {
-                0 $(+ allocation_capacity($count as usize) * core::mem::size_of::<$ty>())+
-            };
-        }
-        allocation_capacity(g.size.next_multiple_of(4) as usize) + workspace_geometry!(count, g)
-    }
-}
-
 pub(super) struct ResidentEncoder {
     stream: Arc<CudaStream>,
     kernels: Kernels,
     buffers: Mutex<Buffers>,
-    host_input: Mutex<CudaSlice<u8>>,
+    host_input: Mutex<Scratch<u8>>,
     decoder: inflate::Decoder,
 }
 
@@ -274,9 +255,12 @@ impl LaneCapacity {
         worst.tile = MIN_MATCH_TILE;
         worst.tiles = worst.core.div_ceil(MIN_MATCH_TILE);
         worst.index_tiles = worst.size.div_ceil(MIN_MATCH_TILE);
-        Ok(Buffers::upper_bound(worst)
-            + inflate::Decoder::upper_bound(self.decode_window, self.source)
-            + 4096)
+        Ok(
+            allocation_bytes(worst.size.next_multiple_of(4) as usize, 1)?
+                + Buffers::upper_bound(worst)?
+                + inflate::Decoder::upper_bound(self.decode_window, self.source)?
+                + 4096,
+        )
     }
 }
 
@@ -531,21 +515,34 @@ impl ResidentPool {
         bytes: usize,
     ) -> Result<Box<ResidentEncoder>, GpuMatchError> {
         let stream = self.context.new_stream().map_err(failure)?;
-        match ResidentEncoder::new(Arc::clone(&stream), &self.module) {
-            Ok(encoder) => Ok(Box::new(encoder)),
+        let mut encoder = match ResidentEncoder::new(Arc::clone(&stream), &self.module) {
+            Ok(encoder) => Box::new(encoder),
             Err(error) => {
-                // A failed constructor may already have enqueued allocations
-                // and their corresponding destructor frees on this stream.
-                let cleanup = retire_workspace(&stream, ());
-                if cleanup.is_err() {
-                    state.reserved += bytes;
-                    state.peak_reserved = state.peak_reserved.max(state.reserved);
-                }
-                state.retirement.record(cleanup);
-                self.ready.notify_all();
-                Err(error)
+                let cleanup = retire_workspace(&stream, || Ok(()));
+                self.failed_creation(state, bytes, cleanup);
+                return Err(error);
             }
+        };
+        if let Err(error) = encoder.initialize() {
+            let cleanup = encoder.retire();
+            self.failed_creation(state, bytes, cleanup);
+            return Err(error);
         }
+        Ok(encoder)
+    }
+
+    fn failed_creation(
+        &self,
+        state: &mut LaneState<Box<ResidentEncoder>>,
+        bytes: usize,
+        cleanup: Result<(), GpuMatchError>,
+    ) {
+        if cleanup.is_err() {
+            state.reserved += bytes;
+            state.peak_reserved = state.peak_reserved.max(state.reserved);
+        }
+        state.retirement.record(cleanup);
+        self.ready.notify_all();
     }
 
     fn window(
@@ -605,17 +602,33 @@ impl<'a> DeviceInput<'a> {
 impl ResidentEncoder {
     /// Retire all stream-owned allocations before releasing the pool's
     /// reservation. cudarc may enqueue frees rather than perform them inline.
-    fn retire(self: Box<Self>) -> Result<(), GpuMatchError> {
+    fn retire(mut self: Box<Self>) -> Result<(), GpuMatchError> {
         let stream = Arc::clone(&self.stream);
-        retire_workspace(&stream, self)
+        retire_workspace(&stream, move || {
+            let mut retirement = Retirement::default();
+            retirement.record(
+                self.buffers
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .discard_all(),
+            );
+            retirement.record(
+                self.host_input
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .discard(),
+            );
+            retirement.record(self.decoder.discard_all());
+            retirement.check()
+        })
     }
 
     pub(super) fn new(
         stream: Arc<CudaStream>,
         module: &Arc<CudaModule>,
     ) -> Result<Self, GpuMatchError> {
-        let buffers = Mutex::new(Buffers::new(&stream)?);
-        let host_input = Mutex::new(stream.alloc_zeros(1).map_err(failure)?);
+        let buffers = Mutex::new(Buffers::empty());
+        let host_input = Mutex::new(Scratch::empty());
         let decoder = inflate::Decoder::new(Arc::clone(&stream), module)?;
         Ok(Self {
             stream,
@@ -626,6 +639,18 @@ impl ResidentEncoder {
         })
     }
 
+    fn initialize(&mut self) -> Result<(), GpuMatchError> {
+        self.buffers
+            .get_mut()
+            .map_err(GpuMatchError::poisoned)?
+            .initialize(&self.stream)?;
+        self.host_input
+            .get_mut()
+            .map_err(GpuMatchError::poisoned)?
+            .initialize(&self.stream, 1)?;
+        self.decoder.initialize()
+    }
+
     #[expect(unsafe_code, reason = "validated CUDA index and match kernel ABI")]
     fn index_and_match(
         &self,
@@ -634,16 +659,16 @@ impl ResidentEncoder {
         input: DeviceInput<'_>,
     ) -> Result<(), GpuMatchError> {
         launch!(self, resident_expand, (g.size.div_ceil(WORKGROUP_SIZE), 1, 1), WORKGROUP_SIZE;
-            input.bytes, &mut b.aligned, &g.size, &input.offset);
+            input.bytes, b.aligned.write()?, &g.size, &input.offset);
         launch!(self, resident_index, (g.index_tiles.div_ceil(WORKGROUP_SIZE / 32), 1, 1), WORKGROUP_SIZE;
-            &b.aligned, &mut b.heads, &mut b.predecessors, &g.size,
+            b.aligned.read()?, b.heads.write()?, b.predecessors.write()?, &g.size,
             &g.tile, &g.distance, &g.index_tiles);
         if g.index_tiles > 1 && g.distance > 1 {
             launch!(self, resident_index_bridge, (g.tile.min(g.distance - 1).div_ceil(WORKGROUP_SIZE), g.index_tiles, 1), WORKGROUP_SIZE;
-                &b.aligned, &b.heads, &mut b.predecessors, &g.size, &g.tile, &g.distance);
+                b.aligned.read()?, b.heads.read()?, b.predecessors.write()?, &g.size, &g.tile, &g.distance);
         }
         launch!(self, resident_match, (g.core.div_ceil(WORKGROUP_SIZE), 1, 1), WORKGROUP_SIZE;
-            &b.aligned, &b.predecessors, &mut b.matches, &g.size, &g.history,
+            b.aligned.read()?, b.predecessors.read()?, b.matches.write()?, &g.size, &g.history,
             &g.distance, &g.budget);
         Ok(())
     }
@@ -663,17 +688,17 @@ impl ResidentEncoder {
         // Reuse that allocation for choices; original literals, stored
         // blocks and checksum kernels read the compact immutable input.
         launch!(self, resident_choices, (g.core.div_ceil(WORKGROUP_SIZE), 1, 1), WORKGROUP_SIZE;
-            input.bytes, &b.matches, &mut b.aligned, &g.core, &g.history, &g.strategy, &input.offset);
+            input.bytes, b.matches.read()?, b.aligned.write()?, &g.core, &g.history, &g.strategy, &input.offset);
         launch!(self, resident_mark_paths, segment_grid, 32;
-            &mut b.aligned, &mut b.exits, &g.core, &SEGMENT, &g.segments);
+            b.aligned.write()?, b.exits.write()?, &g.core, &SEGMENT, &g.segments);
         launch!(self, resident_transitions, (g.segments, 1, 1), 256;
-            &b.aligned, &b.exits, &mut b.transitions, &g.core, &SEGMENT);
+            b.aligned.read()?, b.exits.read()?, b.transitions.write()?, &g.core, &SEGMENT);
         launch!(self, resident_scan_paths, (1, 1, 1), 1;
-            &b.transitions, &mut b.entries, &g.segments);
+            b.transitions.read()?, b.entries.write()?, &g.segments);
         launch!(self, resident_parse_paths, segment_grid, 32;
-            &b.aligned, &mut b.matches, &b.entries, &mut b.counts, &g.core, &SEGMENT, &g.segments);
+            b.aligned.read()?, b.matches.write()?, b.entries.read()?, b.counts.write()?, &g.core, &SEGMENT, &g.segments);
         launch!(self, resident_partition, (1, 1, 1), 1;
-            &b.counts, &mut b.block_ids, &mut b.blocks, &mut b.block_count,
+            b.counts.read()?, b.block_ids.write()?, b.blocks.write()?, b.block_count.write()?,
             &g.segments, &g.target_tokens, &(MAX_BLOCK_SPAN / SEGMENT));
         Ok(())
     }
@@ -691,25 +716,30 @@ impl ResidentEncoder {
         let segment_grid = (g.segments.div_ceil(32), 1, 1);
         let all_segments = (g.segments, 1, 1);
         self.stream
-            .memset_zeros(&mut b.hist.slice_mut(..(g.segments * HIST_WORDS) as usize))
+            .memset_zeros(
+                &mut b
+                    .hist
+                    .write()?
+                    .slice_mut(..(g.segments * HIST_WORDS) as usize),
+            )
             .map_err(failure)?;
         self.stream
-            .memset_zeros(&mut b.arena.slice_mut(..(g.arena_bytes() / 4) as usize))
+            .memset_zeros(&mut b.arena.write()?.slice_mut(..(g.arena_bytes() / 4) as usize))
             .map_err(failure)?;
         launch!(self, resident_histogram, all_segments, WORKGROUP_SIZE;
-            &b.matches, &b.counts, &b.block_ids, &mut b.hist, &SEGMENT);
+            b.matches.read()?, b.counts.read()?, b.block_ids.read()?, b.hist.write()?, &SEGMENT);
         launch!(self, resident_tree, segment_grid, 32;
-            &mut b.blocks, &b.block_count, &mut b.hist, &mut b.arena, &b.entries,
+            b.blocks.write()?, b.block_count.read()?, b.hist.write()?, b.arena.write()?, b.entries.read()?,
             &g.core, &SEGMENT, &ARENA_STRIDE, &g.final_window, &g.strategy);
         launch!(self, resident_segment_bits, all_segments, WORKGROUP_SIZE;
-            &b.matches, &b.counts, &b.block_ids, &b.blocks, &mut b.bits, &SEGMENT);
+            b.matches.read()?, b.counts.read()?, b.block_ids.read()?, b.blocks.read()?, b.bits.write()?, &SEGMENT);
         launch!(self, resident_bit_offsets, segment_grid, 32;
-            &b.blocks, &b.block_count, &b.bits, &mut b.bit_offsets);
+            b.blocks.read()?, b.block_count.read()?, b.bits.read()?, b.bit_offsets.write()?);
         launch!(self, resident_write_segments, segment_grid, 32;
-            &b.matches, &b.counts, &b.block_ids, &b.blocks, &b.bit_offsets,
-            &mut b.arena, &SEGMENT, &ARENA_STRIDE, &g.segments);
+            b.matches.read()?, b.counts.read()?, b.block_ids.read()?, b.blocks.read()?, b.bit_offsets.read()?,
+            b.arena.write()?, &SEGMENT, &ARENA_STRIDE, &g.segments);
         launch!(self, resident_write_stored, all_segments, WORKGROUP_SIZE;
-            input.bytes, &b.block_ids, &b.blocks, &mut b.arena, &b.entries,
+            input.bytes, b.block_ids.read()?, b.blocks.read()?, b.arena.write()?, b.entries.read()?,
             &g.core, &g.history, &SEGMENT, &ARENA_STRIDE, &input.offset);
         Ok(())
     }
@@ -726,16 +756,16 @@ impl ResidentEncoder {
     ) -> Result<(), GpuMatchError> {
         if g.checksum_kind == 1 {
             launch!(self, resident_adler, (g.tiles, 1, 1), WORKGROUP_SIZE;
-                input.bytes, &mut b.checksums, &g.size, &g.history, &g.tile, &g.distance, &input.offset);
+                input.bytes, b.checksums.write()?, &g.size, &g.history, &g.tile, &g.distance, &input.offset);
         } else if g.checksum_kind == 2 {
             launch!(self, resident_crc, (g.tiles, 1, 1), WORKGROUP_SIZE;
-                input.bytes, &mut b.checksums, &g.size, &g.history, &g.tile, &g.distance, &input.offset);
+                input.bytes, b.checksums.write()?, &g.size, &g.history, &g.tile, &g.distance, &input.offset);
         }
         launch!(self, resident_parallel_offsets, (1, 1, 1), 1;
-            &b.blocks, &b.block_count, &b.checksums, &mut b.offsets, &mut b.meta,
+            b.blocks.read()?, b.block_count.read()?, b.checksums.read()?, b.offsets.write()?, b.meta.write()?,
             &g.core, &g.tile, &g.tiles, &g.checksum_kind);
         launch!(self, resident_parallel_compact, (g.segments, 1, 1), WORKGROUP_SIZE;
-            &b.blocks, &b.block_count, &b.offsets, &b.arena, &mut b.compact, &ARENA_STRIDE);
+            b.blocks.read()?, b.block_count.read()?, b.offsets.read()?, b.arena.read()?, b.compact.write()?, &ARENA_STRIDE);
         Ok(())
     }
 
@@ -746,13 +776,13 @@ impl ResidentEncoder {
         limit: usize,
     ) -> Result<WindowOutput, GpuMatchError> {
         let mut device = self.host_input.lock().map_err(GpuMatchError::poisoned)?;
-        reserve(&self.stream, &mut device, input.len().next_multiple_of(4))?;
+        device.reserve(input.len().next_multiple_of(4))?;
         self.stream
-            .memcpy_htod(input, &mut *device)
+            .memcpy_htod(input, device.write()?)
             .map_err(failure)?;
-        let source = DeviceInput::new(&device, 0, g.size)?;
+        let source = DeviceInput::new(device.read()?, 0, g.size)?;
         let mut b = self.buffers.lock().map_err(GpuMatchError::poisoned)?;
-        b.prepare(&self.stream, g)?;
+        b.prepare(g)?;
         self.submit_window(&mut b, g, source)?;
         let result = self.read_window(&b, g, limit, false);
         drop(b);
@@ -781,7 +811,7 @@ impl ResidentEncoder {
     ) -> Result<WindowOutput, GpuMatchError> {
         let meta = self
             .stream
-            .clone_dtoh(&b.meta.slice(..if check_inflate { 5 } else { 4 }))
+            .clone_dtoh(&b.meta.read()?.slice(..if check_inflate { 5 } else { 4 }))
             .map_err(failure)?;
         if check_inflate && meta[4] != 0 {
             return Err(GpuMatchError::Message(format!(
@@ -800,7 +830,7 @@ impl ResidentEncoder {
             Vec::new()
         } else {
             self.stream
-                .clone_dtoh(&b.compact.slice(..count))
+                .clone_dtoh(&b.compact.read()?.slice(..count))
                 .map_err(failure)?
         };
         Ok(WindowOutput {
@@ -1226,7 +1256,8 @@ mod tests {
         let capacity = LaneCapacity::compression(MIB);
         let result = pool.acquire(capacity)?.run(|encoder| {
             let mut input = encoder.host_input.lock().map_err(GpuMatchError::poisoned)?;
-            reserve(&encoder.stream, &mut input, MIB)?;
+            input.reserve(MIB)?;
+            drop(input);
             Err::<(), _>(GpuMatchError::Message(
                 "injected resident operation failure".into(),
             ))
@@ -1334,28 +1365,24 @@ mod tests {
         )?
         .with_index_tiles(pool.index_tiles);
         let mut b = encoder.buffers.lock().map_err(GpuMatchError::poisoned)?;
-        b.prepare(&encoder.stream, g)?;
+        b.prepare(g)?;
         let mut device = encoder.host_input.lock().map_err(GpuMatchError::poisoned)?;
         let mut padded = vec![0x65; 3];
         padded.extend_from_slice(&input);
-        reserve(
-            &encoder.stream,
-            &mut device,
-            padded.len().next_multiple_of(4),
-        )?;
+        device.reserve(padded.len().next_multiple_of(4))?;
         encoder
             .stream
-            .memcpy_htod(&padded, &mut *device)
+            .memcpy_htod(&padded, device.write()?)
             .map_err(failure)?;
-        let source = DeviceInput::new(&device, 3, g.size)?;
+        let source = DeviceInput::new(device.read()?, 3, g.size)?;
         encoder.index_and_match(&mut b, g, source)?;
         let pred = encoder
             .stream
-            .clone_dtoh(&b.predecessors.slice(..g.size as usize))
+            .clone_dtoh(&b.predecessors.read()?.slice(..g.size as usize))
             .map_err(failure)?;
         let matches = encoder
             .stream
-            .clone_dtoh(&b.matches.slice(..g.core as usize))
+            .clone_dtoh(&b.matches.read()?.slice(..g.core as usize))
             .map_err(failure)?;
         let expected = build_predecessors(&input, distance)?;
         for (position, &value) in pred.iter().take(input.len() - 2).enumerate() {
@@ -1370,11 +1397,11 @@ mod tests {
         encoder.parse(&mut b, g, source)?;
         let counts = encoder
             .stream
-            .clone_dtoh(&b.counts.slice(..g.segments as usize))
+            .clone_dtoh(&b.counts.read()?.slice(..g.segments as usize))
             .map_err(failure)?;
         let actual = encoder
             .stream
-            .clone_dtoh(&b.matches.slice(..g.core as usize))
+            .clone_dtoh(&b.matches.read()?.slice(..g.core as usize))
             .map_err(failure)?;
         drop(b);
         drop(device);
