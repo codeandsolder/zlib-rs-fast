@@ -8,7 +8,7 @@ For the zlib-compatible C API, see [`libz-rs-sys`](https://github.com/codeandsol
 
 With `std`, the checksum implementation detects CPU and OS capabilities at
 runtime. Without `std`, it uses only instruction sets guaranteed by the
-compilation target (for example AArch64 CRC or x86-64 AVX2/PCLMULQDQ); generic
+compilation target (for example `AArch64` CRC or x86-64 AVX2/PCLMULQDQ); generic
 builds retain the portable implementations. Whole-program target features must
 be supported by every CPU on which that binary runs.
 
