@@ -89,9 +89,9 @@ const _: () = {
     assert!(offset_of!(D, total_out) == offset_of!(Z, total_out));
     assert!(offset_of!(D, msg) == offset_of!(Z, msg));
     assert!(offset_of!(D, state) == offset_of!(Z, state));
-    assert!(offset_of!(D, alloc) + offset_of!(Allocator<'static>, zalloc) == offset_of!(Z, zalloc));
-    assert!(offset_of!(D, alloc) + offset_of!(Allocator<'static>, zfree) == offset_of!(Z, zfree));
-    assert!(offset_of!(D, alloc) + offset_of!(Allocator<'static>, opaque) == offset_of!(Z, opaque));
+    assert!(offset_of!(D, alloc) + Allocator::ZALLOC_OFFSET == offset_of!(Z, zalloc));
+    assert!(offset_of!(D, alloc) + Allocator::ZFREE_OFFSET == offset_of!(Z, zfree));
+    assert!(offset_of!(D, alloc) + Allocator::OPAQUE_OFFSET == offset_of!(Z, opaque));
     assert!(offset_of!(D, data_type) == offset_of!(Z, data_type));
     assert!(offset_of!(D, adler) == offset_of!(Z, adler));
     assert!(offset_of!(D, reserved) == offset_of!(Z, reserved));
@@ -614,11 +614,6 @@ impl<'a> DeflateStream<'a> {
         unsafe { strm.cast::<DeflateStream>().as_ref() }
     }
 
-    fn as_z_stream_mut(&mut self) -> &mut z_stream {
-        // SAFETY: a valid &mut DeflateStream is also a valid &mut z_stream
-        unsafe { &mut *core::ptr::from_mut(self).cast::<z_stream>() }
-    }
-
     #[must_use = "The counts describe pending compressed output."]
     pub fn pending(&self) -> (usize, u8) {
         (
@@ -649,13 +644,15 @@ impl<'a> DeflateStream<'a> {
         lit_bufsize_override: Option<usize>,
     ) -> Result<Self, ReturnCode> {
         let mut inner = crate::c_api::z_stream::default();
-        let status = init_with_lit_bufsize(&mut inner, config, lit_bufsize_override);
+        // SAFETY: the freshly constructed ABI shell uses only built-in allocator callbacks.
+        let status = unsafe { init_with_lit_bufsize(&mut inner, config, lit_bufsize_override) };
         if status != ReturnCode::Ok {
             return Err(status);
         }
 
         // init guarantees callbacks and a live State on success.
-        let (Some(zalloc), Some(zfree)) = (inner.zalloc, inner.zfree) else {
+        // SAFETY: initialization succeeded with the built-in allocator selected above.
+        let Some(alloc) = (unsafe { inner.resolve_allocator() }) else {
             return Err(ReturnCode::StreamError);
         };
         if inner.state.is_null() {
@@ -663,12 +660,6 @@ impl<'a> DeflateStream<'a> {
         }
 
         let state = inner.state.cast::<State<'a>>();
-        let alloc = Allocator {
-            zalloc,
-            zfree,
-            opaque: inner.opaque,
-            _marker: PhantomData,
-        };
         Ok(Self {
             next_in: inner.next_in.cast_mut(),
             avail_in: inner.avail_in,
@@ -813,11 +804,32 @@ impl Default for DeflateConfig {
     }
 }
 
-pub fn init(stream: &mut z_stream, config: DeflateConfig) -> ReturnCode {
-    init_with_lit_bufsize(stream, config, None)
+/// Initialize the raw ABI compression stream.
+///
+/// # Safety
+/// The stream must not own an unreleased codec state. Any supplied allocator
+/// callbacks and context must satisfy [Allocator::from_callbacks] until the
+/// resulting state and its copies have been released.
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r#"
+Raw stream initialization requires an unsafe caller:
+
+```compile_fail,E0133
+use zlib_rs::{c_api::z_stream, deflate::{self, DeflateConfig}};
+let mut raw = z_stream::default();
+let _ = deflate::init(&mut raw, DeflateConfig::default());
+```
+"#
+)]
+pub unsafe fn init(stream: &mut z_stream, config: DeflateConfig) -> ReturnCode {
+    // SAFETY: the raw initialization contract is unchanged by the default capacity.
+    unsafe { init_with_lit_bufsize(stream, config, None) }
 }
 
-fn init_with_lit_bufsize(
+/// # Safety
+/// Same raw allocator and stream contract as [init].
+unsafe fn init_with_lit_bufsize(
     stream: &mut z_stream,
     config: DeflateConfig,
     lit_bufsize_override: Option<usize>,
@@ -833,21 +845,8 @@ fn init_with_lit_bufsize(
     /* Todo: ignore strm->next_in if we use it as window */
     stream.msg = core::ptr::null_mut();
 
-    // for safety we  must really make sure that alloc and free are consistent
-    // this is a (slight) deviation from stock zlib. In this crate we pick the rust
-    // allocator as the default, but `libz-rs-sys` always explicitly sets an allocator,
-    // and can configure the C allocator
-    #[cfg(feature = "rust-allocator")]
-    if stream.zalloc.is_none() || stream.zfree.is_none() {
-        stream.configure_default_rust_allocator();
-    }
-
-    #[cfg(feature = "c-allocator")]
-    if stream.zalloc.is_none() || stream.zfree.is_none() {
-        stream.configure_default_c_allocator();
-    }
-
-    let (Some(zalloc), Some(zfree)) = (stream.zalloc, stream.zfree) else {
+    // SAFETY: the initialization caller guarantees the raw callback contract.
+    let Some(alloc) = (unsafe { stream.resolve_allocator() }) else {
         return ReturnCode::StreamError;
     };
 
@@ -883,13 +882,6 @@ fn init_with_lit_bufsize(
         return ReturnCode::StreamError;
     };
     let window_bits = window_bits.max(9); // zlib's 256-byte window workaround
-
-    let alloc = Allocator {
-        zalloc,
-        zfree,
-        opaque: stream.opaque,
-        _marker: PhantomData,
-    };
 
     let lit_bufsize = lit_bufsize_override.unwrap_or(1 << (mem_level + 6));
     // The state representation and 16-bit frequency counters support at most 64K symbol slots.
@@ -1247,32 +1239,25 @@ pub fn copy<'a>(
     ReturnCode::Ok
 }
 
-/// # Returns
-///
-/// - Err when deflate is not done. A common cause is insufficient output space
-/// - Ok otherwise
+/// Release the compression allocation, detaching it before calling the
+/// allocator. The typed stream is not exposed as a mutable raw ABI shell.
 ///
 /// # Errors
-///
-/// Returns the caller's C stream in the error variant if compression was
-/// interrupted or its state has already been released. In both cases the C
-/// stream remains caller-owned; an initialized allocation is freed exactly once.
-pub fn end<'a>(stream: &'a mut DeflateStream) -> Result<&'a mut z_stream, &'a mut z_stream> {
+/// Returns [`ReturnCode::StreamError`] if already ended, or [`ReturnCode::DataError`] if compression was
+/// interrupted before completion. The allocation is released in either case.
+pub fn end(stream: &mut DeflateStream<'_>) -> Result<(), ReturnCode> {
     if stream.state.as_ptr().is_null() {
-        return Err(stream.as_z_stream_mut());
+        return Err(ReturnCode::StreamError);
     }
 
     let status = stream.state.status;
     let allocation_start = stream.state.allocation_start;
     let total_allocation_size = stream.state.total_allocation_size;
     let alloc = stream.alloc;
-
-    let stream = stream.as_z_stream_mut();
-    let _ = core::mem::replace(&mut stream.state, core::ptr::null_mut());
+    stream.state.clear();
 
     // SAFETY: this stream exclusively owns the live State allocation from
-    // init/copy; allocation_start and total_allocation_size came from that
-    // allocation, and stream.state was detached immediately above.
+    // init/copy; the saved address and size describe that exact allocation.
     unsafe {
         alloc.deallocate(
             allocation_start.as_ptr(),
@@ -1281,8 +1266,8 @@ pub fn end<'a>(stream: &'a mut DeflateStream) -> Result<&'a mut z_stream, &'a mu
     }
 
     match status {
-        Status::Busy => Err(stream),
-        _ => Ok(stream),
+        Status::Busy => Err(ReturnCode::DataError),
+        _ => Ok(()),
     }
 }
 
@@ -5031,7 +5016,8 @@ mod test {
                 ..DeflateConfig::default()
             };
             let mut raw = z_stream::default();
-            assert_eq!(init(&mut raw, config), ReturnCode::Ok);
+            // SAFETY: this fresh stream uses live allocator callbacks.
+            assert_eq!(unsafe { init(&mut raw, config) }, ReturnCode::Ok);
             // SAFETY: init created a uniquely owned, live deflate state.
             let stream = (unsafe { DeflateStream::from_stream_mut(&raw mut raw) })
                 .ok_or("initialized gzip stream lacks a state")?;
@@ -5074,7 +5060,8 @@ mod test {
             window_bits: 16 + crate::MAX_WBITS,
             ..DeflateConfig::default()
         };
-        assert_eq!(init(&mut raw, config), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(unsafe { init(&mut raw, config) }, ReturnCode::Ok);
         // SAFETY: initialized deflate state is live and borrowed exclusively.
         let stream = (unsafe { DeflateStream::from_stream_mut(&raw mut raw) })
             .ok_or("initialized stream missing deflate state")?;
@@ -6381,7 +6368,11 @@ mod test {
     #[test]
     fn tune_wide_parameters_do_not_wrap_to_zero() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        assert_eq!(init(&mut raw, DeflateConfig::new(9)), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(
+            unsafe { init(&mut raw, DeflateConfig::new(9)) },
+            ReturnCode::Ok
+        );
         // SAFETY: init succeeded and its state is live, uniquely borrowed by this test.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
             .ok_or("deflate state missing after init")?;
@@ -6492,7 +6483,11 @@ mod test {
     #[test]
     fn deflate_total_out_wraps_like_unsigned_c_counter() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        assert_eq!(init(&mut raw, DeflateConfig::default()), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(
+            unsafe { init(&mut raw, DeflateConfig::default()) },
+            ReturnCode::Ok
+        );
         let mut output = [0u8; 128];
         // SAFETY: init succeeded and the stream owns a live, exclusively borrowed deflate state.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
@@ -6515,7 +6510,11 @@ mod test {
     #[test]
     fn invalid_match_tokens_do_not_modify_encoder_state() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        assert_eq!(init(&mut raw, DeflateConfig::default()), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(
+            unsafe { init(&mut raw, DeflateConfig::default()) },
+            ReturnCode::Ok
+        );
         // SAFETY: init created the live uniquely owned Deflate state.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
             .ok_or("initialized stream has no state")?;
@@ -6665,7 +6664,11 @@ mod test {
         // that pointer before attempting to borrow deflate's initialized state.
         assert!(unsafe { DeflateStream::from_stream_mut(&raw mut raw) }.is_none());
 
-        assert_eq!(init(&mut raw, DeflateConfig::default()), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(
+            unsafe { init(&mut raw, DeflateConfig::default()) },
+            ReturnCode::Ok
+        );
         // SAFETY: initialization succeeded and this test has exclusive
         // ownership of the live state until the matching end below.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
@@ -6692,7 +6695,7 @@ mod test {
             // the corresponding zfree is installed in the same stream.
             // SAFETY: the original opaque pointer and C ABI item/count
             // values are forwarded unchanged to the live native allocator.
-            unsafe { (crate::allocate::C.zalloc)(opaque, items, size) }
+            unsafe { (crate::allocate::C.zalloc())(opaque, items, size) }
         }
     }
 
@@ -6703,12 +6706,13 @@ mod test {
             let atomic = AtomicUsize::new(0);
             let mut stream = z_stream {
                 zalloc: Some(fail_nth_allocation::<0>),
-                zfree: Some(crate::allocate::C.zfree),
+                zfree: Some(crate::allocate::C.zfree()),
                 opaque: (&raw const atomic).cast::<core::ffi::c_void>().cast_mut(),
                 ..z_stream::default()
             };
+            // SAFETY: this fresh stream uses live allocator callbacks.
             assert_eq!(
-                init(&mut stream, DeflateConfig::default()),
+                unsafe { init(&mut stream, DeflateConfig::default()) },
                 ReturnCode::MemError
             );
         }
@@ -6895,7 +6899,8 @@ mod test {
                 mem_level,
                 ..Default::default()
             };
-            assert_eq!(init(&mut raw, config), ReturnCode::Ok);
+            // SAFETY: this fresh stream uses live allocator callbacks.
+            assert_eq!(unsafe { init(&mut raw, config) }, ReturnCode::Ok);
             // SAFETY: a preceding successful init owns a live deflate state; this test
             // holds the only mutable borrow of its raw stream during this operation.
             let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
@@ -6969,7 +6974,8 @@ mod test {
                 mem_level: if remainder % 2 == 0 { 1 } else { MAX_MEM_LEVEL },
                 ..DeflateConfig::default()
             };
-            assert_eq!(init(&mut raw, config), ReturnCode::Ok);
+            // SAFETY: this fresh stream uses live allocator callbacks.
+            assert_eq!(unsafe { init(&mut raw, config) }, ReturnCode::Ok);
             let mut source_owner = ScopedDeflateStream::from_initialized(&mut raw)?;
             let source = source_owner.stream()?;
             assert_eq!(source.state.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
@@ -7068,10 +7074,14 @@ mod test {
         let atomic = AtomicUsize::new(0);
         stream.opaque = (&raw const atomic).cast::<core::ffi::c_void>().cast_mut();
         stream.zalloc = Some(fail_nth_allocation::<1>);
-        stream.zfree = Some(crate::allocate::C.zfree);
+        stream.zfree = Some(crate::allocate::C.zfree());
 
         // Init consumes the first state allocation; fail the second allocation used by copy.
-        assert_eq!(init(&mut stream, DeflateConfig::default()), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(
+            unsafe { init(&mut stream, DeflateConfig::default()) },
+            ReturnCode::Ok
+        );
 
         let mut owned = ScopedDeflateStream::from_initialized(&mut stream)?;
         let native = owned.stream()?;
@@ -7118,7 +7128,11 @@ mod test {
             ];
             for config in invalid {
                 let mut stream = z_stream::default();
-                assert_eq!(init(&mut stream, config), ReturnCode::StreamError);
+                // SAFETY: this fresh stream uses live allocator callbacks.
+                assert_eq!(
+                    unsafe { init(&mut stream, config) },
+                    ReturnCode::StreamError
+                );
                 assert!(stream.state.is_null(), "invalid config allocated a state");
             }
         }
@@ -7126,7 +7140,11 @@ mod test {
         #[test]
         fn sanity_check() -> Result<(), ReturnCode> {
             let mut stream = z_stream::default();
-            assert_eq!(init(&mut stream, DeflateConfig::default()), ReturnCode::Ok);
+            // SAFETY: this fresh stream uses live allocator callbacks.
+            assert_eq!(
+                unsafe { init(&mut stream, DeflateConfig::default()) },
+                ReturnCode::Ok
+            );
 
             assert!(stream.zalloc.is_some());
             assert!(stream.zfree.is_some());
@@ -7149,7 +7167,8 @@ mod test {
                 window_bits: 8,
                 ..Default::default()
             };
-            assert_eq!(init(&mut stream, config), ReturnCode::Ok);
+            // SAFETY: this fresh stream uses live allocator callbacks.
+            assert_eq!(unsafe { init(&mut stream, config) }, ReturnCode::Ok);
             // SAFETY: successful init created a live state with a unique mutable borrow.
             let stream = unsafe { DeflateStream::from_stream_mut(&raw mut stream) }
                 .ok_or(ReturnCode::StreamError)?;
@@ -7164,13 +7183,18 @@ mod test {
             for configured_bits in [9, MAX_WBITS] {
                 let mut raw = z_stream::default();
                 assert_eq!(
-                    init(
-                        &mut raw,
-                        DeflateConfig {
-                            window_bits: configured_bits,
-                            ..DeflateConfig::default()
-                        },
-                    ),
+                    {
+                        // SAFETY: this fixture uses a fresh stream and retains its allocator context until release.
+                        unsafe {
+                            init(
+                                &mut raw,
+                                DeflateConfig {
+                                    window_bits: configured_bits,
+                                    ..DeflateConfig::default()
+                                },
+                            )
+                        }
+                    },
                     ReturnCode::Ok
                 );
                 // SAFETY: successful initialization created the live state;
@@ -7200,7 +7224,11 @@ mod test {
                 window_bits: -16,
                 ..Default::default()
             };
-            assert_eq!(init(&mut stream, config), ReturnCode::StreamError);
+            // SAFETY: this fresh stream uses live allocator callbacks.
+            assert_eq!(
+                unsafe { init(&mut stream, config) },
+                ReturnCode::StreamError
+            );
         }
 
         #[test]
@@ -7211,30 +7239,42 @@ mod test {
                 window_bits: 42,
                 ..Default::default()
             };
-            assert_eq!(init(&mut stream, config), ReturnCode::StreamError);
+            // SAFETY: this fresh stream uses live allocator callbacks.
+            assert_eq!(
+                unsafe { init(&mut stream, config) },
+                ReturnCode::StreamError
+            );
         }
     }
 
     #[test]
     fn end_leaves_null_abi_state_pointer() -> Result<(), ReturnCode> {
         let mut raw = z_stream::default();
-        assert_eq!(init(&mut raw, DeflateConfig::default()), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(
+            unsafe { init(&mut raw, DeflateConfig::default()) },
+            ReturnCode::Ok
+        );
         // SAFETY: a preceding successful init owns a live deflate state; this test
         // holds the only mutable borrow of its raw stream during this operation.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
             .ok_or(ReturnCode::StreamError)?;
 
         assert!(end(stream).is_ok());
-        assert!(stream.as_z_stream_mut().state.is_null());
+        assert!(stream.state.as_ptr().is_null());
         assert!(end(stream).is_err());
-        assert!(stream.as_z_stream_mut().state.is_null());
+        assert!(stream.state.as_ptr().is_null());
         Ok(())
     }
 
     #[test]
     fn end_data_error() -> Result<(), ReturnCode> {
         let mut stream = z_stream::default();
-        assert_eq!(init(&mut stream, DeflateConfig::default()), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(
+            unsafe { init(&mut stream, DeflateConfig::default()) },
+            ReturnCode::Ok
+        );
         // SAFETY: a preceding successful init owns a live deflate state; this test
         // holds the only mutable borrow of its raw stream during this operation.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut stream) }
@@ -7261,7 +7301,11 @@ mod test {
     #[test]
     fn test_reset_keep() -> Result<(), ReturnCode> {
         let mut stream = z_stream::default();
-        assert_eq!(init(&mut stream, DeflateConfig::default()), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(
+            unsafe { init(&mut stream, DeflateConfig::default()) },
+            ReturnCode::Ok
+        );
         // SAFETY: a preceding successful init owns a live deflate state; this test
         // holds the only mutable borrow of its raw stream during this operation.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut stream) }
@@ -7355,7 +7399,11 @@ mod test {
     #[test]
     fn prime_invalid_width_preserves_existing_bit_reservoir() -> Result<(), &'static str> {
         let mut raw = z_stream::default();
-        assert_eq!(init(&mut raw, DeflateConfig::default()), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(
+            unsafe { init(&mut raw, DeflateConfig::default()) },
+            ReturnCode::Ok
+        );
         // SAFETY: init created the live uniquely owned Deflate state.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
             .ok_or("initialized stream has no state")?;
@@ -7392,7 +7440,8 @@ mod test {
             mem_level: 1,
             ..Default::default()
         };
-        assert_eq!(init(&mut raw, config), ReturnCode::Ok);
+        // SAFETY: this fresh stream uses live allocator callbacks.
+        assert_eq!(unsafe { init(&mut raw, config) }, ReturnCode::Ok);
         // SAFETY: a preceding successful init owns a live deflate state; this test
         // holds the only mutable borrow of its raw stream during this operation.
         let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }
@@ -7529,7 +7578,8 @@ mod test {
             crate::c_api::uInt::try_from(capacity).map_err(|_| ReturnCode::StreamError)?;
         let mut output = vec![0u8; capacity];
         let mut raw = z_stream::default();
-        let code = init(&mut raw, config);
+        // SAFETY: the fixture keeps its allocator and context valid until release.
+        let code = unsafe { init(&mut raw, config) };
         if code != ReturnCode::Ok {
             return Err(code);
         }
@@ -7597,7 +7647,8 @@ mod test {
         let avail_out =
             crate::c_api::uInt::try_from(chunk_size).map_err(|_| ReturnCode::StreamError)?;
         let mut raw = z_stream::default();
-        let code = init(&mut raw, config);
+        // SAFETY: the fixture keeps its allocator and context valid until release.
+        let code = unsafe { init(&mut raw, config) };
         if code != ReturnCode::Ok {
             return Err(code);
         }
@@ -7683,7 +7734,8 @@ mod test {
             raw: &'a mut z_stream,
             config: DeflateConfig,
         ) -> Result<Self, SchedulerFixtureError> {
-            let code = init(raw, config);
+            // SAFETY: the fixture keeps its allocator and context valid until release.
+            let code = unsafe { init(raw, config) };
             if code != ReturnCode::Ok {
                 return Err(SchedulerFixtureError::Native(code));
             }
@@ -7708,7 +7760,8 @@ mod test {
             config: DeflateConfig,
             lit_bufsize: usize,
         ) -> Result<Self, SchedulerFixtureError> {
-            let code = init_with_lit_bufsize(raw, config, Some(lit_bufsize));
+            // SAFETY: the fixture keeps its allocator and context valid until release.
+            let code = unsafe { init_with_lit_bufsize(raw, config, Some(lit_bufsize)) };
             if code != ReturnCode::Ok {
                 return Err(SchedulerFixtureError::Native(code));
             }
@@ -7745,7 +7798,8 @@ mod test {
             raw: &'a mut z_stream,
             config: InflateConfig,
         ) -> Result<Self, SchedulerFixtureError> {
-            let code = crate::inflate::init(raw, config);
+            // SAFETY: the fixture keeps its allocator and context valid until release.
+            let code = unsafe { crate::inflate::init(raw, config) };
             if code != ReturnCode::Ok {
                 return Err(SchedulerFixtureError::Native(code));
             }
@@ -7833,7 +7887,8 @@ mod test {
             let avail_in = crate::c_api::uInt::try_from(input.len())
                 .map_err(|_| SchedulerFixtureError::Invariant("input exceeds native C uInt"))?;
             let mut raw = z_stream::default();
-            let code = init(&mut raw, config);
+            // SAFETY: the fixture keeps its allocator and context valid until release.
+            let code = unsafe { init(&mut raw, config) };
             if code != ReturnCode::Ok {
                 return Err(SchedulerFixtureError::Native(code));
             }
@@ -8022,7 +8077,8 @@ mod test {
         let output_avail = crate::c_api::uInt::try_from(capacity)
             .map_err(|_| SchedulerFixtureError::Invariant("direct output exceeds C uInt"))?;
         let mut raw = z_stream::default();
-        let code = init(&mut raw, config);
+        // SAFETY: the fixture keeps its allocator and context valid until release.
+        let code = unsafe { init(&mut raw, config) };
         if code != ReturnCode::Ok {
             return Err(SchedulerFixtureError::Native(code));
         }
@@ -8165,7 +8221,8 @@ mod test {
         let output_avail = crate::c_api::uInt::try_from(capacity)
             .map_err(|_| SchedulerFixtureError::Invariant("framed output exceeds C uInt"))?;
         let mut raw = z_stream::default();
-        let init_code = init(&mut raw, config);
+        // SAFETY: the fixture keeps its allocator and context valid until release.
+        let init_code = unsafe { init(&mut raw, config) };
         if init_code != ReturnCode::Ok {
             return Err(SchedulerFixtureError::Native(init_code));
         }

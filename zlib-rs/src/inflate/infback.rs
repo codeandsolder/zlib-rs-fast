@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-use core::marker::PhantomData;
-
 use crate::allocate::Allocator;
 use crate::c_api::internal_state;
 use crate::inflate::bitreader::BitReader;
@@ -10,21 +8,17 @@ use crate::inflate::writer::BackWriter;
 use crate::inflate::{
     back_io::{BackInput, BackOutput},
     BackWindow, CodeLengthRepeat, Codes, Flags, InflateAllocOffsets, InflateConfig,
-    InflateStateKind, InflateStream, Mode, State, Table, Window, INFLATE_FAST_MIN_HAVE,
+    InflateStateKind, InflateStream, Mode, State, Table, INFLATE_FAST_MIN_HAVE,
     INFLATE_FAST_MIN_LEFT, INFLATE_STRICT, MAX_BITS,
 };
 use crate::{c_api::z_stream, ReturnCode};
 use crate::{MAX_WBITS, MIN_WBITS};
 
-/// Initialize callback-driven inflate using caller-owned window storage.
-pub fn back_init(stream: &mut z_stream, config: InflateConfig, window: Window) -> ReturnCode {
-    back_init_window(stream, config, BackWindow::from_window_storage(window))
-}
-
 pub(super) fn back_init_window(
     stream: &mut z_stream,
     config: InflateConfig,
     window: BackWindow<'_>,
+    alloc: Option<Allocator<'_>>,
 ) -> ReturnCode {
     if !(MIN_WBITS..=MAX_WBITS).contains(&config.window_bits) {
         return ReturnCode::StreamError;
@@ -35,29 +29,13 @@ pub(super) fn back_init_window(
 
     stream.msg = core::ptr::null_mut();
 
-    // for safety we must really make sure that alloc and free are consistent
-    // this is a (slight) deviation from stock zlib. In this crate we pick the rust
-    // allocator as the default, but `libz-rs-sys` configures the C allocator
-    #[cfg(feature = "rust-allocator")]
-    if stream.zalloc.is_none() || stream.zfree.is_none() {
-        stream.configure_default_rust_allocator();
-    }
-
-    #[cfg(feature = "c-allocator")]
-    if stream.zalloc.is_none() || stream.zfree.is_none() {
-        stream.configure_default_c_allocator();
-    }
-
-    if stream.zalloc.is_none() || stream.zfree.is_none() {
+    let Some(alloc) = alloc else {
         return ReturnCode::StreamError;
-    }
+    };
 
     // Back-window geometry was validated before this conversion. Keep
     // the state field native u8 and report failure instead of narrowing.
     let Ok(wbits) = u8::try_from(config.window_bits) else {
-        return ReturnCode::StreamError;
-    };
-    let (Some(zalloc), Some(zfree)) = (stream.zalloc, stream.zfree) else {
         return ReturnCode::StreamError;
     };
 
@@ -68,12 +46,6 @@ pub(super) fn back_init_window(
     state.wbits = wbits;
     state.flags.update(Flags::SANE, true);
 
-    let alloc = Allocator {
-        zalloc,
-        zfree,
-        opaque: stream.opaque,
-        _marker: PhantomData,
-    };
     let allocs = InflateAllocOffsets::state_only();
     let Some(state_allocation) = allocs.allocate_state(&alloc, state) else {
         return ReturnCode::MemError;
@@ -528,6 +500,7 @@ pub fn back_end<'a>(strm: &'a mut InflateStream<'a>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inflate::Window;
     #[test]
     fn back_init_rejects_invalid_window_bits_before_geometry() {
         let mut storage = [0u8; 1];
@@ -535,12 +508,13 @@ mod tests {
         let mut stream = z_stream::default();
 
         assert_eq!(
-            back_init(
+            back_init_window(
                 &mut stream,
                 InflateConfig {
                     window_bits: MIN_WBITS - 1,
                 },
-                window,
+                BackWindow::from_window_storage(window),
+                crate::allocate::DEFAULT_ALLOCATOR,
             ),
             ReturnCode::StreamError,
         );
@@ -553,12 +527,13 @@ mod tests {
         let mut stream = z_stream::default();
 
         assert_eq!(
-            back_init(
+            back_init_window(
                 &mut stream,
                 InflateConfig {
                     window_bits: MIN_WBITS,
                 },
-                window,
+                BackWindow::from_window_storage(window),
+                crate::allocate::DEFAULT_ALLOCATOR,
             ),
             ReturnCode::StreamError,
         );

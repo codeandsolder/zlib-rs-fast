@@ -318,9 +318,9 @@ struct GzState {
 impl GzState {
     fn new() -> Self {
         let stream = z_stream {
-            zalloc: Some(ALLOCATOR.zalloc),
-            zfree: Some(ALLOCATOR.zfree),
-            opaque: ALLOCATOR.opaque,
+            zalloc: Some(ALLOCATOR.zalloc()),
+            zfree: Some(ALLOCATOR.zfree()),
+            opaque: ALLOCATOR.opaque(),
             ..z_stream::default()
         };
 
@@ -2613,9 +2613,9 @@ fn gz_init(state: &mut GzState) -> Result<(), ()> {
         state.output = Some(output);
 
         // Allocate deflate memory, set up for gzip compression.
-        state.stream.zalloc = Some(ALLOCATOR.zalloc);
-        state.stream.zfree = Some(ALLOCATOR.zfree);
-        state.stream.opaque = ALLOCATOR.opaque;
+        state.stream.zalloc = Some(ALLOCATOR.zalloc());
+        state.stream.zfree = Some(ALLOCATOR.zfree());
+        state.stream.opaque = ALLOCATOR.opaque();
         // SAFETY: The embedded z_stream has its allocator and opaque state set, and the initialization call receives a valid writable stream structure.
         if unsafe {
             deflateInit2_(

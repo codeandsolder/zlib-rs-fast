@@ -261,6 +261,7 @@ impl<'a> BackWindow<'a> {
         unsafe { Self::from_raw_parts(storage.as_mut_ptr(), storage.len()) }
     }
 
+    #[cfg(test)]
     pub(crate) const fn from_window_storage(window: Window<'a>) -> Self {
         let (ptr, len) = window.into_raw_parts();
         // SAFETY: `Window` owns this writable storage uniquely for its lifetime. Its initialized
