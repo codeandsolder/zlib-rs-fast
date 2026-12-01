@@ -66,7 +66,7 @@ required-features = ["gpu"]
 
 [[example]]
 name = "near_optimal_probe"
-required-features = ["__internal-api", "rust-allocator"]
+required-features = ["near-optimal"]
 
 [[example]]
 name = "profile_file"

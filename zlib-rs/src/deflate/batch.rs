@@ -18,11 +18,12 @@ use super::{
     },
     deflate,
     longest_match::{MatchSearchError, MatchSearchResult, MatchSearchWork},
-    CallCursors, State, Status,
+    CallCursors, Status,
 };
 use super::{
-    compress_into_stream, reset_impl, DeflateConfig, DeflateFlush, DeflateStream, HashHistoryReset,
-    ReturnCode,
+    compress_into_stream,
+    hash_calc::{self, HashCalcVariant},
+    reset_impl, DeflateConfig, DeflateFlush, DeflateStream, HashHistoryReset, ReturnCode, State,
 };
 #[cfg(feature = "gpu")]
 use super::{STD_MAX_MATCH, STD_MIN_MATCH};
@@ -535,6 +536,46 @@ fn compress_external_job(
             (result.written, result)
         })
     }
+}
+
+/// Reconstruct every bucket that could have been populated by a short
+/// complete-stream batch job. With no window slide, all inserted probes
+/// remain in the initialized window. Clearing a superset of touched buckets
+/// is equivalent to clearing the whole head array.
+pub(super) fn clear_independent_hash_history(state: &mut State<'_>, input_len: usize) {
+    const MAX_SPARSE_RESET_BYTES: usize = 512;
+    // Stored jobs never populate hash heads. This fixed-config owner cannot
+    // switch to a compressed level.
+    if state.level == 0 {
+        return;
+    }
+    if input_len > MAX_SPARSE_RESET_BYTES || input_len >= state.w_size + state.max_dist() {
+        state.head.as_mut_slice().fill(0);
+        return;
+    }
+    let window = state.window.filled();
+    let head = state.head.as_mut_slice();
+    match state.hash_calc_variant {
+        HashCalcVariant::Standard => {
+            for bytes in window.windows(4) {
+                let value = hash_calc::StandardHashCalc::first_four_bytes(bytes);
+                let hash = hash_calc::StandardHashCalc::update_hash(0, value) as usize;
+                head[hash] = 0;
+            }
+        }
+        HashCalcVariant::Roll => {
+            // The 15-bit recurrence shifts by five each byte, so three
+            // bytes determine a rolling bucket regardless of older bytes.
+            for bytes in window.windows(3) {
+                let prefix =
+                    hash_calc::RollHashCalc::update_hash(u32::from(bytes[0]), u32::from(bytes[1]));
+                let hash =
+                    hash_calc::RollHashCalc::update_hash(prefix, u32::from(bytes[2])) as usize;
+                head[hash] = 0;
+            }
+        }
+    }
+    debug_assert!(head.iter().all(|&entry| entry == 0));
 }
 
 /// One exclusively owned allocation reused only within this batch worker.
