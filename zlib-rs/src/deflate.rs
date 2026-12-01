@@ -6741,6 +6741,31 @@ mod test {
     }
 
     #[test]
+    fn output_cursor_exposes_only_its_initialized_prefix() -> Result<(), ReturnCode> {
+        let source = b"abcdef";
+        let mut input = InputCursor::from_slice(source, 0).ok_or(ReturnCode::StreamError)?;
+        let mut destination = [MaybeUninit::<u8>::uninit(); 12];
+        let mut stream = DeflateStream::new(DeflateConfig::new(0))?;
+        stream.next_out.write(destination.as_mut_ptr().cast());
+        stream.avail_out.write(12);
+        // SAFETY: the initialized output fields designate an exclusive live
+        // buffer disjoint from the source for the complete cursor lifetime.
+        let mut output = unsafe { OutputCursor::from_stream(&stream) };
+        assert_eq!(input.copy_to_output(&mut output, 0), b"");
+        assert_eq!(input.copy_to_output(&mut output, 3), b"abc");
+        assert_eq!(output.write(b"123"), b"123");
+        assert_eq!(input.copy_to_output(&mut output, 3), b"def");
+        assert_eq!(output.remaining, 3);
+        assert_eq!(output.total, 9);
+        assert_eq!(input.total_in, 6);
+        assert_eq!(input.avail_in, 0);
+        output.apply(&mut stream);
+        // SAFETY: only the nine bytes written by the cursor are observed.
+        assert_eq!(unsafe { destination[..9].assume_init_ref() }, b"abc123def");
+        Ok(())
+    }
+
+    #[test]
     fn input_cursor_history_survives_contiguous_budget_refills() -> Result<(), ReturnCode> {
         let source = b"0123456789abcdef";
         let mut stream = DeflateStream::new(DeflateConfig::new(0))?;
