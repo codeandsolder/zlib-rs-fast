@@ -329,6 +329,16 @@ pub enum GpuMatchError {
         /// Original backend, allocation, or conversion error.
         source: Box<dyn core::error::Error + Send + Sync>,
     },
+    /// A device returned a different number of match words than requested.
+    InvalidDeviceTableLength { expected: u32, actual: usize },
+    /// A device returned a match outside the requested input/window extent.
+    InvalidDeviceMatch {
+        position: u32,
+        length: u32,
+        distance: u32,
+        input_len: u32,
+        max_dist: u32,
+    },
     /// A worker panicked while owning a reusable GPU workspace.
     WorkspacePoisoned,
 }
@@ -354,6 +364,19 @@ impl fmt::Display for GpuMatchError {
         match self {
             Self::Message(message) => f.write_str(message),
             Self::Operation { context, source } => write!(f, "{context}: {source}"),
+            Self::InvalidDeviceTableLength { expected, actual } => {
+                write!(f, "GPU returned {actual} match words, expected {expected}")
+            }
+            Self::InvalidDeviceMatch {
+                position,
+                length,
+                distance,
+                input_len,
+                max_dist,
+            } => write!(
+                f,
+                "GPU returned invalid match at {position}: length {length}, distance {distance}, input length {input_len}, exclusive distance bound {max_dist}"
+            ),
             Self::WorkspacePoisoned => f.write_str("GPU match workspace lock was poisoned"),
         }
     }
@@ -363,7 +386,10 @@ impl core::error::Error for GpuMatchError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Operation { source, .. } => Some(source.as_ref()),
-            Self::Message(_) | Self::WorkspacePoisoned => None,
+            Self::Message(_)
+            | Self::InvalidDeviceTableLength { .. }
+            | Self::InvalidDeviceMatch { .. }
+            | Self::WorkspacePoisoned => None,
         }
     }
 }
@@ -376,6 +402,41 @@ pub struct GpuMatchTable {
 }
 
 impl GpuMatchTable {
+    /// Validate the complete device result before exposing it as a match table.
+    /// CUDA already returns owned native words, so validate without copying.
+    #[cfg(any(feature = "cuda", test))]
+    fn from_device_entries(
+        entries: Vec<u32>,
+        input_len: u32,
+        max_dist: u32,
+    ) -> Result<Self, GpuMatchError> {
+        validate_device_table_length(entries.len(), input_len)?;
+        for (position, &entry) in (0..input_len).zip(&entries) {
+            validate_device_entry(position, entry, input_len, max_dist)?;
+        }
+        Ok(Self { entries })
+    }
+
+    /// Vulkan returns borrowed little-endian bytes. Fuse geometry validation
+    /// with the necessary copy instead of scanning the table a second time.
+    fn from_device_words(
+        words: &[[u8; 4]],
+        input_len: u32,
+        max_dist: u32,
+    ) -> Result<Self, GpuMatchError> {
+        validate_device_table_length(words.len(), input_len)?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(words.len()).map_err(|error| {
+            GpuMatchError::caused_by("could not reserve GPU match table", error)
+        })?;
+        for (position, &word) in (0..input_len).zip(words) {
+            let entry = u32::from_le_bytes(word);
+            validate_device_entry(position, entry, input_len, max_dist)?;
+            entries.push(entry);
+        }
+        Ok(Self { entries })
+    }
+
     #[inline]
     #[must_use = "The option reports the match at the requested position."]
     pub fn get(&self, absolute_position: usize) -> Option<GpuMatch> {
@@ -409,6 +470,44 @@ impl GpuMatchTable {
             .zip(self.entries.iter().copied())
             .map(|(position, entry)| decode_match(position, entry))
     }
+}
+
+fn validate_device_table_length(actual: usize, expected: u32) -> Result<(), GpuMatchError> {
+    if actual != expected as usize {
+        return Err(GpuMatchError::InvalidDeviceTableLength { expected, actual });
+    }
+    Ok(())
+}
+
+/// The host enforces the packed format and input/window geometry. Once a
+/// table is published, neither the public accessors nor the compressor need
+/// to revalidate its entries. The device remains responsible for match equality.
+#[inline]
+fn validate_device_entry(
+    position: u32,
+    entry: u32,
+    input_len: u32,
+    max_dist: u32,
+) -> Result<(), GpuMatchError> {
+    if entry != 0 {
+        let length = entry & 0xffff;
+        let distance = entry >> 16;
+        if !(3..=MAX_MATCH).contains(&length)
+            || length > input_len - position
+            || distance == 0
+            || distance >= max_dist
+            || distance > position
+        {
+            return Err(GpuMatchError::InvalidDeviceMatch {
+                position,
+                length,
+                distance,
+                input_len,
+                max_dist,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -576,14 +675,12 @@ impl GpuWorkspace {
             .get_mapped_range()
             .map_err(|error| GpuMatchError::caused_by("GPU mapped range failed", error))?;
         for dispatch in &batch.dispatches {
-            let entries = mapped[dispatch.download.clone()]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes)
-                .collect();
-            batch.tables[dispatch.input.input_index] = GpuMatchTable { entries };
+            let words = mapped[dispatch.download.clone()].as_chunks::<4>().0;
+            batch.tables[dispatch.input.input_index] = GpuMatchTable::from_device_words(
+                words,
+                dispatch.input.input_len,
+                dispatch.input.params[1],
+            )?;
         }
         drop(mapped);
         download.unmap();
@@ -2539,6 +2636,86 @@ mod tests {
     }
 
     #[test]
+    fn device_match_tables_reject_invalid_geometry_before_publication() -> Result<(), GpuMatchError>
+    {
+        const SIZE: u32 = 300;
+        const DISTANCE_LIMIT: u32 = 32;
+        // Missing or surplus words cannot be accepted as a partial table.
+        for actual in [0, SIZE as usize - 1, SIZE as usize + 1] {
+            assert!(
+                matches!(GpuMatchTable::from_device_entries(vec![0; actual], SIZE, DISTANCE_LIMIT), Err(GpuMatchError::InvalidDeviceTableLength { expected: SIZE, actual: count }) if count == actual)
+            );
+        }
+        // Each entry independently violates exactly one wire-domain invariant.
+        for (position, length, distance) in [
+            (0, 3, 1),
+            (10, 3, 0),
+            (10, 0, 1),
+            (10, 2, 1),
+            (10, MAX_MATCH + 1, 1),
+            (SIZE - 2, 3, 1),
+            (40, 3, DISTANCE_LIMIT),
+            (40, 3, DISTANCE_LIMIT + 1),
+        ] {
+            let mut entries = vec![0; SIZE as usize];
+            entries[position as usize] = (distance << 16) | length;
+            assert!(
+                matches!(GpuMatchTable::from_device_entries(entries, SIZE, DISTANCE_LIMIT), Err(GpuMatchError::InvalidDeviceMatch { position: p, length: l, distance: d, .. }) if (p,l,d) == (position,length,distance))
+            );
+        }
+        let mut entries = vec![0; SIZE as usize];
+        entries[1] = (1 << 16) | MAX_MATCH;
+        entries[31] = ((DISTANCE_LIMIT - 1) << 16) | MAX_MATCH;
+        entries[SIZE as usize - 3] = (1 << 16) | 3;
+        let table = GpuMatchTable::from_device_entries(entries, SIZE, DISTANCE_LIMIT)?;
+        assert_eq!(
+            table.get(1),
+            Some(GpuMatch {
+                length: MAX_MATCH,
+                start: 0
+            })
+        );
+        assert_eq!(
+            table.get(31),
+            Some(GpuMatch {
+                length: MAX_MATCH,
+                start: 0
+            })
+        );
+        assert_eq!(
+            table.get(SIZE as usize - 3),
+            Some(GpuMatch {
+                length: 3,
+                start: SIZE - 4
+            })
+        );
+        assert_eq!(table.iter().len(), SIZE as usize);
+        Ok(())
+    }
+
+    #[test]
+    fn device_word_copy_preserves_full_packed_distance_domain() -> Result<(), GpuMatchError> {
+        const POSITION: u32 = u16::MAX as u32;
+        const SIZE: u32 = POSITION + 3;
+        let mut words = vec![[0u8; 4]; SIZE as usize];
+        words[POSITION as usize] = ((POSITION << 16) | 3).to_le_bytes();
+        let table = GpuMatchTable::from_device_words(&words, SIZE, PACKED_DISTANCE_LIMIT)?;
+        assert_eq!(
+            table.get(POSITION as usize),
+            Some(GpuMatch {
+                length: 3,
+                start: 0
+            })
+        );
+        words[0] = ((1u32 << 16) | 3).to_le_bytes();
+        assert!(matches!(
+            GpuMatchTable::from_device_words(&words, SIZE, PACKED_DISTANCE_LIMIT),
+            Err(GpuMatchError::InvalidDeviceMatch { position: 0, .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn packed_distances_preserve_zero_and_window_boundaries() -> Result<(), GpuMatchError> {
         // The first triple starts at zero, then repeat at distances straddling the window.
         let mut input = b"abc".to_vec();
@@ -2551,10 +2728,9 @@ mod tests {
         assert_eq!(predecessor_distance(&words, 32_505), 32_505);
         assert_eq!(predecessor_distance(&words, 65_011), 0);
         assert_eq!(words.len(), (input.len() - 2).div_ceil(2));
-        let result = GpuMatchTable {
-            entries: vec![0, (1 << 16) | 3, 0],
-        };
-        assert_eq!(result.len(), 3);
+        let result =
+            GpuMatchTable::from_device_entries(vec![0, (1 << 16) | 3, 0, 0], 4, DEFAULT_MAX_DIST)?;
+        assert_eq!(result.len(), 4);
         assert_eq!(result.get(0), Some(GpuMatch::default()));
         assert_eq!(
             result.get(1),
@@ -2563,7 +2739,7 @@ mod tests {
                 start: 0
             })
         );
-        assert_eq!(result.get(3), None);
+        assert_eq!(result.get(4), None);
         assert_eq!(
             result.iter().collect::<Vec<_>>(),
             (0..result.len())
