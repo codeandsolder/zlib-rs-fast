@@ -527,6 +527,17 @@ impl CudaBackend {
             .compress(input, limit, config, budget, schedule, distance)
     }
 
+    pub(super) fn decompress_zlib_exact(
+        &self,
+        source: &[u8],
+        expected: usize,
+    ) -> Result<Vec<u8>, GpuMatchError> {
+        self.resident
+            .as_ref()
+            .ok_or_else(|| GpuMatchError::Message("resident CUDA decoder not selected".into()))?
+            .decompress_zlib_exact(source, expected)
+    }
+
     pub(super) fn recompress_zlib(
         &self,
         input: &[u8],

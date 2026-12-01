@@ -698,6 +698,28 @@ impl GpuMatchSearcher {
         (8..=15).contains(&config.window_bits) && self.supports_resident(config)
     }
 
+    /// Decode one zlib member of a known exact length on resident CUDA.
+    ///
+    /// The output is returned only after length and Adler-32 validation.
+    /// Currently limited to one bounded resident window (64 MiB).
+    ///
+    /// # Errors
+    /// Returns an error for an invalid member, length, backend or device failure.
+    #[cfg(feature = "cuda")]
+    pub fn decompress_zlib_exact(
+        &self,
+        source: &[u8],
+        expected: usize,
+    ) -> Result<Vec<u8>, GpuMatchError> {
+        match &self.backend {
+            GpuBackend::Cuda(backend) => backend.decompress_zlib_exact(source, expected),
+            #[cfg(feature = "vulkan")]
+            GpuBackend::Vulkan(_) => {
+                Err(GpuMatchError::Message("CUDA backend not selected".into()))
+            }
+        }
+    }
+
     /// Index, decode and recompress a zlib member in bounded GPU windows.
     /// A resource-bounded device index falls back to the exact streaming
     /// structural scanner when necessary. On success the source Adler is verified.

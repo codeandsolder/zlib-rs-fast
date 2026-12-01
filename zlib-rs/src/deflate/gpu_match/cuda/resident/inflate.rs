@@ -737,6 +737,83 @@ enum DeviceAttempt {
 }
 
 impl ResidentPool {
+    /// Decode one independently framed member with a known, bounded output size.
+    pub(in crate::deflate::gpu_match::cuda) fn decompress_zlib_exact(
+        &self,
+        source: &[u8],
+        expected: usize,
+    ) -> Result<Vec<u8>, GpuMatchError> {
+        if expected > MAX_WINDOW {
+            return Err(GpuMatchError::Message(
+                "CUDA exact decode exceeds maximum window".into(),
+            ));
+        }
+        let limit = u32::try_from(expected).map_err(failure)?;
+        let indexed_source = if index::eligible(source) {
+            source.len()
+        } else {
+            0
+        };
+        self.acquire(LaneCapacity::transcode(expected.max(1), indexed_source))?
+            .run(|encoder| {
+                let mut scan = if indexed_source != 0 {
+                    match encoder.decoder.device_index(source, limit, limit.max(1))? {
+                        Some(index) => ScanAhead::device(index, indexed_source),
+                        None => ScanAhead::new(source, limit, indexed_source).map_err(|code| {
+                            GpuMatchError::Message(format!("zlib index: {code:?}"))
+                        })?,
+                    }
+                } else {
+                    ScanAhead::new(source, limit, 0)
+                        .map_err(|code| GpuMatchError::Message(format!("zlib index: {code:?}")))?
+                };
+                scan.fill_to(expected)
+                    .map_err(|code| GpuMatchError::Message(format!("zlib index: {code:?}")))?;
+                let checksum = scan
+                    .adler()
+                    .ok_or_else(|| GpuMatchError::Message("incomplete zlib member".into()))?;
+                if scan.decoded() != expected {
+                    return Err(GpuMatchError::Message(
+                        "unexpected zlib decoded length".into(),
+                    ));
+                }
+                let mut w = encoder
+                    .decoder
+                    .workspace
+                    .lock()
+                    .map_err(GpuMatchError::poisoned)?;
+                w.raw
+                    .reserve((expected + CARRY_BYTES).next_multiple_of(4))?;
+                encoder
+                    .stream
+                    .memset_zeros(w.error.write()?)
+                    .map_err(failure)?;
+                let mut cursor = Cursor::default();
+                encoder
+                    .decoder
+                    .decode_to(&mut w, source, &scan, &mut cursor, limit)?;
+                let errors = encoder
+                    .stream
+                    .clone_dtoh(&w.error.read()?.slice(..1))
+                    .map_err(failure)?;
+                if errors != [0] || cursor.decoded != limit {
+                    return Err(GpuMatchError::Message("CUDA inflate failed".into()));
+                }
+                let output = if expected == 0 {
+                    Vec::new()
+                } else {
+                    encoder
+                        .stream
+                        .clone_dtoh(&w.raw.read()?.slice(..expected))
+                        .map_err(failure)?
+                };
+                if crate::adler32::adler32(1, &output) != checksum {
+                    return Err(GpuMatchError::Message("zlib Adler-32 mismatch".into()));
+                }
+                Ok(output)
+            })
+    }
+
     pub(in crate::deflate::gpu_match::cuda) fn recompress_zlib(
         &self,
         source: &[u8],
