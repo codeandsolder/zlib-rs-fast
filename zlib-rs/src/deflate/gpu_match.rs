@@ -618,28 +618,28 @@ impl VulkanDevice {
     }
 }
 
-/// If staging writes succeeded before an upload failed, drain those writes
-/// without dispatching a shader on partial input. Preserve the first failure
-/// as the source, including a failure to drain in the diagnostic.
+/// An upload or submission failure followed by a failed queue drain.
+/// Preserve the original operation as the source and report the drain error
+/// as well: the queue can no longer be trusted to release staged resources.
 #[derive(Debug)]
-struct VulkanUploadCleanupError {
-    upload: GpuMatchError,
+struct VulkanSubmissionCleanupError {
+    primary: GpuMatchError,
     cleanup: GpuMatchError,
 }
 
-impl fmt::Display for VulkanUploadCleanupError {
+impl fmt::Display for VulkanSubmissionCleanupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{}; flushing staged writes also failed: {}",
-            self.upload, self.cleanup
+            self.primary, self.cleanup
         )
     }
 }
 
-impl core::error::Error for VulkanUploadCleanupError {
+impl core::error::Error for VulkanSubmissionCleanupError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(&self.upload)
+        Some(&self.primary)
     }
 }
 
@@ -1263,12 +1263,52 @@ enum GpuBackend {
     Cuda(cuda::CudaBackend),
 }
 
+/// Only a complete submission/readback returns a workspace to this slot.
+/// If staged resources cannot be drained, prevent further allocation on the
+/// same queue instead of allowing an unbounded sequence of failed batches.
+enum VulkanWorkspaceSlot {
+    Vacant,
+    Ready(Box<GpuWorkspace>),
+    Retired(Arc<VulkanSubmissionCleanupError>),
+}
+
+impl VulkanWorkspaceSlot {
+    fn take(&mut self, device: &VulkanDevice) -> Result<Box<GpuWorkspace>, GpuMatchError> {
+        if let Self::Retired(error) = self {
+            return Err(GpuMatchError::caused_by(
+                "Vulkan workspace retired",
+                Arc::clone(error),
+            ));
+        }
+        match core::mem::replace(self, Self::Vacant) {
+            Self::Ready(workspace) => Ok(workspace),
+            Self::Vacant => GpuWorkspace::new(device).map(Box::new),
+            Self::Retired(_) => unreachable!("retired workspace rejected before taking ownership"),
+        }
+    }
+
+    fn submission_failed(
+        &mut self,
+        primary: GpuMatchError,
+        cleanup: Result<(), GpuMatchError>,
+    ) -> GpuMatchError {
+        match cleanup {
+            Ok(()) => primary,
+            Err(cleanup) => {
+                let error = Arc::new(VulkanSubmissionCleanupError { primary, cleanup });
+                *self = Self::Retired(Arc::clone(&error));
+                GpuMatchError::caused_by("Vulkan submission and cleanup failed", error)
+            }
+        }
+    }
+}
+
 struct VulkanBackend {
     device: VulkanDevice,
     queue: Queue,
     packed_pipeline: ComputePipeline,
     aligned_pipeline: ComputePipeline,
-    workspace: Mutex<Option<GpuWorkspace>>,
+    workspace: Mutex<VulkanWorkspaceSlot>,
 }
 
 impl GpuMatchSearcher {
@@ -1677,7 +1717,9 @@ impl VulkanBackend {
         let packed_pipeline = create_pipeline(false)?;
         let aligned_pipeline = create_pipeline(true)?;
 
-        let workspace = Mutex::new(Some(GpuWorkspace::new(&device)?));
+        let workspace = Mutex::new(VulkanWorkspaceSlot::Ready(Box::new(GpuWorkspace::new(
+            &device,
+        )?)));
         Ok((
             Self {
                 device,
@@ -1692,10 +1734,7 @@ impl VulkanBackend {
 
     fn execute(&self, batch: &mut GpuBatch, max_buffer_size: u64) -> Result<(), GpuMatchError> {
         let mut reusable = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
-        let mut workspace = match reusable.take() {
-            Some(workspace) => workspace,
-            None => GpuWorkspace::new(&self.device)?,
-        };
+        let mut workspace = reusable.take(&self.device)?;
         self.device.check_alive()?;
         workspace.ensure_batch(&self.device, &batch.layout, max_buffer_size)?;
         // Record commands before staging writes so an encoding failure
@@ -1705,32 +1744,33 @@ impl VulkanBackend {
             .checked("Vulkan command encoding failed", |device| {
                 self.encode_batch(device, &workspace, &batch.dispatches)
             })?;
-        let uploaded = self.device.checked("Vulkan upload failed", |_| {
-            workspace.upload(&self.queue, &batch.dispatches)
-        });
-        if let Err(upload) = uploaded {
-            // Flush any successfully queued prefix, but never execute the
-            // compute commands on incompletely uploaded input.
-            return match self
+        let submitted = self
+            .device
+            .checked("Vulkan upload failed", |_| {
+                workspace.upload(&self.queue, &batch.dispatches)
+            })
+            .and_then(|()| {
+                self.device.checked("Vulkan queue submission failed", |_| {
+                    self.queue.submit(Some(commands))
+                })
+            });
+        if let Err(primary) = submitted {
+            // Some writes may already be staged even if upload or submit
+            // failed. Flush them without dispatching further compute work,
+            // and wait for retirement before releasing their workspace.
+            let cleanup = self
                 .device
                 .checked("Vulkan staged-write cleanup failed", |_| {
                     self.queue.submit([])
-                }) {
-                Ok(_) => Err(upload),
-                Err(cleanup) => Err(GpuMatchError::caused_by(
-                    "Vulkan upload and cleanup failed",
-                    VulkanUploadCleanupError { upload, cleanup },
-                )),
-            };
+                })
+                .and_then(|_| self.device.poll());
+            return Err(reusable.submission_failed(primary, cleanup));
         }
-        self.device.checked("Vulkan queue submission failed", |_| {
-            self.queue.submit(Some(commands))
-        })?;
         // Do not republish a workspace after any failure. A failed poll or
         // map leaves the mapping state uncertain; wgpu cancels mappings on
         // drop. Only a successful readback and unmap permit reuse.
         workspace.readback(&self.device, batch)?;
-        *reusable = Some(workspace);
+        *reusable = VulkanWorkspaceSlot::Ready(workspace);
         drop(reusable);
         Ok(())
     }
@@ -2266,15 +2306,48 @@ fn hash3(bytes: &[u8]) -> usize {
 mod tests {
     use super::*;
 
-    fn assert_vulkan_validation_error(error: &GpuMatchError, operation: &'static str) {
+    fn assert_vulkan_validation_error<T>(
+        result: Result<T, GpuMatchError>,
+        operation: &'static str,
+    ) -> Result<(), GpuMatchError> {
         use core::error::Error;
-        assert!(matches!(error, GpuMatchError::Operation { context, .. } if *context == operation));
+        let error = result
+            .err()
+            .ok_or_else(|| GpuMatchError::Message(format!("{operation} unexpectedly succeeded")))?;
+        assert!(
+            matches!(&error, GpuMatchError::Operation { context, .. } if *context == operation),
+            "{error}"
+        );
         assert!(matches!(
             error
                 .source()
                 .and_then(|source| source.downcast_ref::<wgpu::Error>()),
             Some(wgpu::Error::Validation { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_failed_staging_cleanup_retires_slot() {
+        use core::error::Error;
+        let mut slot = VulkanWorkspaceSlot::Vacant;
+        let primary = GpuMatchError::Message("upload fixture".into());
+        let error = slot.submission_failed(primary, Ok(()));
+        assert!(matches!(&error, GpuMatchError::Message(message) if message == "upload fixture"));
+        assert!(matches!(slot, VulkanWorkspaceSlot::Vacant));
+        let error =
+            slot.submission_failed(error, Err(GpuMatchError::Message("cleanup fixture".into())));
+        let VulkanWorkspaceSlot::Retired(retirement) = slot else {
+            unreachable!("failed drain must retire slot");
+        };
+        assert_eq!(retirement.primary.to_string(), "upload fixture");
+        assert_eq!(retirement.cleanup.to_string(), "cleanup fixture");
+        assert!(
+            error
+                .source()
+                .and_then(Error::source)
+                .is_some_and(|source| source.to_string() == "upload fixture")
+        );
     }
 
     #[test]
@@ -2285,25 +2358,23 @@ mod tests {
         // Storage plus MAP_READ requires an optional feature not enabled by
         // this backend. Exercise a real backend validation error, not a
         // mocked result or an allocation that might exhaust physical VRAM.
-        let invalid = device.create_buffer(
-            "invalid mapped storage",
-            BufferUsages::STORAGE | BufferUsages::MAP_READ,
-            4,
-        );
-        let error = invalid
-            .err()
-            .ok_or_else(|| GpuMatchError::Message("invalid buffer unexpectedly accepted".into()))?;
-        assert_vulkan_validation_error(&error, "Vulkan buffer allocation failed");
-        let shader = device.checked("Vulkan shader creation failed", |raw| {
-            raw.create_shader_module(ShaderModuleDescriptor {
-                label: Some("invalid shader fixture"),
-                source: wgpu::ShaderSource::Wgsl("not a shader".into()),
-            })
-        });
-        let error = shader
-            .err()
-            .ok_or_else(|| GpuMatchError::Message("invalid shader unexpectedly accepted".into()))?;
-        assert_vulkan_validation_error(&error, "Vulkan shader creation failed");
+        assert_vulkan_validation_error(
+            device.create_buffer(
+                "invalid mapped storage",
+                BufferUsages::STORAGE | BufferUsages::MAP_READ,
+                4,
+            ),
+            "Vulkan buffer allocation failed",
+        )?;
+        assert_vulkan_validation_error(
+            device.checked("Vulkan shader creation failed", |raw| {
+                raw.create_shader_module(ShaderModuleDescriptor {
+                    label: Some("invalid shader fixture"),
+                    source: wgpu::ShaderSource::Wgsl("not a shader".into()),
+                })
+            }),
+            "Vulkan shader creation failed",
+        )?;
         let valid = device.create_buffer("valid storage", BufferUsages::STORAGE, 4)?;
         assert_eq!(valid.size(), 4);
         Ok(())
@@ -2327,53 +2398,95 @@ mod tests {
                 &limits,
             )
         };
-        let mut invalid = make_batch()?;
-        invalid.dispatches[0].input_offset = 1;
-        let result = backend.execute(&mut invalid, limits.max_buffer_size);
-        let error = result.err().ok_or_else(|| {
-            GpuMatchError::Message("invalid bind group unexpectedly accepted".into())
-        })?;
-        assert_vulkan_validation_error(&error, "Vulkan command encoding failed");
-        assert!(
-            backend
-                .workspace
-                .lock()
-                .map_err(GpuMatchError::poisoned)?
-                .is_none()
-        );
         let mut valid = make_batch()?;
         backend.execute(&mut valid, limits.max_buffer_size)?;
         let expected = valid.tables[0].entries.clone();
-        {
-            let mut slot = backend.workspace.lock().map_err(GpuMatchError::poisoned)?;
-            let workspace = slot.as_mut().ok_or_else(|| {
-                GpuMatchError::Message("expected reusable Vulkan workspace".into())
-            })?;
-            // The copy succeeds, but requesting a map on this buffer must
-            // fail before the host waits on the callback.
-            let capacity = workspace.download.capacity;
-            workspace.download.buffer = backend.device.create_buffer(
-                "unmappable download fixture",
-                BufferUsages::COPY_DST,
-                capacity,
-            )?;
+        enum Failure {
+            Encoding,
+            Upload,
+            Map,
         }
-        let mut invalid = make_batch()?;
-        let result = backend.execute(&mut invalid, limits.max_buffer_size);
-        let error = result
+        for (phase, context) in [
+            (Failure::Encoding, "Vulkan command encoding failed"),
+            (Failure::Upload, "Vulkan upload failed"),
+            (Failure::Map, "Vulkan map request failed"),
+        ] {
+            let mut invalid = make_batch()?;
+            {
+                let mut slot = backend.workspace.lock().map_err(GpuMatchError::poisoned)?;
+                let VulkanWorkspaceSlot::Ready(workspace) = &mut *slot else {
+                    return Err(GpuMatchError::Message(
+                        "expected reusable Vulkan workspace".into(),
+                    ));
+                };
+                match phase {
+                    Failure::Encoding => invalid.dispatches[0].input_offset = 1,
+                    // Read-only storage is valid for binding but not upload.
+                    // Other queued writes must be drained before recovery.
+                    Failure::Upload => {
+                        workspace.input.buffer = backend.device.create_buffer(
+                            "non-uploadable input fixture",
+                            BufferUsages::STORAGE,
+                            workspace.input.capacity,
+                        )?
+                    }
+                    // Copy is valid but mapping must be rejected before wait.
+                    Failure::Map => {
+                        workspace.download.buffer = backend.device.create_buffer(
+                            "unmappable download fixture",
+                            BufferUsages::COPY_DST,
+                            workspace.download.capacity,
+                        )?
+                    }
+                }
+            }
+            assert_vulkan_validation_error(
+                backend.execute(&mut invalid, limits.max_buffer_size),
+                context,
+            )?;
+            assert!(matches!(
+                *backend.workspace.lock().map_err(GpuMatchError::poisoned)?,
+                VulkanWorkspaceSlot::Vacant
+            ));
+            let mut valid = make_batch()?;
+            backend.execute(&mut valid, limits.max_buffer_size)?;
+            assert_eq!(valid.tables[0].entries, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan compute adapter"]
+    fn vulkan_destroyed_device_retains_loss_reason() -> Result<(), GpuMatchError> {
+        use core::error::Error;
+        let (backend, _) = VulkanBackend::new(None)?;
+        backend.device.raw.destroy();
+        let error = backend.device.poll().err().ok_or_else(|| {
+            GpuMatchError::Message("destroyed device was not reported lost".into())
+        })?;
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<VulkanDeviceLost>()),
+            Some(VulkanDeviceLost {
+                reason: DeviceLostReason::Destroyed,
+                ..
+            })
+        ));
+        let error = backend
+            .device
+            .create_buffer("rejected after destruction", BufferUsages::STORAGE, 4)
             .err()
-            .ok_or_else(|| GpuMatchError::Message("invalid map unexpectedly accepted".into()))?;
-        assert_vulkan_validation_error(&error, "Vulkan map request failed");
-        assert!(
-            backend
-                .workspace
-                .lock()
-                .map_err(GpuMatchError::poisoned)?
-                .is_none()
-        );
-        let mut valid = make_batch()?;
-        backend.execute(&mut valid, limits.max_buffer_size)?;
-        assert_eq!(valid.tables[0].entries, expected);
+            .ok_or_else(|| GpuMatchError::Message("destroyed device accepted allocation".into()))?;
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<VulkanDeviceLost>()),
+            Some(VulkanDeviceLost {
+                reason: DeviceLostReason::Destroyed,
+                ..
+            })
+        ));
         Ok(())
     }
 
