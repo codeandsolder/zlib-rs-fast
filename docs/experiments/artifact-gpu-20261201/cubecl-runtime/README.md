@@ -17,3 +17,9 @@ Promising portable kernel frontend. Do not replace the proven native CUDA DMA/UM
 Source locations at the pinned revision: crates/cubecl-runtime/src/client.rs, crates/cubecl-wgpu/src/backend/vulkan.rs and compute/stream.rs, crates/cubecl-cuda/src/compute/events.rs and runtime.rs.
 
 See [ZFS offload prior art](../zfs-offload/README.md) for a separate filesystem-level integration investigation.
+
+## Build and sample status
+
+On 2026-12-01, re-exported 292 verified Acer CAS blobs (116,668,397 bytes) and 435 verified Asus CAS blobs (260,111,683 bytes); exact sample identities in samples/. Managed CUDA build initially failed with scheduler HTTP 409. Managed retry reached CUDA/LLVM dependencies; Vulkan retry reached WGPU/SPIR-V dependencies. Neither completed within the evaluation session. Both scoped build containers stopped; temporary exports/build directories removed. No measured CubeCL runtime performance or completed kernel validation yet.
+
+Reproduce with nightly-2026-11-26 and the existing managed compiler: build this standalone crate with --locked --release --no-default-features --features vulkan (Acer) or cuda (Asus). Export verified samples and a text manifest of file paths; run cubecl-runtime-experiment integrated|cuda MANIFEST 1|8|24 3.
