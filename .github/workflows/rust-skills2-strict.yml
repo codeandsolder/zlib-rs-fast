@@ -27,7 +27,7 @@ jobs:
     name: Zlib strict merge gate
     needs: [strict-rust, strict-rust-optional]
     if: ${{ always() }}
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@755a5b4fc0fa9b9c6f9361e578288440523ac19a # main
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@877a91d0f5d259eea5811823351df1fed4a8f738 # main
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: |
