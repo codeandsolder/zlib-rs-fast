@@ -1295,6 +1295,7 @@ mod tests {
                 lane.capacity
             );
         }
+        drop(state);
         Ok(())
     }
 

@@ -2,6 +2,7 @@ use super::{
     GpuBatch, GpuMatchError, GpuMatchTable, GpuTranscodeOptions, GpuTranscodeResult, InputLayout,
     MAX_MATCH, PreparedGpuInput, ResidentSchedule, WORKGROUP_SIZE,
 };
+use core::fmt::Write as _;
 use cudarc::{
     driver::{
         CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PushKernelArg,
@@ -387,7 +388,6 @@ impl CudaBackend {
             source.push_str(include_str!("resident.cu"));
             source.push_str(include_str!("resident_parallel.cu"));
             source.push_str(include_str!("../../inflate/gpu/inflate.cu"));
-            use core::fmt::Write as _;
             writeln!(source, "\n#define INFLATE_SEGMENT_TARGET {}u\n#define INFLATE_INDEX_TILE_BITS {INFLATE_INDEX_TILE_BITS}u\n#define INFLATE_INDEX_MAX_TOKEN_BITS {INFLATE_INDEX_MAX_TOKEN_BITS}u", crate::inflate::gpu_index::INDEX_SEGMENT_TARGET_BYTES).map_err(failure)?;
             source.push_str(include_str!("../../inflate/gpu/index.cu"));
         }
