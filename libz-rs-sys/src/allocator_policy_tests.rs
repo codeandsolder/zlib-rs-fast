@@ -87,7 +87,7 @@ fn allocator_policy_uses_abi_features_not_core_features() {
     let code = unsafe {
         compress2_z(
             output.as_mut_ptr(),
-            &mut size,
+            &raw mut size,
             input.as_ptr(),
             input.len(),
             6,
@@ -101,7 +101,7 @@ fn allocator_policy_uses_abi_features_not_core_features() {
         let code = unsafe {
             uncompress_z(
                 restored.as_mut_ptr(),
-                &mut restored_size,
+                &raw mut restored_size,
                 output.as_ptr(),
                 size,
             )
@@ -162,7 +162,7 @@ fn allocator_policy_one_shot_compression_uses_explicit_callbacks() {
         Some(failing_allocator(&mut calls)),
     );
     assert_eq!(status, ReturnCode::MemError);
-    assert!(produced.is_empty());
+    assert_eq!(produced, []);
     assert_eq!(calls, 1);
 }
 
@@ -172,12 +172,12 @@ fn allocator_policy_one_shot_inflate_is_allocation_free() {
     let encoded = [0x78, 0x9c, 0x03, 0, 0, 0, 0, 1];
     let mut output = [0u8; 1];
     let mut size = output.len();
-    // SAFETY: the input, output and length are live and disjoint.
     assert_eq!(
+        // SAFETY: the input, output and length are live and disjoint.
         unsafe {
             uncompress_z(
                 output.as_mut_ptr(),
-                &mut size,
+                &raw mut size,
                 encoded.as_ptr(),
                 encoded.len(),
             )
