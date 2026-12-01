@@ -132,7 +132,7 @@ impl<T> Pool<T> {
 
     pub(super) fn stats(&self) -> Result<crate::GpuCudaStats, GpuMatchError> {
         let state = self.lock()?;
-        let stats = crate::GpuCudaStats {
+        let snapshot = crate::GpuCudaStats {
             memory_budget_bytes: self.budget,
             memory_ceiling_bytes: self.hard_limit,
             reserved_bytes: state.reserved,
@@ -144,7 +144,7 @@ impl<T> Pool<T> {
             dense_idle: state.idle.iter().any(|cached| cached.capacity.dense()),
         };
         drop(state);
-        Ok(stats)
+        Ok(snapshot)
     }
 
     pub(super) fn acquire(
