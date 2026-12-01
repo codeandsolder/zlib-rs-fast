@@ -38,6 +38,7 @@ impl Window<'_> {
     }
 
     /// Return at most `max_len` bytes of history ending at `end`, in logical input order.
+    #[cfg(any(test, feature = "__internal-api"))]
     pub fn recent_history(&self, end: usize, max_len: usize) -> &[u8] {
         let window = self.filled();
         assert!(
@@ -123,6 +124,7 @@ impl Window<'_> {
     ///
     /// `ptr` must satisfy the same storage/lifetime requirements as `from_raw_parts`, must not
     /// overlap this window, and must remain uniquely owned by the returned window.
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(crate) unsafe fn clone_to<'dst>(&self, ptr: *mut u8) -> Window<'dst> {
         let mut cloned = Window {
             // SAFETY: clone_to requires independent writable backing of exactly this size.

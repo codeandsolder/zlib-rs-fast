@@ -96,6 +96,7 @@ impl SymBuf<'_> {
     ///
     /// `ptr` must be valid for writes of `self.buf.len()` bytes, must not overlap the source, and
     /// must remain alive and uniquely owned for the returned destination lifetime.
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(crate) const unsafe fn clone_to<'dst>(&self, ptr: *mut u8) -> SymBuf<'dst> {
         // SAFETY: filled is an initialized prefix; the caller supplies disjoint writable
         // destination storage with at least the source allocation's capacity.

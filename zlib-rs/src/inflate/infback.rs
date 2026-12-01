@@ -445,7 +445,6 @@ pub(super) fn decode_back(
             | Mode::Comment
             | Mode::HCrc
             | Mode::Sync
-            | Mode::Mem
             | Mode::Length
             | Mode::TypeDo
             | Mode::CopyBlock

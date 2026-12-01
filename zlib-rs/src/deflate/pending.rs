@@ -26,6 +26,7 @@ impl Pending<'_> {
     }
 
     #[inline]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(crate) const fn len(&self) -> usize {
         self.count
     }
@@ -115,6 +116,7 @@ impl Pending<'_> {
     ///
     /// `ptr` must be valid for writes of `self.buf.len()` bytes, must not overlap the source, and
     /// must remain alive and uniquely owned for the returned destination lifetime.
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(crate) unsafe fn clone_to<'dst>(&self, ptr: *mut u8) -> Pending<'dst> {
         // SAFETY: clone_to provides independent writable destination storage for the
         // complete allocation; its bytes may start uninitialized.

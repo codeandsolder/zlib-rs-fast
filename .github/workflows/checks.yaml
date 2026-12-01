@@ -40,6 +40,10 @@ jobs:
         cargo test --locked --workspace --lib --features gzprintf
         cargo test --locked -p flate2 --tests
         cargo test --locked -p zlib-rs --features __internal-api --doc
+        cargo check --locked -p zlib-rs --lib
+        cargo check --locked -p zlib-rs --lib --no-default-features
+        cargo check --locked -p zlib-rs --lib --no-default-features --features c-allocator
+        cargo check --locked -p zlib-rs --lib --no-default-features --features rust-allocator
         cargo check --locked -p zlib-rs --no-default-features --features rust-allocator,__internal-api
         cargo test --locked -p libz-rs-sys --no-default-features --features std,c-allocator --lib allocator_policy
         cargo test --locked -p libz-rs-sys --no-default-features --features std --lib allocator_policy

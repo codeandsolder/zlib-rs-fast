@@ -14,6 +14,7 @@ pub struct WeakSliceMut<'a, T> {
 impl<T> WeakSliceMut<'_, T> {
     /// Retain a mutable slice's exclusive lifetime without permanently
     /// materializing a Rust reference to its backing allocation.
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(crate) const fn from_mut_slice(slice: &mut [T]) -> WeakSliceMut<'_, T> {
         WeakSliceMut {
             ptr: slice.as_mut_ptr(),
@@ -38,6 +39,7 @@ impl<T> WeakSliceMut<'_, T> {
         }
     }
 
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(crate) const fn into_raw_parts(self) -> (*mut T, usize) {
         (self.ptr, self.len)
     }
@@ -119,6 +121,7 @@ impl<T, const N: usize> WeakArrayMut<'_, T, N> {
         unsafe { core::slice::from_raw_parts_mut(self.ptr.cast(), N) }
     }
 
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(crate) const fn as_ptr(&self) -> *const [T; N] {
         self.ptr
     }

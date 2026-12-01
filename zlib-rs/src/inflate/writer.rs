@@ -4,6 +4,7 @@ use core::ops::Range;
 
 use crate::weak_slice::WeakSliceMut;
 
+#[cfg(any(test, feature = "__internal-api"))]
 use super::window::BackWindow;
 
 // A short overlapping match is cheaper to advance byte-by-byte than to
@@ -49,6 +50,7 @@ impl<'a> Writer<'a> {
     /// # Safety
     /// The first filled bytes of buf must have been initialized.
     #[inline]
+    #[cfg(any(test, feature = "__internal-api"))]
     unsafe fn from_initialized_prefix(buf: &'a mut [MaybeUninit<u8>], filled: usize) -> Self {
         assert!(
             filled <= buf.len(),
@@ -469,6 +471,7 @@ impl<'a> Writer<'a> {
     /// `source_start..source_start + length` must contain initialized bytes. The range may overlap
     /// the destination; this uses memmove semantics.
     #[inline]
+    #[cfg(any(test, feature = "__internal-api"))]
     unsafe fn extend_from_backing(&mut self, source_start: usize, length: usize) {
         assert!(
             source_start <= self.capacity() && length <= self.capacity() - source_start,
@@ -495,11 +498,13 @@ impl<'a> Writer<'a> {
 /// are being written. `previous_history` snapshots how much of the previous callback window is
 /// valid; current output always starts again at index zero after a flush, so Back mode does not need
 /// the ordinary circular-window `next` cursor.
+#[cfg(any(test, feature = "__internal-api"))]
 pub struct BackWriter<'a> {
     writer: Writer<'a>,
     previous_history: usize,
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 impl<'a> BackWriter<'a> {
     #[inline]
     pub(crate) fn new(window: &'a mut BackWindow<'_>, filled: usize) -> Self {
