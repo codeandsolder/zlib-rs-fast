@@ -1099,6 +1099,31 @@ mod tests {
         Ok(())
     }
 
+    fn assert_resident_roundtrip(
+        pool: &ResidentPool,
+        input: &[u8],
+        budget: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (output, code) = pool.compress(
+            input,
+            crate::compress_bound(input.len()),
+            DeflateConfig::new(6),
+            budget,
+            ResidentSchedule {
+                window: NonZeroUsize::new(MIB).ok_or("window")?,
+                parallel: false,
+            },
+            32_506,
+        )?;
+        assert_eq!(code, ReturnCode::Ok);
+        let mut decoded = vec![0; input.len()];
+        let (actual, code) =
+            crate::decompress_slice(&mut decoded, &output, crate::InflateConfig::default());
+        assert_eq!(code, ReturnCode::Ok);
+        assert_eq!(actual, input);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires CUDA hardware and NVRTC"]
     fn cuda_resident_failed_lease_releases_reservation_and_reacquires()
@@ -1115,30 +1140,13 @@ mod tests {
             ))
         });
         assert!(result.is_err());
-        let stats = pool.pool.stats();
+        let stats = pool.pool.stats()?;
         assert_eq!(
             (stats.active_lanes, stats.idle_lanes, stats.reserved_bytes),
             (0, 0, 0)
         );
-        let input = b"resident retry after retirement".repeat(2048);
-        let (output, code) = pool.compress(
-            &input,
-            crate::compress_bound(input.len()),
-            DeflateConfig::new(6),
-            128,
-            ResidentSchedule {
-                window: NonZeroUsize::new(MIB).ok_or("window")?,
-                parallel: false,
-            },
-            32_506,
-        )?;
-        assert_eq!(code, ReturnCode::Ok);
-        let mut decoded = vec![0; input.len()];
-        let (actual, code) =
-            crate::decompress_slice(&mut decoded, &output, crate::InflateConfig::default());
-        assert_eq!(code, ReturnCode::Ok);
-        assert_eq!(actual, input);
-        let stats = pool.pool.stats();
+        assert_resident_roundtrip(pool, &b"resident retry after retirement".repeat(2048), 128)?;
+        let stats = pool.pool.stats()?;
         assert_eq!(
             (stats.active_lanes, stats.idle_lanes, stats.reserved_bytes),
             (0, 1, capacity.bytes()?)
@@ -1176,8 +1184,8 @@ mod tests {
         let resident = backend.resident.as_mut().ok_or("resident encoder")?;
         resident.pool = Arc::clone(&pool);
         backend.execute(&mut batch)?;
-        assert!(pool.stats().dense_idle);
-        assert_eq!(pool.stats().reserved_bytes, dense_bytes);
+        assert!(pool.stats()?.dense_idle);
+        assert_eq!(pool.stats()?.reserved_bytes, dense_bytes);
         pool.inspect_idle(|cached| {
             if let Resource::Dense { workspace, .. } = &cached.resource {
                 assert_eq!(workspace.allocated_bytes(), cached.bytes);
@@ -1185,33 +1193,16 @@ mod tests {
             Ok(())
         })?;
         let resident = backend.resident.as_deref().ok_or("resident encoder")?;
-        let small_input = b"shared dense and resident pool".repeat(4096);
-        let (encoded, code) = resident.compress(
-            &small_input,
-            crate::compress_bound(small_input.len()),
-            DeflateConfig::new(6),
-            7,
-            ResidentSchedule {
-                window: NonZeroUsize::new(MIB).ok_or("window")?,
-                parallel: false,
-            },
-            32_506,
-        )?;
-        assert_eq!(code, ReturnCode::Ok);
-        let mut decoded = vec![0; small_input.len()];
-        let (decoded, code) =
-            crate::decompress_slice(&mut decoded, &encoded, crate::InflateConfig::default());
-        assert_eq!(code, ReturnCode::Ok);
-        assert_eq!(decoded, small_input);
-        assert!(!pool.stats().dense_idle);
-        assert_eq!(pool.stats().reserved_bytes, resident_bytes);
+        assert_resident_roundtrip(resident, &b"shared dense and resident pool".repeat(4096), 7)?;
+        assert!(!pool.stats()?.dense_idle);
+        assert_eq!(pool.stats()?.reserved_bytes, resident_bytes);
         assert_idle_allocation_bounds(resident)?;
         let expected = batch.tables[0].entries.clone();
         backend.execute(&mut batch)?;
-        assert!(pool.stats().dense_idle);
-        assert_eq!(pool.stats().reserved_bytes, dense_bytes);
+        assert!(pool.stats()?.dense_idle);
+        assert_eq!(pool.stats()?.reserved_bytes, dense_bytes);
         assert_eq!(batch.tables[0].entries, expected);
-        assert!(pool.stats().peak_reserved_bytes <= ceiling);
+        assert!(pool.stats()?.peak_reserved_bytes <= ceiling);
         Ok(())
     }
 
@@ -1227,23 +1218,23 @@ mod tests {
         let leases = (0..count)
             .map(|_| pool.acquire(small))
             .collect::<Result<Vec<_>, _>>()?;
-        let stats = pool.pool.stats();
+        let stats = pool.pool.stats()?;
         assert_eq!(stats.active_lanes, count);
         assert_eq!(stats.peak_active_lanes, count);
         assert_eq!(stats.reserved_bytes, count * small_bytes);
         for lease in leases {
             lease.run(|_| Ok(()))?;
         }
-        assert_eq!(pool.pool.stats().idle_lanes, count);
+        assert_eq!(pool.pool.stats()?.idle_lanes, count);
         let large = LaneCapacity::transcode(16 * MIB, 8 * MIB);
         let lease = pool.acquire(large)?;
-        let stats = pool.pool.stats();
+        let stats = pool.pool.stats()?;
         assert_eq!(stats.active_lanes, 1);
         assert!(stats.reserved_bytes <= pool.pool.budget() || stats.idle_lanes == 0);
         assert!(stats.idle_lanes < super::super::admission::MAX_LANES);
         assert!(matches!(lease.0.capacity(), Capacity::Resident(capacity) if capacity.fits(large)));
         lease.run(|_| Ok(()))?;
-        assert_eq!(pool.pool.stats().active_lanes, 0);
+        assert_eq!(pool.pool.stats()?.active_lanes, 0);
         Ok(())
     }
 

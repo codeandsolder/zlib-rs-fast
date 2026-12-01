@@ -411,7 +411,7 @@ impl CudaBackend {
         self.geometry
     }
 
-    pub(super) fn stats(&self) -> super::GpuCudaStats {
+    pub(super) fn stats(&self) -> Result<super::GpuCudaStats, GpuMatchError> {
         self.pool.stats()
     }
 
@@ -750,7 +750,7 @@ mod tests {
                 ))
             });
         assert!(result.is_err());
-        assert_eq!(backend.pool.stats().reserved_bytes, 0);
+        assert_eq!(backend.pool.stats()?.reserved_bytes, 0);
         let input = b"abc".repeat(8192);
         let prepared = super::super::prepare_input(
             0,

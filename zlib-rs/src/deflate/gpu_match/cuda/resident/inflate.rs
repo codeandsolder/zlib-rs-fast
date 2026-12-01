@@ -984,8 +984,8 @@ mod tests {
             decompress_slice(&mut decoded, &result.output, InflateConfig::default());
         assert_eq!(code, ReturnCode::Ok);
         assert_eq!(decoded, input);
-        assert_eq!(pool.stats().reserved_bytes, streaming);
-        assert_eq!(pool.stats().peak_reserved_bytes, streaming);
+        assert_eq!(pool.stats()?.reserved_bytes, streaming);
+        assert_eq!(pool.stats()?.peak_reserved_bytes, streaming);
         Ok(())
     }
 

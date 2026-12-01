@@ -676,13 +676,16 @@ impl GpuMatchSearcher {
 
     /// Return cumulative CUDA workspace admission statistics, including dense
     /// matching and resident compression, when using a CUDA backend.
+    /// # Errors
+    /// Returns an error for a non-CUDA backend or a poisoned admission lock.
     #[cfg(feature = "cuda")]
-    #[must_use = "The statistics describe this backend’s shared workspace usage."]
-    pub fn cuda_stats(&self) -> Option<GpuCudaStats> {
+    pub fn cuda_stats(&self) -> Result<GpuCudaStats, GpuMatchError> {
         match &self.backend {
-            GpuBackend::Cuda(backend) => Some(backend.stats()),
+            GpuBackend::Cuda(backend) => backend.stats(),
             #[cfg(feature = "vulkan")]
-            GpuBackend::Vulkan(_) => None,
+            GpuBackend::Vulkan(_) => {
+                Err(GpuMatchError::Message("CUDA backend not selected".into()))
+            }
         }
     }
 

@@ -130,12 +130,9 @@ impl<T> Pool<T> {
         self.state.lock().map_err(GpuMatchError::poisoned)
     }
 
-    pub(super) fn stats(&self) -> crate::GpuCudaStats {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::GpuCudaStats {
+    pub(super) fn stats(&self) -> Result<crate::GpuCudaStats, GpuMatchError> {
+        let state = self.lock()?;
+        let stats = crate::GpuCudaStats {
             memory_budget_bytes: self.budget,
             memory_ceiling_bytes: self.hard_limit,
             reserved_bytes: state.reserved,
@@ -145,7 +142,9 @@ impl<T> Pool<T> {
             peak_active_lanes: state.peak_active,
             dense_active: state.dense_active,
             dense_idle: state.idle.iter().any(|cached| cached.capacity.dense()),
-        }
+        };
+        drop(state);
+        Ok(stats)
     }
 
     pub(super) fn acquire(
@@ -267,6 +266,7 @@ impl<T> Pool<T> {
         for cached in &state.idle {
             inspect(cached)?;
         }
+        drop(state);
         Ok(())
     }
 }
@@ -382,8 +382,10 @@ mod tests {
     }
 
     fn retire(fixture: Fixture) -> Result<(), GpuMatchError> {
-        fixture.retired.fetch_add(1, Ordering::Relaxed);
-        if fixture.fail {
+        let Fixture { retired, fail, .. } = fixture;
+        retired.fetch_add(1, Ordering::Relaxed);
+        drop(retired);
+        if fail {
             return Err(GpuMatchError::Message("injected free failure".into()));
         }
         Ok(())
@@ -419,12 +421,12 @@ mod tests {
         let retired = Arc::new(AtomicUsize::new(0));
         pool.acquire(resident, || Ok(fixture(1, &retired, false)))?
             .run(|_| Ok(()))?;
-        assert_eq!(pool.stats().reserved_bytes, bytes);
+        assert_eq!(pool.stats()?.reserved_bytes, bytes);
         pool.acquire(request, || Ok(fixture(2, &retired, false)))?
             .run(|_| Ok(()))?;
         assert_eq!(retired.load(Ordering::Relaxed), 1);
-        assert_eq!(pool.stats().reserved_bytes, dense_bytes);
-        assert!(pool.stats().dense_idle);
+        assert_eq!(pool.stats()?.reserved_bytes, dense_bytes);
+        assert!(pool.stats()?.dense_idle);
         pool.acquire(dense(1), || Ok(fixture(3, &retired, false)))?
             .run(|resource| {
                 assert_eq!(resource.id, 2);
@@ -433,9 +435,9 @@ mod tests {
         pool.acquire(resident, || Ok(fixture(4, &retired, false)))?
             .run(|_| Ok(()))?;
         assert_eq!(retired.load(Ordering::Relaxed), 2);
-        assert!(!pool.stats().dense_idle);
-        assert_eq!(pool.stats().reserved_bytes, bytes);
-        assert!(pool.stats().peak_reserved_bytes <= ceiling);
+        assert!(!pool.stats()?.dense_idle);
+        assert_eq!(pool.stats()?.reserved_bytes, bytes);
+        assert!(pool.stats()?.peak_reserved_bytes <= ceiling);
         Ok(())
     }
 
@@ -449,9 +451,9 @@ mod tests {
         pool.acquire(dense(1), || Ok(fixture(1, &retired, false)))?
             .run(|_| Ok(()))?;
         let lease = pool.acquire(capacity, || Ok(fixture(2, &retired, false)))?;
-        assert_eq!(pool.stats().reserved_bytes, bytes);
-        assert_eq!(pool.stats().idle_lanes, 0);
-        assert_eq!(pool.stats().active_lanes, 1);
+        assert_eq!(pool.stats()?.reserved_bytes, bytes);
+        assert_eq!(pool.stats()?.idle_lanes, 0);
+        assert_eq!(pool.stats()?.active_lanes, 1);
         lease.run(|_| Ok(()))?;
         let impossible = pool.acquire(dense(bytes), || Ok(fixture(3, &retired, false)));
         assert!(
@@ -487,7 +489,7 @@ mod tests {
         });
         assert!(unwind.is_err());
         assert_eq!(retired.load(Ordering::Relaxed), 2);
-        assert_eq!(pool.stats().reserved_bytes, 0);
+        assert_eq!(pool.stats()?.reserved_bytes, 0);
         pool.acquire(capacity, create)?.run(|resource| {
             assert_eq!(resource.id, 1);
             Ok(())
@@ -513,7 +515,7 @@ mod tests {
         );
         pending.run(|_| Ok(()))?;
         assert_eq!(retired.load(Ordering::Relaxed), 2);
-        let stats = pool.stats();
+        let stats = pool.stats()?;
         assert_eq!(
             (stats.active_lanes, stats.idle_lanes, stats.reserved_bytes),
             (0, 0, dense(1).bytes()?)
@@ -529,7 +531,7 @@ mod tests {
         let pool = Pool::<Fixture>::new(bytes * 4, retire);
         let fail = || GpuMatchError::Message("injected constructor error".into());
         assert!(pool.acquire(capacity, || Err(fail().into())).is_err());
-        assert_eq!(pool.stats().reserved_bytes, 0);
+        assert_eq!(pool.stats()?.reserved_bytes, 0);
         assert!(
             pool.acquire(capacity, || Err(CreationFailure {
                 primary: fail(),
@@ -537,7 +539,7 @@ mod tests {
             }))
             .is_err()
         );
-        assert_eq!(pool.stats().reserved_bytes, bytes);
+        assert_eq!(pool.stats()?.reserved_bytes, bytes);
         assert!(
             pool.acquire(capacity, || unreachable!(
                 "retirement failure must reject creation"
