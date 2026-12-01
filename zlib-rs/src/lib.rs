@@ -1,6 +1,7 @@
 #![doc = core::include_str!("../README.md")]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![feature(portable_simd)]
+#![cfg_attr(feature = "gpu", recursion_limit = "256")]
 #![cfg_attr(target_arch = "x86_64", feature(uint_carryless_mul))]
 
 #[cfg(any(test, feature = "rust-allocator", feature = "c-allocator"))]
@@ -58,8 +59,11 @@ pub use deflate::{compress_bound, compress_slice};
 pub use deflate::{compress_slices_batch, BatchCompressResult};
 #[cfg(feature = "gpu")]
 pub use deflate::{
-    compress_slices_batch_gpu, GpuMatch, GpuMatchError, GpuMatchSearcher, GpuMatchTable,
+    compress_slices_batch_gpu, compress_slices_batch_gpu_windowed, GpuMatch, GpuMatchError,
+    GpuMatchSearcher, GpuMatchTable,
 };
+#[cfg(feature = "cuda")]
+pub use deflate::{GpuResidentStats, GpuTranscodeOptions, GpuTranscodeResult};
 pub use inflate::decompress_slice;
 
 macro_rules! traceln {

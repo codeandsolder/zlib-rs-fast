@@ -205,6 +205,76 @@ impl BatchCodec {
         self.pool.current_num_threads()
     }
 
+    /// Execute independent mutable tasks on this codec's existing worker pool.
+    ///
+    /// This allows callers to fuse their own input preparation, decoding,
+    /// compression, and result handling into one bounded worker task without
+    /// constructing another pool. Each task is visited exactly once.
+    pub fn for_each<T: Send>(&self, tasks: &mut [T], run: impl Fn(&mut T) + Sync) {
+        self.run_with_state(tasks, || (), || (), |(), _, task| run(task));
+    }
+
+    /// Run CPU-only and GPU-assisted streams concurrently on the same
+    /// owned worker pool. Independent destinations and results retain their
+    /// order within each partition; no additional CPU workers are created.
+    ///
+    /// When a window size is supplied, GPU search stops requesting windows
+    /// as soon as the respective capped stream exhausts its output.
+    ///
+    /// # Errors
+    /// Returns the same device search errors as the GPU-only batch methods.
+    #[cfg(feature = "gpu")]
+    pub fn compress_mixed_gpu(
+        &self,
+        cpu_jobs: &mut [BatchJob<'_>],
+        gpu_jobs: &mut [BatchJob<'_>],
+        config: crate::DeflateConfig,
+        searcher: &crate::GpuMatchSearcher,
+        search_budget: u32,
+        window_bytes: Option<core::num::NonZeroUsize>,
+    ) -> Result<
+        (
+            Vec<crate::BatchCompressResult>,
+            Vec<crate::BatchCompressResult>,
+        ),
+        crate::GpuMatchError,
+    > {
+        let mut gpu = || match window_bytes {
+            Some(window) => {
+                self.compress_gpu_windowed(gpu_jobs, config, searcher, search_budget, window)
+            }
+            None => self.compress_gpu(gpu_jobs, config, searcher, search_budget),
+        };
+        if cpu_jobs.is_empty() {
+            return Ok((Vec::new(), gpu()?));
+        }
+        let (cpu_results, gpu_results) = self.pool.join(|| self.compress(cpu_jobs, config), gpu);
+        Ok((cpu_results, gpu_results?))
+    }
+
+    /// Recompress independent zlib members on the CUDA backend using this
+    /// codec's bounded worker pool. Each job carries its own size limits and
+    /// compression settings; results retain the original job order.
+    ///
+    /// CPU entropy indexing runs concurrently across jobs while GPU work
+    /// uses the searcher's bounded resident lane pool.
+    /// # Errors
+    /// Returns the same CUDA errors as the single-member transcode API.
+    #[cfg(feature = "cuda")]
+    pub fn recompress_zlib_batch(
+        &self,
+        jobs: &mut [(&[u8], crate::GpuTranscodeOptions)],
+        searcher: &crate::GpuMatchSearcher,
+    ) -> Result<Vec<Option<crate::GpuTranscodeResult>>, crate::GpuMatchError> {
+        self.run_items(
+            jobs,
+            || Ok(None),
+            |_, (source, options)| searcher.recompress_zlib(source, *options),
+        )
+        .into_iter()
+        .collect()
+    }
+
     /// Decode streams concurrently. Each job's input consumption, initialized
     /// output, and return code match an independent whole-slice decode.
     pub fn decompress(
@@ -313,6 +383,20 @@ impl BatchCodec {
 mod tests {
     use super::*;
     use crate::{compress_bound, compress_slice, DeflateConfig};
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn caller_tasks_share_the_owned_pool() -> Result<(), &'static str> {
+        let codec = BatchCodec::new(core::num::NonZeroUsize::new(4).ok_or("workers")?)
+            .map_err(|_| "worker pool")?;
+        let mut tasks = [0; 113];
+        codec.for_each(&mut tasks, |task| {
+            assert_eq!(rayon_core::current_num_threads(), 4);
+            *task += 1;
+        });
+        assert_eq!(tasks, [1; 113]);
+        Ok(())
+    }
 
     #[cfg(feature = "parallel")]
     #[test]

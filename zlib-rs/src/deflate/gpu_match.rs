@@ -1,4 +1,9 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[cfg(feature = "cuda")]
+mod cuda;
+#[cfg(feature = "cuda")]
+pub(super) use cuda::DEFAULT_WINDOW as CUDA_DEFAULT_WINDOW;
 
 use std::{
     fmt,
@@ -16,18 +21,76 @@ use wgpu::{
     ShaderModuleDescriptor, Trace,
 };
 
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+pub(super) struct ResidentSchedule {
+    pub(super) window: core::num::NonZeroUsize,
+    pub(super) parallel: bool,
+}
+
+/// Result of recompressing a zlib member without copying decoded bytes to the host.
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+pub struct GpuTranscodeResult {
+    pub output: Vec<u8>,
+    /// Exact source decoded length, known only after its final block is scanned.
+    pub decoded_len: Option<usize>,
+    /// Bytes structurally indexed, including lookahead for pipelining.
+    pub decoded_bytes_indexed: usize,
+    /// Decoded core bytes actually submitted to the GPU compressor.
+    pub decoded_bytes_processed: usize,
+    /// Compact source and entropy-header bytes uploaded.
+    pub source_bytes_uploaded: usize,
+    /// Structural segment descriptor bytes uploaded.
+    pub descriptor_bytes_uploaded: usize,
+    /// True when the complete entropy index was constructed on CUDA.
+    pub device_indexed: bool,
+    /// Compact entropy tokens materialized on the device (zero for the bounded fallback).
+    pub device_tokens: u32,
+    pub code: crate::ReturnCode,
+}
+
+/// Session-wide CUDA resident workspace statistics. Reserved bytes are
+/// conservative admission bounds, not a measurement of actual allocations.
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuResidentStats {
+    pub memory_budget_bytes: usize,
+    pub reserved_bytes: usize,
+    pub peak_reserved_bytes: usize,
+    pub active_lanes: usize,
+    pub idle_lanes: usize,
+    pub peak_active_lanes: usize,
+}
+
+/// Bounds and compression settings for a compressed-input CUDA job.
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy)]
+pub struct GpuTranscodeOptions {
+    pub output_limit: usize,
+    pub decoded_limit: u32,
+    /// Return no job result if the source decodes to fewer bytes.
+    pub minimum_decoded_len: u32,
+    pub config: crate::DeflateConfig,
+    pub search_budget: u32,
+    pub window: core::num::NonZeroUsize,
+}
+
 const HASH_SIZE: usize = 1 << 16;
 const NO_PREDECESSOR: u32 = u32::MAX;
 const PACKED_DISTANCE_LIMIT: u32 = u16::MAX as u32 + 1;
 const WORKGROUP_SIZE: u32 = 128;
 const MAX_MATCH: u32 = 258;
+const COOPERATIVE_SPAN: u32 = (WORKGROUP_SIZE + MAX_MATCH - 1).next_multiple_of(4);
+// The cooperative verifier assigns one word of the overlapping span per lane.
+const _: () = assert!(COOPERATIVE_SPAN <= WORKGROUP_SIZE * 4);
 const DEFAULT_MAX_DIST: u32 = 32_768 - (258 + 3 + 1);
 
 const SHADER: &str = r"
 struct Params {
     input_len: u32,
     max_dist: u32,
-    max_match: u32,
+    repeat_groups: u32,
     search_budget: u32,
 }
 
@@ -93,7 +156,62 @@ fn common_length(position: u32, candidate: u32, max_len: u32, probe: u32) -> u32
     return length;
 }
 
-@compute @workgroup_size(128)
+// A longer match must contain every triple in the known matching prefix.
+// Intersect three chain bounds by choosing the farthest safe predecessor.
+fn shifted_offset(candidate: u32, length: u32) -> u32 {
+    let tail = length - 3u;
+    let middle = tail / 2u;
+    var offset = 0u;
+    var distance = predecessor_distance(candidate);
+    if distance == 0u { return 0u; }
+    let tail_distance = predecessor_distance(candidate + tail);
+    if tail_distance == 0u { return tail; }
+    if tail_distance > distance {
+        offset = tail;
+        distance = tail_distance;
+    }
+    let middle_distance = predecessor_distance(candidate + middle);
+    if middle_distance == 0u || middle_distance > distance { return middle; }
+    return offset;
+}
+
+// The entire group shares one nearest-distance candidate. Collectively
+// compare the union of the 128 overlapping maximum-length matches.
+// This is an exact shortcut: lanes with different predecessors still search.
+var<workgroup> repeat_distance: u32;
+var<workgroup> repeat_equal: atomic<u32>;
+
+fn cooperative_distance(base: u32, lane: u32) -> u32 {
+    // 128 starts with 258 bytes of lookahead span 385 bytes; round
+    // to complete words so each participating lane performs one load.
+    let span = cooperative_span;
+    if params.repeat_groups == 0u || params.input_len - base < span {
+        return 0u;
+    }
+    if lane == 0u {
+        let first = predecessor_distance(base);
+        let last = predecessor_distance(base + group_size - 1u);
+        var selected = 0u;
+        if first != 0u && first == last && first <= base && first < params.max_dist {
+            selected = first;
+        }
+        repeat_distance = selected;
+        atomicStore(&repeat_equal, 1u);
+    }
+    let distance = workgroupUniformLoad(&repeat_distance);
+    if distance == 0u { return 0u; }
+    if lane < span / 4u {
+        let offset = base + lane * 4u;
+        if load_u32(offset) != load_u32(offset - distance) {
+            atomicStore(&repeat_equal, 0u);
+        }
+    }
+    workgroupBarrier();
+    if atomicLoad(&repeat_equal) == 0u { return 0u; }
+    return distance;
+}
+
+@compute @workgroup_size(group_size)
 fn search(
     @builtin(workgroup_id) group: vec3<u32>,
     @builtin(num_workgroups) grid: vec3<u32>,
@@ -102,9 +220,15 @@ fn search(
     // Flatten rows of workgroups. Guard padded groups before multiplying so
     // position arithmetic is valid even at the u32 input-length boundary.
     let group_index = group.y * grid.x + group.x;
-    if group_index > (params.input_len - 1u) / 128u { return; }
-    let position = group_index * 128u + lane;
+    if group_index > (params.input_len - 1u) / group_size { return; }
+    let base = group_index * group_size;
+    let shared_distance = cooperative_distance(base, lane);
+    let position = base + lane;
     if position >= params.input_len { return; }
+    if shared_distance != 0u && predecessor_distance(position) == shared_distance {
+        results[position] = (shared_distance << 16u) | max_match;
+        return;
+    }
     if params.input_len - position < 3u {
         results[position] = 0u;
         return;
@@ -117,8 +241,9 @@ fn search(
     }
 
     var cursor = position;
+    var chain_offset = 0u;
     var distance = predecessor_distance(cursor);
-    let max_len = min(params.max_match, params.input_len - position);
+    let max_len = min(max_match, params.input_len - position);
     var probe = 0u;
     if max_len >= 4u { probe = load_u32(position); }
 
@@ -127,16 +252,17 @@ fn search(
     var best_probe = probe;
     var visited = 0u;
 
-    // The predecessor index walks the same hash bucket newest to oldest.
-    // Once one entry is outside the history bound, all later entries are too.
+    // Walk newest to oldest, shifting to a more selective interior triple
+    // when a longer prefix proves that the skipped candidates cannot improve it.
     loop {
         if best_len == max_len || distance == 0u || visited >= params.search_budget {
             break;
         }
+        if distance > cursor { break; }
         let candidate = cursor - distance;
         if candidate < minimum_start { break; }
         cursor = candidate;
-        distance = predecessor_distance(cursor);
+        distance = predecessor_distance(cursor + chain_offset);
         visited += 1u;
 
         if best_len >= 3u {
@@ -153,6 +279,25 @@ fn search(
         if length >= 3u && length > best_len {
             best_len = length;
             best_distance = position - candidate;
+            if best_len < max_len {
+                if best_len > 3u {
+                    chain_offset = shifted_offset(candidate, best_len);
+                    distance = predecessor_distance(candidate + chain_offset);
+                }
+                // The triple spanning the first mismatching byte must also
+                // occur in any longer match. Its query-side predecessor is
+                // another safe bound, but only when older than the candidate.
+                if distance != 0u {
+                    let extension_offset = best_len - 2u;
+                    let extension_distance = predecessor_distance(position + extension_offset);
+                    if extension_distance == 0u {
+                        distance = 0u;
+                    } else if extension_distance > best_distance + distance {
+                        chain_offset = extension_offset;
+                        distance = extension_distance - best_distance;
+                    }
+                }
+            }
             // A three-byte best match uses the existing first-word probe.
             // Complete matches never read a following byte.
             if aligned_input && best_len > 3u && best_len < max_len {
@@ -172,7 +317,7 @@ pub struct GpuMatch {
 }
 
 #[derive(Debug)]
-pub struct GpuMatchError(String);
+pub struct GpuMatchError(pub(super) String);
 
 impl fmt::Display for GpuMatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -413,13 +558,76 @@ enum PreparedSearch {
     Gpu(PreparedGpuInput),
 }
 
+#[derive(Clone, Copy)]
+enum InputPreparation {
+    Vulkan,
+    #[cfg(feature = "cuda")]
+    Cuda,
+    #[cfg(test)]
+    Forced(InputLayout),
+    #[cfg(all(test, feature = "cuda"))]
+    ForcedCuda(InputLayout),
+}
+
+impl InputPreparation {
+    fn layout(self, input: &[u8], predecessors: &[u32], budget: u32, max_dist: u32) -> InputLayout {
+        match self {
+            #[cfg(test)]
+            Self::Forced(layout) => layout,
+            #[cfg(all(test, feature = "cuda"))]
+            Self::ForcedCuda(layout) => layout,
+            _ => InputLayout::select(input, predecessors, budget, max_dist),
+        }
+    }
+
+    const fn allows_local(self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Forced(_) => false,
+            #[cfg(all(test, feature = "cuda"))]
+            Self::ForcedCuda(_) => false,
+            _ => true,
+        }
+    }
+
+    const fn packs_input(self, layout: InputLayout) -> InputLayout {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda => InputLayout::Packed,
+            #[cfg(all(test, feature = "cuda"))]
+            Self::ForcedCuda(_) => InputLayout::Packed,
+            _ => layout,
+        }
+    }
+}
+
 fn prepare_input(
     input_index: usize,
     input: &[u8],
     search_budget: u32,
     max_dist: u32,
     max_workgroups: u32,
-    forced_layout: Option<InputLayout>,
+    preparation: InputPreparation,
+) -> Result<PreparedSearch, GpuMatchError> {
+    prepare_indexed_input(
+        input_index,
+        input,
+        search_budget,
+        max_dist,
+        max_workgroups,
+        preparation,
+        build_predecessors,
+    )
+}
+
+fn prepare_indexed_input(
+    input_index: usize,
+    input: &[u8],
+    search_budget: u32,
+    max_dist: u32,
+    max_workgroups: u32,
+    preparation: InputPreparation,
+    build_index: impl FnOnce(&[u8], u32) -> Result<Vec<u32>, GpuMatchError>,
 ) -> Result<PreparedSearch, GpuMatchError> {
     let input_len = u32::try_from(input.len())
         .map_err(|_| GpuMatchError("GPU match search input exceeds u32::MAX bytes".into()))?;
@@ -431,7 +639,7 @@ fn prepare_input(
         }));
     }
 
-    let predecessors = build_predecessors(input, max_dist)?;
+    let predecessors = build_index(input, max_dist)?;
     // A zero chain contains no eligible candidate at any position.
     // Such an input needs neither a GPU dispatch nor a packed input copy.
     if predecessors.iter().all(|&word| word == 0) {
@@ -439,9 +647,8 @@ fn prepare_input(
             entries: vec![0; input.len()],
         }));
     }
-    let input_layout = forced_layout
-        .unwrap_or_else(|| InputLayout::select(input, &predecessors, search_budget, max_dist));
-    if forced_layout.is_none()
+    let input_layout = preparation.layout(input, &predecessors, search_budget, max_dist);
+    if preparation.allows_local()
         && input_layout == InputLayout::Packed
         && input.len() <= MAX_LOCAL_INPUT_BYTES
     {
@@ -450,7 +657,8 @@ fn prepare_input(
         }
     }
     let dispatch = dispatch_grid(input_len, max_workgroups)?;
-    let input_words = input_layout.pack(input);
+    let repeat_groups = u32::from(cooperative_groups_likely(input, &predecessors));
+    let input_words = preparation.packs_input(input_layout).pack(input);
     Ok(PreparedSearch::Gpu(PreparedGpuInput {
         input_index,
         input_len,
@@ -458,7 +666,7 @@ fn prepare_input(
         input_layout,
         input_words,
         predecessors,
-        params: [input_len, max_dist, MAX_MATCH, search_budget],
+        params: [input_len, max_dist, repeat_groups, search_budget],
     }))
 }
 
@@ -467,12 +675,20 @@ fn prepare_serial(
     search_budget: u32,
     max_dist: u32,
     max_workgroups: u32,
+    preparation: InputPreparation,
 ) -> Result<Vec<PreparedSearch>, GpuMatchError> {
     inputs
         .iter()
         .enumerate()
         .map(|(index, input)| {
-            prepare_input(index, input, search_budget, max_dist, max_workgroups, None)
+            prepare_input(
+                index,
+                input,
+                search_budget,
+                max_dist,
+                max_workgroups,
+                preparation,
+            )
         })
         .collect()
 }
@@ -483,13 +699,24 @@ fn prepare_parallel(
     search_budget: u32,
     max_dist: u32,
     max_workgroups: u32,
+    preparation: InputPreparation,
     pool: &crate::BatchCodec,
 ) -> Result<Vec<PreparedSearch>, GpuMatchError> {
     let mut inputs = inputs.to_vec();
     pool.run_items(
         &mut inputs,
         || Ok(PreparedSearch::Local(GpuMatchTable::default())),
-        |index, input| prepare_input(index, input, search_budget, max_dist, max_workgroups, None),
+        |index, input| {
+            prepare_indexed_input(
+                index,
+                input,
+                search_budget,
+                max_dist,
+                max_workgroups,
+                preparation,
+                |bytes, distance| build_predecessors_parallel(bytes, distance, pool),
+            )
+        },
     )
     .into_iter()
     .collect()
@@ -766,73 +993,150 @@ struct SearchPart<'a> {
     keep: Range<usize>,
 }
 
-/// Persistent Vulkan whole-input match-search engine.
-///
-/// Device selection, shader compilation, and compute-pipeline creation happen once in [`Self::new`].
-/// Individual searches build a direct predecessor index, upload one input, dispatch the already-compiled
-/// kernel, and read back one packed length/distance record per input byte.
+/// Persistent hardware match-search engine. Host predecessor preparation,
+/// table representation and partition geometry are shared across backends.
 pub struct GpuMatchSearcher {
+    backend: GpuBackend,
+    limits: Limits,
+    adapter_name: String,
+}
+
+enum GpuBackend {
+    Vulkan(VulkanBackend),
+    #[cfg(feature = "cuda")]
+    Cuda(cuda::CudaBackend),
+}
+
+struct VulkanBackend {
     device: Device,
     queue: Queue,
     packed_pipeline: ComputePipeline,
     aligned_pipeline: ComputePipeline,
-    adapter_name: String,
     workspace: Mutex<GpuWorkspace>,
 }
 
 impl GpuMatchSearcher {
-    /// Create a persistent Vulkan search engine on the selected adapter.
+    /// Create a Vulkan search engine, or select CUDA device ordinal N using
+    /// `cuda:N` (resident compression) or `cuda-match:N` (dense reference).
+    /// Both CUDA modes require the cuda feature.
     ///
     /// # Errors
-    /// Returns an error if no matching adapter is available or device
-    /// initialization fails.
+    /// Returns an error for invalid device selection or initialization failure.
     pub fn new(adapter_filter: Option<&str>) -> Result<Self, GpuMatchError> {
-        let instance = Instance::new(InstanceDescriptor {
-            backends: Backends::VULKAN,
-            ..InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = select_adapter(&instance, adapter_filter)?;
-        let adapter_name = adapter.get_info().name;
-        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
-            required_features: Features::default(),
-            required_limits: Limits::default(),
-            memory_hints: MemoryHints::default(),
-            experimental_features: ExperimentalFeatures::disabled(),
-            trace: Trace::default(),
-            label: Some("zlib-rs gpu match search"),
-        }))
-        .map_err(|error| GpuMatchError(format!("failed to create GPU device: {error}")))?;
-
-        let create_pipeline = |aligned: bool| {
-            // Generate a constant-specialized module, rather than leaving
-            // per-candidate layout branches or driver override resolution.
-            let module = device.create_shader_module(ShaderModuleDescriptor {
-                label: Some("zlib whole-input match search"),
-                source: wgpu::ShaderSource::Wgsl(
-                    format!("const aligned_input: bool = {aligned};\n{SHADER}").into(),
-                ),
-            });
-            device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some("whole-input match search"),
-                layout: None,
-                module: &module,
-                entry_point: Some("search"),
-                compilation_options: PipelineCompilationOptions::default(),
-                cache: None,
-            })
-        };
-        let packed_pipeline = create_pipeline(false);
-        let aligned_pipeline = create_pipeline(true);
-
-        let workspace = Mutex::new(GpuWorkspace::new(&device));
+        if let Some((ordinal, use_resident)) = adapter_filter.and_then(|filter| {
+            filter
+                .strip_prefix("cuda:")
+                .map(|ordinal| (ordinal, true))
+                .or_else(|| {
+                    filter
+                        .strip_prefix("cuda-match:")
+                        .map(|ordinal| (ordinal, false))
+                })
+        }) {
+            #[cfg(feature = "cuda")]
+            {
+                let ordinal = ordinal.parse::<usize>().map_err(|error| {
+                    GpuMatchError(format!("invalid CUDA device ordinal: {error}"))
+                })?;
+                let (backend, adapter_name) = cuda::CudaBackend::new(ordinal, use_resident)?;
+                return Ok(Self {
+                    backend: GpuBackend::Cuda(backend),
+                    limits: Limits::default(),
+                    adapter_name,
+                });
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (ordinal, use_resident);
+                return Err(GpuMatchError("CUDA requires the cuda feature".into()));
+            }
+        }
+        let (backend, adapter_name) = VulkanBackend::new(adapter_filter)?;
+        let limits = backend.device.limits();
         Ok(Self {
-            device,
-            queue,
-            packed_pipeline,
-            aligned_pipeline,
+            backend: GpuBackend::Vulkan(backend),
+            limits,
             adapter_name,
-            workspace,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn supports_resident(&self, config: crate::DeflateConfig) -> bool {
+        match &self.backend {
+            GpuBackend::Cuda(backend) => backend.supports_resident(config),
+            GpuBackend::Vulkan(_) => false,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn compress_resident(
+        &self,
+        input: &[u8],
+        limit: usize,
+        config: crate::DeflateConfig,
+        budget: u32,
+        schedule: ResidentSchedule,
+        distance: u32,
+    ) -> Result<(Vec<u8>, crate::ReturnCode), GpuMatchError> {
+        match &self.backend {
+            GpuBackend::Cuda(backend) => {
+                backend.compress_resident(input, limit, config, budget, schedule, distance)
+            }
+            GpuBackend::Vulkan(_) => {
+                Err(GpuMatchError("resident CUDA backend not selected".into()))
+            }
+        }
+    }
+
+    /// Return cumulative resident CUDA lane admission statistics, when
+    /// using the native resident backend.
+    #[cfg(feature = "cuda")]
+    pub fn cuda_resident_stats(&self) -> Option<GpuResidentStats> {
+        match &self.backend {
+            GpuBackend::Cuda(backend) => backend.resident_stats(),
+            GpuBackend::Vulkan(_) => None,
+        }
+    }
+
+    /// Whether this adapter supports compressed-input zlib recompression.
+    #[cfg(feature = "cuda")]
+    pub fn supports_zlib_transcode(&self, config: crate::DeflateConfig) -> bool {
+        (8..=15).contains(&config.window_bits) && self.supports_resident(config)
+    }
+
+    /// Index, decode and recompress a zlib member in bounded GPU windows.
+    /// A resource-bounded device index falls back to the exact streaming
+    /// structural scanner when necessary. On success the source Adler is verified.
+    /// A cap-exhausted prefix is returned without decoding the remaining tail.
+    /// Returns None if the decoded source is below the configured minimum.
+    /// # Errors
+    /// Returns an error for unsupported configurations or CUDA failures.
+    #[cfg(feature = "cuda")]
+    pub fn recompress_zlib(
+        &self,
+        input: &[u8],
+        options: GpuTranscodeOptions,
+    ) -> Result<Option<GpuTranscodeResult>, GpuMatchError> {
+        if !self.supports_zlib_transcode(options.config) {
+            return Err(GpuMatchError(
+                "resident CUDA zlib transcoding is unavailable".into(),
+            ));
+        }
+        let distance = super::batch::configured_max_dist(options.config)
+            .ok_or_else(|| GpuMatchError("invalid transcode distance".into()))?;
+        validate_search_parameters(options.search_budget, distance)?;
+        match &self.backend {
+            GpuBackend::Cuda(backend) => backend.recompress_zlib(input, options, distance),
+            GpuBackend::Vulkan(_) => Err(GpuMatchError("CUDA backend not selected".into())),
+        }
+    }
+
+    const fn input_preparation(&self) -> InputPreparation {
+        match self.backend {
+            GpuBackend::Vulkan(_) => InputPreparation::Vulkan,
+            #[cfg(feature = "cuda")]
+            GpuBackend::Cuda(_) => InputPreparation::Cuda,
+        }
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -883,7 +1187,14 @@ impl GpuMatchSearcher {
         search_budget: u32,
         max_dist: u32,
     ) -> Result<Vec<GpuMatchTable>, GpuMatchError> {
-        self.search_batch_with_preparation(inputs, search_budget, max_dist, &prepare_serial)
+        self.search_batch_with_preparation(
+            inputs,
+            search_budget,
+            max_dist,
+            &|inputs, budget, distance, groups| {
+                prepare_serial(inputs, budget, distance, groups, self.input_preparation())
+            },
+        )
     }
 
     #[cfg(feature = "parallel")]
@@ -899,9 +1210,30 @@ impl GpuMatchSearcher {
             search_budget,
             max_dist,
             &|inputs, budget, distance, workgroups| {
-                prepare_parallel(inputs, budget, distance, workgroups, pool)
+                prepare_parallel(
+                    inputs,
+                    budget,
+                    distance,
+                    workgroups,
+                    self.input_preparation(),
+                    pool,
+                )
             },
         )
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) fn search_with_pool(
+        &self,
+        input: &[u8],
+        search_budget: u32,
+        max_dist: u32,
+        pool: &crate::BatchCodec,
+    ) -> Result<GpuMatchTable, GpuMatchError> {
+        let mut tables = self.search_batch_with_pool(&[input], search_budget, max_dist, pool)?;
+        tables.pop().ok_or_else(|| {
+            GpuMatchError("GPU search did not produce a result for its input".into())
+        })
     }
 
     fn search_batch_with_preparation(
@@ -911,22 +1243,13 @@ impl GpuMatchSearcher {
         max_dist: u32,
         prepare: &PrepareInputs<'_>,
     ) -> Result<Vec<GpuMatchTable>, GpuMatchError> {
-        if !(1..=PACKED_DISTANCE_LIMIT).contains(&max_dist) {
-            return Err(GpuMatchError(format!(
-                "GPU match distance must be between 1 and {PACKED_DISTANCE_LIMIT}"
-            )));
-        }
-        if search_budget == 0 {
-            return Err(GpuMatchError(
-                "GPU match search budget must be nonzero".into(),
-            ));
-        }
+        validate_search_parameters(search_budget, max_dist)?;
 
         self.search_with_geometry(
             inputs,
             search_budget,
             max_dist,
-            SearchGeometry::from_limits(&self.device.limits())?,
+            SearchGeometry::from_limits(&self.limits)?,
             prepare,
         )
     }
@@ -1031,7 +1354,7 @@ impl GpuMatchSearcher {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let prepared = prepare(
             inputs,
             search_budget,
@@ -1039,20 +1362,82 @@ impl GpuMatchSearcher {
             limits.max_compute_workgroups_per_dimension,
         )?;
         debug_assert_eq!(prepared.len(), inputs.len());
-        let mut batch = GpuBatch::plan(prepared, &limits)?;
+        let mut batch = GpuBatch::plan(prepared, limits)?;
         if batch.dispatches.is_empty() {
             return Ok(batch.tables);
         }
+        match &self.backend {
+            GpuBackend::Vulkan(backend) => backend.execute(&mut batch, limits.max_buffer_size)?,
+            #[cfg(feature = "cuda")]
+            GpuBackend::Cuda(backend) => backend.execute(&mut batch)?,
+        }
+        Ok(batch.tables)
+    }
+}
+
+impl VulkanBackend {
+    fn new(adapter_filter: Option<&str>) -> Result<(Self, String), GpuMatchError> {
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::VULKAN,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = select_adapter(&instance, adapter_filter)?;
+        let adapter_name = adapter.get_info().name;
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            required_features: Features::default(),
+            required_limits: Limits::default(),
+            memory_hints: MemoryHints::default(),
+            experimental_features: ExperimentalFeatures::disabled(),
+            trace: Trace::default(),
+            label: Some("zlib-rs gpu match search"),
+        }))
+        .map_err(|error| GpuMatchError(format!("failed to create GPU device: {error}")))?;
+
+        let create_pipeline = |aligned: bool| {
+            // Generate a constant-specialized module, rather than leaving
+            // per-candidate layout branches or driver override resolution.
+            let module = device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("zlib whole-input match search"),
+                source: wgpu::ShaderSource::Wgsl(
+                    format!("const aligned_input: bool = {aligned};\nconst max_match: u32 = {MAX_MATCH}u;\nconst group_size: u32 = {WORKGROUP_SIZE}u;\nconst cooperative_span: u32 = {COOPERATIVE_SPAN}u;\n{SHADER}").into(),
+                ),
+            });
+            device.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some("whole-input match search"),
+                layout: None,
+                module: &module,
+                entry_point: Some("search"),
+                compilation_options: PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
+        let packed_pipeline = create_pipeline(false);
+        let aligned_pipeline = create_pipeline(true);
+
+        let workspace = Mutex::new(GpuWorkspace::new(&device));
+        Ok((
+            Self {
+                device,
+                queue,
+                packed_pipeline,
+                aligned_pipeline,
+                workspace,
+            },
+            adapter_name,
+        ))
+    }
+
+    fn execute(&self, batch: &mut GpuBatch, max_buffer_size: u64) -> Result<(), GpuMatchError> {
         let mut workspace = self
             .workspace
             .lock()
             .map_err(|_| GpuMatchError("GPU match workspace lock was poisoned".into()))?;
-        workspace.ensure_batch(&self.device, &batch.layout, limits.max_buffer_size)?;
+        workspace.ensure_batch(&self.device, &batch.layout, max_buffer_size)?;
         workspace.upload(&self.queue, &batch.dispatches);
         self.dispatch_batch(&workspace, &batch.dispatches);
-        workspace.readback(&self.device, &mut batch)?;
+        workspace.readback(&self.device, batch)?;
         drop(workspace);
-        Ok(batch.tables)
+        Ok(())
     }
 
     fn dispatch_batch(&self, workspace: &GpuWorkspace, dispatches: &[GpuDispatch]) {
@@ -1063,6 +1448,10 @@ impl GpuMatchSearcher {
             });
         let packed_layout = self.packed_pipeline.get_bind_group_layout(0);
         let aligned_layout = self.aligned_pipeline.get_bind_group_layout(0);
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("whole-input match batch"),
+            timestamp_writes: None,
+        });
         for dispatch in dispatches {
             let item = &dispatch.input;
             let (pipeline, layout) = match item.input_layout {
@@ -1107,25 +1496,39 @@ impl GpuMatchSearcher {
                     },
                 ],
             });
-            {
-                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                    label: Some("whole-input match search"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(item.dispatch.0, item.dispatch.1, 1);
-            }
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(item.dispatch.0, item.dispatch.1, 1);
+        }
+        drop(pass);
+        for dispatch in dispatches {
             encoder.copy_buffer_to_buffer(
                 &workspace.results.buffer,
                 dispatch.result_offset,
                 &workspace.download.buffer,
                 dispatch.download.start as u64,
-                item.result_size(),
+                dispatch.input.result_size(),
             );
         }
         self.queue.submit(Some(encoder.finish()));
     }
+}
+
+pub(super) fn validate_search_parameters(
+    search_budget: u32,
+    max_dist: u32,
+) -> Result<(), GpuMatchError> {
+    if !(1..=PACKED_DISTANCE_LIMIT).contains(&max_dist) {
+        return Err(GpuMatchError(format!(
+            "GPU match distance must be between 1 and {PACKED_DISTANCE_LIMIT}"
+        )));
+    }
+    if search_budget == 0 {
+        return Err(GpuMatchError(
+            "GPU match search budget must be nonzero".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn select_adapter(instance: &Instance, filter: Option<&str>) -> Result<Adapter, GpuMatchError> {
@@ -1160,6 +1563,33 @@ const fn device_type_rank(device_type: DeviceType) -> u8 {
         DeviceType::Cpu => 2,
         DeviceType::Other => 1,
     }
+}
+
+/// Estimate the fraction of workgroups that can use the exact cooperative
+/// full-match shortcut. Only enable synchronization when at least a quarter
+/// of the sampled groups have a verified full-length common predecessor.
+fn cooperative_groups_likely(input: &[u8], predecessors: &[u32]) -> bool {
+    const SAMPLES: usize = 64;
+    const GROUP: usize = WORKGROUP_SIZE as usize;
+    const SPAN: usize = COOPERATIVE_SPAN as usize;
+    let groups = input.len().saturating_sub(SPAN) / GROUP;
+    if groups < SAMPLES {
+        return false;
+    }
+    let mut repeated = 0;
+    for sample in 0..SAMPLES {
+        let group = sample * groups / SAMPLES;
+        let base = group * GROUP;
+        let distance = predecessor_distance(predecessors, base);
+        if distance != 0
+            && distance == predecessor_distance(predecessors, base + GROUP - 1)
+            && distance <= base
+            && input[base..base + SPAN] == input[base - distance..base - distance + SPAN]
+        {
+            repeated += 1;
+        }
+    }
+    repeated >= SAMPLES / 4
 }
 
 /// Choose a compact byte-packed layout for cheap searches, and one
@@ -1252,6 +1682,31 @@ impl InputLayout {
     }
 }
 
+/// Pick the first, last or middle triple giving the tightest upper bound
+/// on the next candidate's start. A missing predecessor proves exhaustion.
+const fn shifted_offset(predecessors: &[u32], candidate: usize, length: usize) -> usize {
+    let tail = length - 3;
+    let middle = tail / 2;
+    let mut offset = 0;
+    let mut distance = predecessor_distance(predecessors, candidate);
+    if distance == 0 {
+        return 0;
+    }
+    let tail_distance = predecessor_distance(predecessors, candidate + tail);
+    if tail_distance == 0 {
+        return tail;
+    }
+    if tail_distance > distance {
+        offset = tail;
+        distance = tail_distance;
+    }
+    let middle_distance = predecessor_distance(predecessors, candidate + middle);
+    if middle_distance == 0 || middle_distance > distance {
+        return middle;
+    }
+    offset
+}
+
 /// Resolve the same nearest-first, budgeted search as the shader. Return
 /// None when the bounded local effort would be exceeded; a caller can then
 /// dispatch the original unmodified index on the GPU.
@@ -1276,17 +1731,21 @@ fn resolve_bounded(
         let min_start = position.saturating_sub(max_dist as usize - 1);
         let query = &input[position..position + max_len];
         let mut cursor = position;
+        let mut chain_offset = 0;
         let mut best_len = 0;
         let mut best_distance = 0;
         for _ in 0..budget {
             if distance == 0 || best_len == max_len {
                 break;
             }
+            if distance > cursor {
+                break;
+            }
             cursor -= distance;
             if cursor < min_start {
                 break;
             }
-            distance = predecessor_distance(predecessors, cursor);
+            distance = predecessor_distance(predecessors, cursor + chain_offset);
             work_left = work_left.checked_sub(1)?;
             if best_len >= 3 && query[best_len] != input[cursor + best_len] {
                 continue;
@@ -1300,6 +1759,25 @@ fn resolve_bounded(
             if len > best_len {
                 best_len = len;
                 best_distance = position - cursor;
+                if len < max_len {
+                    if len > 3 {
+                        work_left = work_left.checked_sub(3)?;
+                        chain_offset = shifted_offset(predecessors, cursor, len);
+                        distance = predecessor_distance(predecessors, cursor + chain_offset);
+                    }
+                    if distance != 0 {
+                        work_left = work_left.checked_sub(1)?;
+                        let extension_offset = len - 2;
+                        let extension_distance =
+                            predecessor_distance(predecessors, position + extension_offset);
+                        if extension_distance == 0 {
+                            distance = 0;
+                        } else if extension_distance > best_distance + distance {
+                            chain_offset = extension_offset;
+                            distance = extension_distance - best_distance;
+                        }
+                    }
+                }
             }
         }
         *entry = (u32::try_from(best_distance).ok()? << 16) | u32::try_from(best_len).ok()?;
@@ -1387,20 +1865,91 @@ fn build_predecessor_words(
     input: &[u8],
     positions: u32,
     max_dist: u32,
-    mut replace_head: impl FnMut(usize, u32) -> u32,
+    replace_head: impl FnMut(usize, u32) -> u32,
 ) -> Vec<u32> {
     // Nonempty short inputs still require a nonzero-sized array.
     let mut predecessors = vec![0; (positions as usize).div_ceil(2).max(1)];
-    for (position, bytes) in (0..positions).zip(input.windows(3)) {
+    fill_predecessor_words(
+        input,
+        0..positions,
+        max_dist,
+        &mut predecessors,
+        replace_head,
+    );
+    predecessors
+}
+
+/// Warm up only the history that can contain a valid predecessor. Each shard
+/// starts on an even position, so packed words never straddle worker ownership.
+fn fill_predecessor_words(
+    input: &[u8],
+    positions: Range<u32>,
+    max_dist: u32,
+    predecessors: &mut [u32],
+    mut replace_head: impl FnMut(usize, u32) -> u32,
+) {
+    let start = positions.start;
+    let history_start = start.saturating_sub(max_dist - 1);
+    for (position, bytes) in (history_start..start).zip(input[history_start as usize..].windows(3))
+    {
+        replace_head(hash3(bytes), position);
+    }
+    for (position, bytes) in positions.zip(input[start as usize..].windows(3)) {
         let previous = replace_head(hash3(bytes), position);
         if previous != NO_PREDECESSOR {
             let distance = position - previous;
             if distance < max_dist {
-                predecessors[position as usize / 2] |= distance << ((position & 1) * 16);
+                let local = position - start;
+                predecessors[local as usize / 2] |= distance << ((local & 1) * 16);
             }
         }
     }
-    predecessors
+}
+
+#[cfg(feature = "parallel")]
+fn build_predecessors_parallel(
+    input: &[u8],
+    max_dist: u32,
+    pool: &crate::BatchCodec,
+) -> Result<Vec<u32>, GpuMatchError> {
+    const MIN_SHARD_WORDS: usize = 128 * 1024;
+    let positions = input.len().saturating_sub(2);
+    u32::try_from(positions)
+        .map_err(|_| GpuMatchError("GPU hash index exceeds u32::MAX positions".into()))?;
+    let words = positions.div_ceil(2);
+    // Bound duplicated warmup and dense head-table allocation. Divide large
+    // streams among the existing pool, without splitting the GPU dispatch
+    // or duplicating its input/result transfers.
+    let shard_words = words.div_ceil(pool.workers()).max(MIN_SHARD_WORDS);
+    if words <= shard_words {
+        return build_predecessors(input, max_dist);
+    }
+    let mut predecessors = vec![0; words];
+    let mut shards = predecessors.chunks_mut(shard_words).collect::<Vec<_>>();
+    pool.run_items(
+        &mut shards,
+        || Ok(()),
+        |index, shard| {
+            let start = index * shard_words * 2;
+            let end = start.saturating_add(shard.len() * 2).min(positions);
+            let to_position = |offset| {
+                u32::try_from(offset)
+                    .map_err(|_| GpuMatchError("GPU hash shard exceeds u32::MAX positions".into()))
+            };
+            let mut heads = vec![NO_PREDECESSOR; HASH_SIZE];
+            fill_predecessor_words(
+                input,
+                to_position(start)?..to_position(end)?,
+                max_dist,
+                shard,
+                |hash, position| core::mem::replace(&mut heads[hash], position),
+            );
+            Ok(())
+        },
+    )
+    .into_iter()
+    .collect::<Result<(), _>>()?;
+    Ok(predecessors)
 }
 
 const fn predecessor_distance(words: &[u32], position: usize) -> usize {
@@ -1416,6 +1965,40 @@ fn hash3(bytes: &[u8]) -> usize {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_predecessors_preserve_every_serial_word() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut seed = 0x1234_5678u32;
+        let random = (0..1_200_003)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed.to_le_bytes()[0]
+            })
+            .collect::<Vec<_>>();
+        let periodic = random[..32_505].repeat(38);
+        let repetitive = vec![b'a'; 700_001];
+        for workers in [1, 2, 4] {
+            let pool = crate::BatchCodec::new(
+                core::num::NonZeroUsize::new(workers)
+                    .ok_or_else(|| GpuMatchError("zero workers".into()))?,
+            )?;
+            for input in [&random, &periodic, &repetitive] {
+                for distance in [1, 17, DEFAULT_MAX_DIST, PACKED_DISTANCE_LIMIT] {
+                    assert_eq!(
+                        build_predecessors_parallel(input, distance, &pool)?,
+                        build_predecessors(input, distance)?,
+                        "workers={workers}, len={}, distance={distance}",
+                        input.len()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn batch_plan_retains_local_slots_and_aligned_gpu_ranges() -> Result<(), GpuMatchError> {
         let limits = Limits {
@@ -1425,23 +2008,37 @@ mod tests {
         };
         let make = || -> Result<Vec<PreparedSearch>, GpuMatchError> {
             Ok(vec![
-                prepare_input(0, b"", 32, DEFAULT_MAX_DIST, 65535, None)?,
+                prepare_input(
+                    0,
+                    b"",
+                    32,
+                    DEFAULT_MAX_DIST,
+                    65535,
+                    InputPreparation::Vulkan,
+                )?,
                 prepare_input(
                     1,
                     &[b'a'; 127],
                     32,
                     DEFAULT_MAX_DIST,
                     65535,
-                    Some(InputLayout::Packed),
+                    InputPreparation::Forced(InputLayout::Packed),
                 )?,
-                prepare_input(2, b"abc", 32, DEFAULT_MAX_DIST, 65535, None)?,
+                prepare_input(
+                    2,
+                    b"abc",
+                    32,
+                    DEFAULT_MAX_DIST,
+                    65535,
+                    InputPreparation::Vulkan,
+                )?,
                 prepare_input(
                     3,
                     &[b'b'; 131],
                     32,
                     DEFAULT_MAX_DIST,
                     65535,
-                    Some(InputLayout::Aligned),
+                    InputPreparation::Forced(InputLayout::Aligned),
                 )?,
             ])
         };
@@ -1491,6 +2088,113 @@ mod tests {
             }
         )
         .is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_matches_independent_oracle() -> Result<(), GpuMatchError> {
+        let searcher = GpuMatchSearcher::new(Some("cuda:0"))?;
+        let mut seed = 0x1234_5678u32;
+        let random = (0..4_097)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed.to_le_bytes()[0] & 15
+            })
+            .collect::<Vec<_>>();
+        let mut repeated = b"PDF-stream-pattern-0123456789".repeat(600);
+        repeated[8193] = b'!';
+        let inputs = [&random[..], &repeated[..]];
+        let geometry = SearchGeometry::from_limits(&searcher.limits)?;
+        for layout in [InputLayout::Packed, InputLayout::Aligned] {
+            for budget in [1, 32, 128] {
+                let tables = searcher.search_with_geometry(
+                    &inputs,
+                    budget,
+                    128,
+                    geometry,
+                    &|inputs, budget, distance, groups| {
+                        inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, input)| {
+                                prepare_input(
+                                    index,
+                                    input,
+                                    budget,
+                                    distance,
+                                    groups,
+                                    InputPreparation::ForcedCuda(layout),
+                                )
+                            })
+                            .collect()
+                    },
+                )?;
+                for (input, table) in inputs.iter().zip(tables) {
+                    for (position, actual) in table.iter().enumerate() {
+                        assert_eq!(
+                            actual,
+                            oracle_match(input, position, 128, budget)?,
+                            "pos={position}, budget={budget}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan compute adapter"]
+    fn cooperative_groups_preserve_exact_match_tables() -> Result<(), GpuMatchError> {
+        let searcher = GpuMatchSearcher::new(None)?;
+        let mut periodic = b"PDF-stream-pattern-0123456789".repeat(600);
+        periodic[12_001] = b'!';
+        periodic[12_060] = b'?';
+        let repeated = vec![b'a'; 16_513];
+        let inputs = [&periodic[..], &repeated[..]];
+        let geometry = SearchGeometry::from_limits(&searcher.limits)?;
+        for layout in [InputLayout::Packed, InputLayout::Aligned] {
+            for max_dist in [64, DEFAULT_MAX_DIST] {
+                let run = |enabled| {
+                    searcher.search_with_geometry(
+                        &inputs,
+                        32,
+                        max_dist,
+                        geometry,
+                        &|inputs, budget, distance, groups| {
+                            inputs
+                                .iter()
+                                .enumerate()
+                                .map(|(index, input)| {
+                                    let mut prepared = prepare_input(
+                                        index,
+                                        input,
+                                        budget,
+                                        distance,
+                                        groups,
+                                        InputPreparation::Forced(layout),
+                                    )?;
+                                    if let PreparedSearch::Gpu(item) = &mut prepared {
+                                        assert_eq!(item.params[2], 1);
+                                        item.params[2] = u32::from(enabled);
+                                    }
+                                    Ok(prepared)
+                                })
+                                .collect()
+                        },
+                    )
+                };
+                let ordinary = run(false)?;
+                let cooperative = run(true)?;
+                for (a, b) in ordinary.iter().zip(cooperative) {
+                    assert_eq!(a.entries, b.entries);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1669,7 +2373,7 @@ mod tests {
         let repetitive = b"abc".repeat(100);
         let inputs = [b"".as_slice(), b"a", b"ab", b"abc", &mixed, &repetitive];
         for (max_dist, budget) in [(1, 1), (8, 7), (64, 1), (64, 31), (DEFAULT_MAX_DIST, 64)] {
-            let geometry = SearchGeometry::from_limits(&searcher.device.limits())?;
+            let geometry = SearchGeometry::from_limits(&searcher.limits)?;
             for layout in [InputLayout::Packed, InputLayout::Aligned] {
                 let tables = searcher.search_with_geometry(
                     &inputs,
@@ -1681,7 +2385,14 @@ mod tests {
                             .iter()
                             .enumerate()
                             .map(|(index, input)| {
-                                prepare_input(index, input, budget, distance, groups, Some(layout))
+                                prepare_input(
+                                    index,
+                                    input,
+                                    budget,
+                                    distance,
+                                    groups,
+                                    InputPreparation::Forced(layout),
+                                )
                             })
                             .collect()
                     },
@@ -1774,13 +2485,18 @@ mod tests {
         if len < 3 {
             return Ok(best);
         }
-        let hash = hash3(&input[pos..pos + 3]);
         let minimum = pos.saturating_sub(max_dist as usize - 1);
-        for start in (minimum..pos)
-            .rev()
-            .filter(|&start| hash3(&input[start..start + 3]) == hash)
-            .take(budget as usize)
-        {
+        let mut cursor = pos;
+        let mut offset = 0;
+        for _ in 0..budget {
+            let hash = hash3(&input[pos + offset..pos + offset + 3]);
+            let Some(start) = (minimum..cursor)
+                .rev()
+                .find(|&start| hash3(&input[start + offset..start + offset + 3]) == hash)
+            else {
+                break;
+            };
+            cursor = start;
             let n = input[pos..pos + len]
                 .iter()
                 .zip(&input[start..start + len])
@@ -1791,9 +2507,116 @@ mod tests {
                     length: u32::try_from(n).map_err(|e| GpuMatchError(e.to_string()))?,
                     start: u32::try_from(start).map_err(|e| GpuMatchError(e.to_string()))?,
                 };
+                if n == len {
+                    break;
+                }
+                {
+                    let mut selected = 0;
+                    let mut nearest = (minimum..start).rev().find(|&candidate| {
+                        hash3(&input[candidate..candidate + 3]) == hash3(&input[pos..pos + 3])
+                    });
+                    for probe_offset in [n - 3, (n - 3) / 2] {
+                        let key = hash3(&input[pos + probe_offset..pos + probe_offset + 3]);
+                        let next = (minimum..start).rev().find(|&candidate| {
+                            hash3(&input[candidate + probe_offset..candidate + probe_offset + 3])
+                                == key
+                        });
+                        if next < nearest {
+                            nearest = next;
+                            selected = probe_offset;
+                        }
+                    }
+                    if nearest.is_some() {
+                        let probe_offset = n - 2;
+                        let key = hash3(&input[pos + probe_offset..pos + probe_offset + 3]);
+                        let next = (minimum..pos).rev().find(|&candidate| {
+                            hash3(&input[candidate + probe_offset..candidate + probe_offset + 3])
+                                == key
+                        });
+                        if next < nearest {
+                            selected = probe_offset;
+                        }
+                    }
+                    offset = selected;
+                }
             }
         }
         Ok(best)
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan compute adapter"]
+    fn shifted_chains_skip_only_impossible_improvements() -> Result<(), GpuMatchError> {
+        let mut input = b"abcDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
+        for index in (0..100u8).filter(|&index| index != b'E') {
+            input.extend_from_slice(&[b'a', b'b', b'c', b'D', index, b'!']);
+        }
+        input.extend_from_slice(b"abcDE!");
+        input.extend_from_slice(b"abcDEFGHIJKLMNOPQRSTUVWXYZ");
+        let position = input.len() - 26;
+        let predecessors = build_predecessors(&input, DEFAULT_MAX_DIST)?;
+        let table = resolve_bounded(&input, &predecessors, 4, DEFAULT_MAX_DIST)
+            .ok_or_else(|| GpuMatchError("bounded test exceeded work".into()))?;
+        assert_eq!(table.get(position).map(|entry| entry.length), Some(26));
+        let mut short_prefix = b"abcDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
+        for byte in 0..100u8 {
+            if byte != b'D' {
+                short_prefix.extend_from_slice(&[b'a', b'b', b'c', byte, b'!']);
+            }
+        }
+        short_prefix.extend_from_slice(b"abcDEFGHIJKLMNOPQRSTUVWXYZ");
+        let query = short_prefix.len() - 26;
+        let index = build_predecessors(&short_prefix, DEFAULT_MAX_DIST)?;
+        let resolved = resolve_bounded(&short_prefix, &index, 4, DEFAULT_MAX_DIST)
+            .ok_or_else(|| GpuMatchError("bounded extension test exceeded work".into()))?;
+        assert_eq!(resolved.get(query).map(|entry| entry.length), Some(26));
+
+        let searcher = GpuMatchSearcher::new(None)?;
+        let geometry = SearchGeometry::from_limits(&searcher.limits)?;
+        let tables = searcher.search_with_geometry(
+            &[&input],
+            DEFAULT_MAX_DIST,
+            DEFAULT_MAX_DIST,
+            geometry,
+            &|inputs, budget, distance, groups| {
+                inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, input)| {
+                        prepare_input(
+                            index,
+                            input,
+                            budget,
+                            distance,
+                            groups,
+                            InputPreparation::Forced(InputLayout::Aligned),
+                        )
+                    })
+                    .collect()
+            },
+        )?;
+        let table = tables
+            .first()
+            .ok_or_else(|| GpuMatchError("missing exhaustive table".into()))?;
+        for (pos, actual) in table.iter().enumerate() {
+            let length = (input.len() - pos).min(MAX_MATCH as usize);
+            let mut best = GpuMatch::default();
+            for start in (0..pos).rev() {
+                let n = input[pos..pos + length]
+                    .iter()
+                    .zip(&input[start..start + length])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if n >= 3 && n > best.length as usize {
+                    best = GpuMatch {
+                        length: u32::try_from(n).map_err(|e| GpuMatchError(e.to_string()))?,
+                        start: u32::try_from(start).map_err(|e| GpuMatchError(e.to_string()))?,
+                    };
+                }
+            }
+            assert_eq!(actual, best, "pos={pos}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1831,11 +2654,15 @@ mod tests {
             }
         }
         assert!(completed > 300);
-        // An expensive search must decline without publishing partial results.
-        let repeated = (0u8..=255)
-            .flat_map(|i| [b'a', b'a', b'a', i])
-            .cycle()
-            .take(8192)
+        // Dense, irregular two-symbol input retains many candidates even
+        // with shifted and extension bounds. The work cap must still abort.
+        let repeated = (0..8192)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                b'a' + (seed.to_le_bytes()[0] & 1)
+            })
             .collect::<Vec<_>>();
         let pred = build_predecessors(&repeated, DEFAULT_MAX_DIST)?;
         assert!(resolve_bounded(&repeated, &pred, 512, DEFAULT_MAX_DIST).is_none());
@@ -1845,19 +2672,32 @@ mod tests {
     #[test]
     fn preparation_handles_local_results_and_forced_gpu() -> Result<(), GpuMatchError> {
         for input in [b"".as_slice(), b"a", b"ab", b"abc", b"abcdef"] {
-            let PreparedSearch::Local(table) =
-                prepare_input(0, input, 1, DEFAULT_MAX_DIST, 65535, None)?
+            let PreparedSearch::Local(table) = prepare_input(
+                0,
+                input,
+                1,
+                DEFAULT_MAX_DIST,
+                65535,
+                InputPreparation::Vulkan,
+            )?
             else {
                 return Err(GpuMatchError("empty candidate chain dispatched".into()));
             };
             assert_eq!(table.entries, vec![0; input.len()]);
         }
         assert!(matches!(
-            prepare_input(0, b"aaaaaaaa", 1, 1, 65535, None)?,
+            prepare_input(0, b"aaaaaaaa", 1, 1, 65535, InputPreparation::Vulkan)?,
             PreparedSearch::Local(_)
         ));
         assert!(matches!(
-            prepare_input(0, b"aaaaaaaa", 1, 2, 65535, Some(InputLayout::Packed))?,
+            prepare_input(
+                0,
+                b"aaaaaaaa",
+                1,
+                2,
+                65535,
+                InputPreparation::Forced(InputLayout::Packed)
+            )?,
             PreparedSearch::Gpu(_)
         ));
         assert!(matches!(
@@ -1867,7 +2707,7 @@ mod tests {
                 1,
                 DEFAULT_MAX_DIST,
                 65535,
-                Some(InputLayout::Packed)
+                InputPreparation::Forced(InputLayout::Packed)
             )?,
             PreparedSearch::Gpu(_)
         ));
@@ -1915,8 +2755,8 @@ mod tests {
             b"aaaaaaaa",
             &long,
         ];
-        let expected = prepare_serial(&inputs, 7, 64, 65535)?;
-        let actual = prepare_parallel(&inputs, 7, 64, 65535, &pool)?;
+        let expected = prepare_serial(&inputs, 7, 64, 65535, InputPreparation::Vulkan)?;
+        let actual = prepare_parallel(&inputs, 7, 64, 65535, InputPreparation::Vulkan, &pool)?;
         assert_eq!(actual.len(), expected.len());
         for (index, (a, b)) in actual.iter().zip(expected).enumerate() {
             let (a, b) = match (a, b) {
@@ -1936,7 +2776,7 @@ mod tests {
             assert_eq!(a.predecessors, b.predecessors);
             assert_eq!(a.params, b.params);
         }
-        assert!(prepare_parallel(&[], 7, 64, 65535, &pool)?.is_empty());
+        assert!(prepare_parallel(&[], 7, 64, 65535, InputPreparation::Vulkan, &pool)?.is_empty());
         Ok(())
     }
 
@@ -1945,7 +2785,7 @@ mod tests {
     fn partitioned_search_preserves_full_history_and_lookahead(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let searcher = GpuMatchSearcher::new(None)?;
-        let actual_geometry = SearchGeometry::from_limits(&searcher.device.limits())?;
+        let actual_geometry = SearchGeometry::from_limits(&searcher.limits)?;
         let mut mixed = b"abc0123456".repeat(210);
         for position in (0..mixed.len()).step_by(119) {
             mixed[position] = b'X';
@@ -1969,7 +2809,9 @@ mod tests {
                 budget,
                 max_dist,
                 geometry,
-                &prepare_serial,
+                &|inputs, budget, distance, groups| {
+                    prepare_serial(inputs, budget, distance, groups, InputPreparation::Vulkan)
+                },
             )?;
             #[cfg(feature = "parallel")]
             {
@@ -1981,7 +2823,14 @@ mod tests {
                     max_dist,
                     geometry,
                     &|inputs, budget, distance, groups| {
-                        prepare_parallel(inputs, budget, distance, groups, &pool)
+                        prepare_parallel(
+                            inputs,
+                            budget,
+                            distance,
+                            groups,
+                            InputPreparation::Vulkan,
+                            &pool,
+                        )
                     },
                 )?;
                 assert_eq!(pooled.len(), expected.len());
@@ -2028,7 +2877,7 @@ mod tests {
     #[ignore = "requires Vulkan and crosses the actual storage-binding limit"]
     fn search_crosses_actual_binding_limit() -> Result<(), GpuMatchError> {
         let searcher = GpuMatchSearcher::new(None)?;
-        let geometry = SearchGeometry::from_limits(&searcher.device.limits())?;
+        let geometry = SearchGeometry::from_limits(&searcher.limits)?;
         let length = geometry.max_part_len + 17;
         verify_periodic_search(&searcher, length)
     }
@@ -2037,10 +2886,7 @@ mod tests {
     #[ignore = "requires Vulkan and dispatches over eight MiB"]
     fn gpu_search_crosses_single_axis_limit() -> Result<(), GpuMatchError> {
         let searcher = GpuMatchSearcher::new(None)?;
-        let limit = searcher
-            .device
-            .limits()
-            .max_compute_workgroups_per_dimension;
+        let limit = searcher.limits.max_compute_workgroups_per_dimension;
         let length = usize::try_from(limit)
             .map_err(|_| GpuMatchError("grid limit too large".into()))?
             * WORKGROUP_SIZE as usize
