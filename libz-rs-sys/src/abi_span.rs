@@ -74,3 +74,25 @@ pub(super) fn buffers_disjoint<L>(
         disjoint(&[output, input, produced])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_rejects_nonrepresentable_address_geometry() {
+        // These are numeric address fixtures only; no pointer is dereferenced.
+        assert!(Span::new(core::ptr::without_provenance::<u8>(usize::MAX), 2).is_none());
+        assert!(Span::new(core::ptr::without_provenance::<u32>(4), usize::MAX).is_none());
+        assert!(
+            Span::new(
+                core::ptr::without_provenance::<u8>(1),
+                isize::MAX as usize + 1
+            )
+            .is_none()
+        );
+        assert!(Span::new(core::ptr::without_provenance::<u32>(1), 1).is_none());
+        assert!(Span::new(core::ptr::null::<u8>(), 1).is_none());
+        assert!(Span::new(core::ptr::null::<u8>(), 0).is_some());
+    }
+}

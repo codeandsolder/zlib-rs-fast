@@ -482,7 +482,7 @@ mod partial_abi {
                         Z_STREAM_ERROR
                     );
                     let mut impossible = <$length>::MAX;
-                    if usize::try_from(impossible).map_or(true, |n| n > isize::MAX as usize) {
+                    if size_of::<$length>() >= size_of::<usize>() {
                         assert_eq!(
                             $compress(ptr, &raw mut impossible, ptr.add(64), length, 6),
                             Z_STREAM_ERROR
@@ -497,6 +497,36 @@ mod partial_abi {
                     assert_eq!(embedded, [16; 8]);
                     assert_eq!(storage, [0; 128]);
                 }
+                storage[..64].fill(42);
+                let ptr = storage.as_mut_ptr();
+                // SAFETY: the adjacent source and destination extents are
+                // disjoint and live, as are both initialized length objects.
+                unsafe {
+                    capacity = 64;
+                    assert_eq!($compress(ptr.add(64), &raw mut capacity, ptr, 64, 6), Z_OK);
+                    length = capacity;
+                    capacity = 64;
+                    assert_eq!(
+                        $uncompress(ptr, &raw mut capacity, ptr.add(64), &raw mut length),
+                        Z_OK
+                    );
+                    assert_eq!(capacity, 64);
+                    // A zero-size input occupies no bytes even when its
+                    // pointer equals the destination pointer.
+                    capacity = 64;
+                    assert_eq!(
+                        $compress(ptr.add(64), &raw mut capacity, ptr.add(64), 0, 6),
+                        Z_OK
+                    );
+                    length = capacity;
+                    capacity = 0;
+                    assert_eq!(
+                        $uncompress(null_mut(), &raw mut capacity, ptr.add(64), &raw mut length),
+                        Z_OK
+                    );
+                    assert_eq!(capacity, 0);
+                }
+                assert_eq!(&storage[..64], &[42; 64]);
             }
         };
     }
