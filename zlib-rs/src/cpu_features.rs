@@ -10,7 +10,7 @@ macro_rules! x86_features {
                 #[cfg(feature = "std")]
                 { $(std::is_x86_feature_detected!($feature))&&+ }
                 #[cfg(not(feature = "std"))]
-                { cfg!(all($(target_feature = $feature),+)) }
+                { $(cfg!(target_feature = $feature))&&+ }
             }
         )+
     };

@@ -4,6 +4,14 @@ This is the codec crate of the [zlib-rs-fast fork](https://github.com/codeandsol
 
 For the zlib-compatible C API, see [`libz-rs-sys`](https://github.com/codeandsolder/zlib-rs-fast/tree/main/libz-rs-sys). For the shared or static C library, see [`libz-rs-sys-cdylib`](https://github.com/codeandsolder/zlib-rs-fast/tree/main/libz-rs-sys-cdylib).
 
+## Checksum CPU selection
+
+With `std`, the checksum implementation detects CPU and OS capabilities at
+runtime. Without `std`, it uses only instruction sets guaranteed by the
+compilation target (for example AArch64 CRC or x86-64 AVX2/PCLMULQDQ); generic
+builds retain the portable implementations. Whole-program target features must
+be supported by every CPU on which that binary runs.
+
 ## Example
 
 ```rust

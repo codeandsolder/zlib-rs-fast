@@ -5,9 +5,10 @@ use zlib_rs::{adler32::adler32, crc32::crc32};
 
 // Include the two- and three-stream hardware CRC batch boundaries, the
 // portable SIMD Adler reduction limit and the x86 wide-dispatch boundary.
-const LENGTHS: [usize; 24] = [
+const LENGTHS: [usize; 30] = [
     0, 1, 7, 8, 15, 16, 63, 64, 65, 1023, 1024, 1025, 5551, 5552, 5553, 12_799, 12_800, 12_801,
-    19_199, 19_200, 19_201, 63_840, 95_760, 191_537,
+    19_199, 19_200, 19_201, 63_839, 63_840, 63_841, 63_848, 95_759, 95_760, 95_761, 95_768,
+    191_537,
 ];
 
 fn reference_adler(start: u32, bytes: &[u8]) -> u32 {
