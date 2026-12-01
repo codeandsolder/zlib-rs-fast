@@ -95,3 +95,5 @@ should not be enabled without a real batched multi-member kernel.
 Native CAS, Radeon and nvCOMP follow-up: [native-cas results](native-cas/README.md).
 
 GPU wire-offload and CPU-time experiment: [wire-offload results](wire-offload/README.md).
+
+Persistent pinned DMA and shared host memory: [RTX wire DMA](wire-dma/README.md) · [Renoir import](vulkan-host/README.md).

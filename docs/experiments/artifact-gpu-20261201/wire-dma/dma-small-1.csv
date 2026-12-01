@@ -1,0 +1,4 @@
+mode,batch,streams,round,direction,raw_bytes,frames,stored_bytes,h2d_payload,d2h_payload,wall_ms,cpu_ms,pinned_bytes,device_bytes,input_source
+batched,1,2,0,encode,360163795,1687,99078226,360163795,99050809,34779.248,799.802,1048760,294726694,memory
+batched,1,2,0,decode-cpu-zstd,360163795,1687,102609660,102582281,360163795,8610.982,482.156,1048760,294726694,memory
+precise,1,2,0,encode,360163795,1687,99078226,360163795,99050809,35769.369,2423.284,1048760,294726694,memory
