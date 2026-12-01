@@ -48,8 +48,10 @@ jobs:
       validation-tier: routine
       rustflags: ""
       command: |
-        cargo check --locked -p zlib-rs --lib --features gpu,cuda,parallel,near-optimal
-        cargo test --locked --workspace --lib --features gz,gpu,cuda,parallel,near-optimal
+        bash .github/scripts/test-gpu-feature-isolation.sh
+        cargo check --locked -p zlib-rs --lib --features vulkan,parallel,near-optimal
+        cargo check --locked -p zlib-rs --lib --features cuda,parallel,near-optimal
+        cargo test --locked --workspace --lib --features gz,gpu,parallel,near-optimal
 
   merge-gate:
     name: Zlib optional codec merge gate

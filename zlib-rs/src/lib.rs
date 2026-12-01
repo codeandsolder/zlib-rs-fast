@@ -1,7 +1,7 @@
 #![doc = core::include_str!("../README.md")]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![feature(portable_simd)]
-#![cfg_attr(feature = "gpu", recursion_limit = "256")]
+#![cfg_attr(any(feature = "vulkan", feature = "cuda"), recursion_limit = "256")]
 #![cfg_attr(target_arch = "x86_64", feature(uint_carryless_mul))]
 
 #[cfg(any(test, feature = "rust-allocator", feature = "c-allocator"))]
@@ -56,7 +56,7 @@ pub use batch::{BatchDecompressResult, BatchJob, decompress_slices_batch};
 pub use deflate::compress_slice_near_optimal;
 #[cfg(feature = "std")]
 pub use deflate::{BatchCompressResult, compress_slices_batch};
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub use deflate::{
     GpuMatch, GpuMatchError, GpuMatchSearcher, GpuMatchTable, compress_slices_batch_gpu,
     compress_slices_batch_gpu_windowed,

@@ -25,7 +25,7 @@ use self::{
 mod algorithm;
 #[cfg(feature = "std")]
 mod batch;
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 mod gpu_match;
 mod hash_calc;
 mod longest_match;
@@ -41,9 +41,9 @@ mod window;
 // Position relative to the current window
 #[cfg(feature = "std")]
 pub use batch::{BatchCompressResult, compress_slices_batch};
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub use batch::{compress_slices_batch_gpu, compress_slices_batch_gpu_windowed};
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub use gpu_match::{GpuMatch, GpuMatchError, GpuMatchSearcher, GpuMatchTable};
 #[cfg(feature = "cuda")]
 pub use gpu_match::{GpuResidentStats, GpuTranscodeOptions, GpuTranscodeResult};

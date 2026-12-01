@@ -547,7 +547,7 @@ impl StandardDriver {
         })
     }
 
-    #[cfg(any(feature = "gpu", test))]
+    #[cfg(any(feature = "vulkan", feature = "cuda", test))]
     pub(super) fn step(
         &mut self,
         state: &mut State<'_>,

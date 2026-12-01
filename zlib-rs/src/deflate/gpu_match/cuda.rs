@@ -1,6 +1,6 @@
 use super::{
     GpuBatch, GpuMatchError, GpuMatchTable, GpuTranscodeOptions, GpuTranscodeResult, InputLayout,
-    MAX_MATCH, PreparedGpuInput, ResidentSchedule, WORKGROUP_SIZE,
+    MAX_MATCH, PreparedGpuInput, ResidentSchedule, SearchGeometry, WORKGROUP_SIZE,
 };
 use core::fmt::Write as _;
 use cudarc::{
@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 pub(super) struct CudaBackend {
     stream: Arc<CudaStream>,
+    geometry: SearchGeometry,
     packed: CudaFunction,
     aligned: CudaFunction,
     expand: CudaFunction,
@@ -89,7 +90,7 @@ scratch_set! {
             predecessors: u32 = 1,
             results: u32 = 1,
         }
-    }
+    } bounds DenseBounds
 }
 
 /// Record the first cleanup failure, retaining its typed cause for subsequent
@@ -348,7 +349,58 @@ fn retire_dense_workspace(
     })
 }
 
+/// Bound all four retained dense scratch allocations using the same
+/// capacity rounding as `Scratch::reserve`. The aligned layout is the worst
+/// case; predecessor words hold two distances and exclude the final pair.
+fn dense_geometry(total_bytes: usize, max_grid_x: u32) -> Result<SearchGeometry, GpuMatchError> {
+    if DenseBounds::INITIAL.bytes()? > total_bytes {
+        return Err(GpuMatchError::Message(
+            "CUDA memory cannot hold the initial match-search workspace".into(),
+        ));
+    }
+    let grid_positions = u64::from(max_grid_x) * u64::from(WORKGROUP_SIZE);
+    let limit = usize::try_from(grid_positions.min(u64::from(u32::MAX))).unwrap_or(usize::MAX);
+    let fits = |len: usize| {
+        DenseBounds {
+            input: len.div_ceil(4),
+            aligned_input: len,
+            predecessors: len.saturating_sub(2).div_ceil(2),
+            results: len,
+        }
+        .bytes()
+        .is_ok_and(|bytes| bytes <= total_bytes)
+    };
+    let mut low = 0;
+    let mut high = limit;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if low < 4 {
+        return Err(GpuMatchError::Message(
+            "CUDA limits cannot represent a match-search dispatch".into(),
+        ));
+    }
+    // Dense CUDA reuses one scratch workspace and executes inputs serially.
+    // Limit host preparation groups by the same input-position bound rather
+    // than by unrelated Vulkan buffer-binding limits. This is a hardware
+    // ceiling, not a reservation of currently free GPU memory.
+    Ok(SearchGeometry {
+        max_part_len: low,
+        max_group_bytes: (low as u64) * 4,
+        alignment: 1,
+    })
+}
+
 impl CudaBackend {
+    pub(super) const fn geometry(&self) -> SearchGeometry {
+        self.geometry
+    }
+
     pub(super) fn resident_stats(&self) -> Option<super::GpuResidentStats> {
         self.resident.as_deref().map(resident::ResidentPool::stats)
     }
@@ -377,6 +429,16 @@ impl CudaBackend {
         // dependencies exist. Avoid redundant events on every argument.
         unsafe { ctx.disable_event_tracking() };
 
+        let geometry = dense_geometry(
+            ctx.total_mem().map_err(failure)?,
+            u32::try_from(
+                ctx.attribute(
+                    cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+                )
+                .map_err(failure)?,
+            )
+            .map_err(failure)?,
+        )?;
         let adapter_name = ctx.name().map_err(failure)?;
         let stream = ctx.default_stream();
         let (major, minor) = ctx.compute_capability().map_err(failure)?;
@@ -416,6 +478,7 @@ impl CudaBackend {
         Ok((
             Self {
                 stream,
+                geometry,
                 packed,
                 aligned,
                 expand,
@@ -538,6 +601,28 @@ impl CudaBackend {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn dense_geometry_derives_grid_and_scratch_limits() -> Result<(), GpuMatchError> {
+        let small_grid = dense_geometry(usize::MAX, 7)?;
+        assert_eq!(small_grid.max_part_len, 7 * WORKGROUP_SIZE as usize);
+        let bounded = dense_geometry(1024 * 1024, u32::MAX)?;
+        let len = bounded.max_part_len;
+        let bytes = |len: usize| {
+            DenseBounds {
+                input: len.div_ceil(4),
+                aligned_input: len,
+                predecessors: len.saturating_sub(2).div_ceil(2),
+                results: len,
+            }
+            .bytes()
+        };
+        assert!(bytes(len)? <= 1024 * 1024);
+        assert!(bytes(len + 1)? > 1024 * 1024);
+        assert!(dense_geometry(1, 7).is_err());
+        assert!(dense_geometry(1024, 0).is_err());
+        Ok(())
+    }
 
     #[test]
     fn dense_workspace_is_returned_only_after_success() -> Result<(), GpuMatchError> {
@@ -680,13 +765,11 @@ mod tests {
         slot.retirement.check()?;
         drop(slot);
         let input = b"abc".repeat(8192);
-        let limits = wgpu::Limits::default();
         let prepared = super::super::prepare_input(
             0,
             &input,
             128,
             super::super::DEFAULT_MAX_DIST,
-            limits.max_compute_workgroups_per_dimension,
             super::super::InputPreparation::ForcedCuda(InputLayout::Packed),
         )?;
         let mut batch = GpuBatch::new(vec![prepared])?;
