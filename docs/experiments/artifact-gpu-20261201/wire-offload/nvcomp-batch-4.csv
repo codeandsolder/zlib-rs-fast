@@ -1,0 +1,2 @@
+profile,packing,chunk,round,blobs,frames,raw_bytes,stored_bytes,encode_kernel_ms,encode_cold_ms,decode_kernel_ms,decode_cold_ms,peak_scratch_bytes,max_frames,sync_mode,prepare_ms,encode_cpu_ms,decode_cpu_ms,cpu_frame_decode_kernel_ms,cpu_frame_decode_cold_ms,cpu_frame_decode_cpu_ms,cleanup_cpu_ms
+zstd,independent,262144,0,436,1687,360163795,99078226,14175.094,18833.116,4638.388,7618.469,147855799,4,blocking,1748.772,2100.869,678.936,4298.207,6951.939,697.495,378.131
