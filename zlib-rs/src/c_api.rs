@@ -20,7 +20,7 @@ pub type voidp = *mut c_void;
 pub type voidpc = *const c_void;
 pub type voidpf = *mut c_void;
 
-/// The current stream state
+/// The current stream state. Its default value is an unconfigured, empty ABI shell.
 ///
 /// # Custom allocators
 ///
@@ -41,8 +41,9 @@ pub type voidpf = *mut c_void;
 /// - `"rust-allocator"` uses the rust global allocator
 /// - `"c-allocator"` uses an allocator based on `malloc` and `free`
 ///
-/// When both are configured, the `"rust-allocator"` is preferred. When no default allocator is configured,
-/// and either custom callback is missing, initialization returns [`Z_STREAM_ERROR`].
+/// For the core Rust API, the Rust allocator is preferred when both are enabled.
+/// A C API wrapper may select its own default independently. With no selected default,
+/// initialization requires a complete custom callback pair.
 ///
 /// When custom `zalloc` and `zfree` functions are given, they must adhere to the following contract
 /// to be safe:
@@ -56,7 +57,7 @@ pub type voidpf = *mut c_void;
 /// and its context must remain valid until all associated codec allocations
 /// (including copies) have been released. See [`Allocator::from_callbacks`].
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct z_stream {
     pub next_in: *const Bytef,
     pub avail_in: uInt,
@@ -75,33 +76,9 @@ pub struct z_stream {
 }
 pub type z_streamp = *mut z_stream;
 
-impl Default for z_stream {
-    fn default() -> Self {
-        let (zalloc, zfree, opaque) = crate::allocate::DEFAULT_ALLOCATOR
-            .map_or((None, None, core::ptr::null_mut()), |alloc| {
-                (Some(alloc.zalloc()), Some(alloc.zfree()), alloc.opaque())
-            });
-        Self {
-            next_in: core::ptr::null_mut(),
-            avail_in: 0,
-            total_in: 0,
-            next_out: core::ptr::null_mut(),
-            avail_out: 0,
-            total_out: 0,
-            msg: core::ptr::null_mut(),
-            state: core::ptr::null_mut(),
-            zalloc,
-            zfree,
-            opaque,
-            data_type: 0,
-            adler: 0,
-            reserved: 0,
-        }
-    }
-}
-
 impl z_stream {
-    fn configure_allocator(&mut self, alloc: Allocator<'_>) {
+    /// Install a validated allocator configuration before initializing a stream.
+    pub fn configure_allocator(&mut self, alloc: Allocator<'_>) {
         self.zalloc = Some(alloc.zalloc());
         self.zfree = Some(alloc.zfree());
         self.opaque = alloc.opaque();
@@ -119,16 +96,6 @@ impl z_stream {
         // SAFETY: the caller guarantees custom callbacks; otherwise the pair
         // above came from a trusted built-in allocator.
         Some(unsafe { Allocator::from_callbacks(self.zalloc?, self.zfree?, self.opaque) })
-    }
-
-    #[cfg(feature = "rust-allocator")]
-    pub fn configure_default_rust_allocator(&mut self) {
-        self.configure_allocator(crate::allocate::RUST);
-    }
-
-    #[cfg(feature = "c-allocator")]
-    pub fn configure_default_c_allocator(&mut self) {
-        self.configure_allocator(crate::allocate::C);
     }
 }
 

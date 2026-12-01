@@ -14,7 +14,7 @@ cc -o zpipe zpipe.c target/release/libz_rs.so -I .
 ./zpipe < Cargo.toml | ./zpipe -d
 ```
 
-By default this build uses libc `malloc`/`free` to (de)allocate memory, and only depends on the rust `core` library.
+By default this build uses libc `malloc`/`free` to (de)allocate memory and enables Rust `std` for runtime CPU feature detection. Disable default features and select `c-allocator` for a core-only build.
 See below for the available feature flags.
 
 The cdylib enables `panic="abort"`, meaning that when the rust code runs into a panic (e.g. from an assert), the program is aborted.

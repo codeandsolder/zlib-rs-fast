@@ -55,6 +55,26 @@ pub use zlib_rs::c_api::*;
 
 pub type size_t = usize;
 
+// Select defaults in the ABI crate, not from the union of core features.
+#[cfg(all(not(feature = "rust-allocator"), feature = "c-allocator"))]
+use zlib_rs::allocate::C as ALLOCATOR;
+#[cfg(feature = "rust-allocator")]
+use zlib_rs::allocate::RUST as ALLOCATOR;
+
+#[cfg(any(feature = "rust-allocator", feature = "c-allocator"))]
+const DEFAULT_ALLOCATOR: Option<zlib_rs::allocate::Allocator<'static>> = Some(ALLOCATOR);
+#[cfg(not(any(feature = "rust-allocator", feature = "c-allocator")))]
+const DEFAULT_ALLOCATOR: Option<zlib_rs::allocate::Allocator<'static>> = None;
+
+/// Resolve an incomplete callback pair using only the ABI crate policy.
+/// A complete caller-supplied pair takes precedence over any built-in allocator.
+fn select_stream_allocator(stream: &mut z_stream) -> Result<(), ReturnCode> {
+    if stream.zalloc.is_none() || stream.zfree.is_none() {
+        stream.configure_allocator(DEFAULT_ALLOCATOR.ok_or(ReturnCode::StreamError)?);
+    }
+    Ok(())
+}
+
 /// zlib checksum and operator values occupy the low 32 bits of the C unsigned-long ABI.
 ///
 /// On LP64, callers may supply arbitrary high bits. Extracting the low bytes
@@ -836,6 +856,10 @@ pub unsafe extern "C" fn inflateBackInit_(
         window_bits: windowBits,
     };
 
+    if let Err(code) = select_stream_allocator(strm) {
+        return code as _;
+    }
+
     // SAFETY: the FFI contract above guarantees the caller-owned scratch window for the complete
     // inflateBack lifetime. The core binds it as uninitialized storage rather than manufacturing
     // an initialized Rust byte slice over memory that inflateBack is supposed to fill.
@@ -1139,6 +1163,10 @@ unsafe extern "C" fn inflateInit2(strm: z_streamp, windowBits: c_int) -> c_int {
     let config = InflateConfig {
         window_bits: windowBits,
     };
+
+    if let Err(code) = select_stream_allocator(strm) {
+        return code as _;
+    }
 
     // SAFETY: the C initialization caller guarantees the allocator and fresh-state contract.
     unsafe { zlib_rs::inflate::init(strm, config) as _ }
@@ -1675,7 +1703,13 @@ pub unsafe extern "C" fn compress2_z(
     };
 
     let config = DeflateConfig::new(level);
-    let (output, err) = zlib_rs::deflate::compress(output, input, config);
+    let (output, err) = zlib_rs::deflate::compress_with_flush(
+        output,
+        input,
+        config,
+        DeflateFlush::Finish,
+        DEFAULT_ALLOCATOR,
+    );
 
     *destLen = output.len();
 
@@ -2255,6 +2289,10 @@ pub unsafe extern "C" fn deflateInit2_(
         strategy,
     };
 
+    if let Err(code) = select_stream_allocator(strm) {
+        return code as _;
+    }
+
     // SAFETY: the C initialization caller guarantees the allocator and fresh-state contract.
     unsafe { zlib_rs::deflate::init(strm, config) as _ }
 }
@@ -2630,6 +2668,9 @@ const unsafe fn slice_from_raw_parts_uninit_mut<'a, T>(
         Some(unsafe { core::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<T>>(), len) })
     }
 }
+
+#[cfg(test)]
+mod allocator_policy_tests;
 
 #[cfg(test)]
 mod checksum_abi_tests {

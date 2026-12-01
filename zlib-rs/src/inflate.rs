@@ -4085,9 +4085,8 @@ mod tests {
 
             if !expected {
                 let mut raw = z_stream::default();
-                // z_stream::default may already select an allocator under
-                // rust-allocator/c-allocator features. Rejection must not
-                // replace that choice, or allocate a new state.
+                // Rejection must leave the fresh stream unconfigured and
+                // must not allocate a new state.
                 let alloc_before = (raw.zalloc.is_some(), raw.zfree.is_some(), raw.opaque);
                 assert_eq!(
                     // SAFETY: this fresh stream uses live allocator callbacks.
