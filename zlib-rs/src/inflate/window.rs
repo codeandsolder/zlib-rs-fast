@@ -38,45 +38,7 @@ impl Window<'_> {
         }
     }
 
-    pub(crate) const fn empty() -> Self {
-        Self {
-            buf: WeakSliceMut::empty(),
-            has_full_history: false,
-        }
-    }
-
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    pub(crate) const fn buffer_size(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub(crate) const fn history_len(&self) -> usize {
-        if self.has_full_history {
-            self.buf.len()
-        } else {
-            0
-        }
-    }
-
-    pub(crate) const fn mark_full_history(&mut self) {
-        self.has_full_history = true;
-    }
-
-    pub(crate) const fn clear(&mut self) {
-        self.has_full_history = false;
-    }
-
-    /// Borrow storage without asserting that its unwritten tail is initialized.
-    pub(crate) const fn as_uninit_slice(&mut self) -> &mut [MaybeUninit<u8>] {
-        self.buf.as_mut_slice()
-    }
-}
-
-#[cfg(test)]
-impl<'a> BackWindow<'a> {
+    #[cfg(test)]
     pub(crate) const fn from_initialized_slice<'a>(storage: &'a mut [u8]) -> Window<'a> {
         // SAFETY: a mutable byte slice is fully initialized, writable, and uniquely borrowed for
         // the returned window lifetime.
@@ -176,6 +138,7 @@ impl<'a> BackWindow<'a> {
         }
     }
 
+    #[cfg(test)]
     fn extend_adler32(&mut self, slice: &[u8], checksum: &mut u32) {
         self.extend(slice, 0, true, checksum, &mut Crc32Fold::new());
     }
@@ -229,6 +192,7 @@ impl<'a> BackWindow<'a> {
         }
     }
 
+    #[cfg(test)]
     #[must_use = "A successful window allocation must be retained and eventually released."]
     pub fn new_in<'a>(
         alloc: &crate::inflate::Allocator<'a>,
@@ -290,6 +254,45 @@ impl BackWindow<'_> {
         }
     }
 
+    pub(crate) const fn empty() -> Self {
+        Self {
+            buf: WeakSliceMut::empty(),
+            has_full_history: false,
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub(crate) const fn buffer_size(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub(crate) const fn history_len(&self) -> usize {
+        if self.has_full_history {
+            self.buf.len()
+        } else {
+            0
+        }
+    }
+
+    pub(crate) const fn mark_full_history(&mut self) {
+        self.has_full_history = true;
+    }
+
+    pub(crate) const fn clear(&mut self) {
+        self.has_full_history = false;
+    }
+
+    /// Borrow storage without asserting that its unwritten tail is initialized.
+    pub(crate) const fn as_uninit_slice(&mut self) -> &mut [MaybeUninit<u8>] {
+        self.buf.as_mut_slice()
+    }
+}
+
+#[cfg(test)]
+impl<'a> BackWindow<'a> {
     pub(crate) const fn from_initialized_slice(storage: &'a mut [u8]) -> Self {
         // SAFETY: representing initialized writable bytes as `MaybeUninit<u8>` only weakens the
         // initialization guarantee while preserving the exclusive borrow.
