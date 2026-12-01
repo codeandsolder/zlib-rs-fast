@@ -153,9 +153,9 @@ impl Geometry {
         let core = size
             .checked_sub(history)
             .filter(|&n| n != 0 && n as usize <= MAX_WINDOW)
-            .ok_or_else(|| GpuMatchError("invalid resident CUDA core window".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("invalid resident CUDA core window".into()))?;
         if !(1..=32_768).contains(&distance) || budget == 0 {
-            return Err(GpuMatchError(
+            return Err(GpuMatchError::Message(
                 "invalid resident CUDA search parameters".into(),
             ));
         }
@@ -374,7 +374,10 @@ impl ResidentPool {
 
     fn acquire(&self, capacity: LaneCapacity) -> Result<Lane<'_>, GpuMatchError> {
         let bytes = capacity.bytes()?;
-        let mut state = self.state.lock().map_err(failure)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
         loop {
             if let Some((index, _)) = state
                 .idle
@@ -428,7 +431,10 @@ impl ResidentPool {
                     });
                 }
             }
-            state = self.ready.wait(state).map_err(failure)?;
+            state = self
+                .ready
+                .wait(state)
+                .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
         }
     }
 
@@ -473,9 +479,9 @@ impl<'a> DeviceInput<'a> {
     fn new(bytes: &'a CudaSlice<u8>, offset: usize, size: u32) -> Result<Self, GpuMatchError> {
         let end = offset
             .checked_add(size as usize)
-            .ok_or_else(|| GpuMatchError("resident input range overflow".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("resident input range overflow".into()))?;
         if end.next_multiple_of(4) > bytes.len() {
-            return Err(GpuMatchError(
+            return Err(GpuMatchError::Message(
                 "resident input exceeds padded allocation".into(),
             ));
         }
@@ -622,13 +628,19 @@ impl ResidentEncoder {
         g: Geometry,
         limit: usize,
     ) -> Result<WindowOutput, GpuMatchError> {
-        let mut device = self.host_input.lock().map_err(failure)?;
+        let mut device = self
+            .host_input
+            .lock()
+            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
         reserve(&self.stream, &mut device, input.len().next_multiple_of(4))?;
         self.stream
             .memcpy_htod(input, &mut *device)
             .map_err(failure)?;
         let source = DeviceInput::new(&device, 0, g.size)?;
-        let mut b = self.buffers.lock().map_err(failure)?;
+        let mut b = self
+            .buffers
+            .lock()
+            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
         b.prepare(&self.stream, g)?;
         self.submit_window(&mut b, g, source)?;
         let result = self.read_window(&b, g, limit, false);
@@ -661,14 +673,14 @@ impl ResidentEncoder {
             .clone_dtoh(&b.meta.slice(..if check_inflate { 5 } else { 4 }))
             .map_err(failure)?;
         if check_inflate && meta[4] != 0 {
-            return Err(GpuMatchError(format!(
+            return Err(GpuMatchError::Message(format!(
                 "CUDA inflate segment validation failed: {}",
                 meta[4]
             )));
         }
         let [len, a, checksum_b, blocks] = <[u32; 4]>::try_from(&meta[..4]).map_err(failure)?;
         if len > g.arena_bytes() || blocks == 0 || blocks > g.segments {
-            return Err(GpuMatchError(
+            return Err(GpuMatchError::Message(
                 "invalid resident CUDA output metadata".into(),
             ));
         }
@@ -700,7 +712,7 @@ impl ResidentPool {
         distance: u32,
     ) -> Result<(Vec<u8>, ReturnCode), GpuMatchError> {
         let wrapper = Wrapper::from_bits(config.window_bits)
-            .ok_or_else(|| GpuMatchError("invalid resident CUDA wrapper".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("invalid resident CUDA wrapper".into()))?;
         let mut output = Vec::new();
         let (header, header_len) = stream_header(wrapper, config.level);
         if !append(&mut output, &header[..header_len], limit) {
@@ -1044,9 +1056,15 @@ mod tests {
             Wrapper::Zlib(15),
         )?
         .with_index_tiles(pool.index_tiles);
-        let mut b = encoder.buffers.lock().map_err(failure)?;
+        let mut b = encoder
+            .buffers
+            .lock()
+            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
         b.prepare(&encoder.stream, g)?;
-        let mut device = encoder.host_input.lock().map_err(failure)?;
+        let mut device = encoder
+            .host_input
+            .lock()
+            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
         let mut padded = vec![0x65; 3];
         padded.extend_from_slice(&input);
         reserve(

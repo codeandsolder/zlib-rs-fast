@@ -325,7 +325,7 @@ impl Indexer {
         let decoded = info[2];
         let group_count = info[5] as usize;
         if n > MAX_SEGMENTS || decoded > limit || info[3] != window || group_count > n {
-            return Err(GpuMatchError("invalid CUDA index metadata".into()));
+            return Err(GpuMatchError::Message("invalid CUDA index metadata".into()));
         }
         let words = if group_count == 0 {
             Vec::new()
@@ -370,7 +370,7 @@ fn validate_groups(
             || g[3] > decoded
             || u64::from(g[3]) > target + MAX_SEGMENT as u64
         {
-            return Err(GpuMatchError("invalid CUDA decode group".into()));
+            return Err(GpuMatchError::Message("invalid CUDA decode group".into()));
         }
         groups.push(DeviceGroup {
             offset,
@@ -380,11 +380,11 @@ fn validate_groups(
         });
         offset = offset
             .checked_add(count as usize)
-            .ok_or_else(|| GpuMatchError("CUDA group offset overflow".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("CUDA group offset overflow".into()))?;
         position = g[3];
     }
     if offset != segments || position != decoded || !remainder.is_empty() {
-        return Err(GpuMatchError(
+        return Err(GpuMatchError::Message(
             "CUDA decode groups do not cover member".into(),
         ));
     }

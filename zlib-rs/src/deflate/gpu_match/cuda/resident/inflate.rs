@@ -108,9 +108,9 @@ impl<'a> Group<'a> {
         segments: &'a [InflateSegment],
         target: u32,
     ) -> Result<Self, GpuMatchError> {
-        let first = segments
-            .first()
-            .ok_or_else(|| GpuMatchError("inflate index ended before decoded bound".into()))?;
+        let first = segments.first().ok_or_else(|| {
+            GpuMatchError::Message("inflate index ended before decoded bound".into())
+        })?;
         let input_origin = first.start_bit / 8;
         let n = segments
             .iter()
@@ -129,13 +129,12 @@ impl<'a> Group<'a> {
                 },
                 |i| i + 1,
             );
-        let selected = segments
-            .get(..n)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| GpuMatchError("inflate segment exceeds bounded input batch".into()))?;
+        let selected = segments.get(..n).filter(|s| !s.is_empty()).ok_or_else(|| {
+            GpuMatchError::Message("inflate segment exceeds bounded input batch".into())
+        })?;
         let end = selected
             .last()
-            .ok_or_else(|| GpuMatchError("empty inflate batch".into()))?
+            .ok_or_else(|| GpuMatchError::Message("empty inflate batch".into()))?
             .end_bit
             .div_ceil(8);
         let header_origin = first.header_bit / 8;
@@ -146,7 +145,7 @@ impl<'a> Group<'a> {
                     usize::try_from(start).map_err(failure)?
                         ..usize::try_from(end).map_err(failure)?,
                 )
-                .ok_or_else(|| GpuMatchError("inflate index points outside source".into()))
+                .ok_or_else(|| GpuMatchError::Message("inflate index points outside source".into()))
         };
         Ok(Self {
             segments: selected,
@@ -170,11 +169,11 @@ impl DecodeBatch<'_> {
                 let first = group
                     .segments
                     .first()
-                    .ok_or_else(|| GpuMatchError("empty inflate group".into()))?;
+                    .ok_or_else(|| GpuMatchError::Message("empty inflate group".into()))?;
                 let last = group
                     .segments
                     .last()
-                    .ok_or_else(|| GpuMatchError("empty inflate group".into()))?;
+                    .ok_or_else(|| GpuMatchError::Message("empty inflate group".into()))?;
                 Ok((
                     u32::try_from(group.segments.len()).map_err(failure)?,
                     first.start,
@@ -209,7 +208,10 @@ impl Decoder {
         limit: u32,
         compression_window: u32,
     ) -> Result<Option<index::DeviceIndex>, GpuMatchError> {
-        let mut w = self.workspace.lock().map_err(failure)?;
+        let mut w = self
+            .workspace
+            .lock()
+            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
         self.indexer
             .prepare(&mut w.index, source, limit, compression_window)
     }
@@ -227,7 +229,7 @@ impl Decoder {
         let end = (cursor.decoded - cursor.origin) as usize;
         let retained = end - offset;
         if retained > CARRY_BYTES {
-            return Err(GpuMatchError(
+            return Err(GpuMatchError::Message(
                 "inflate carry exceeds bounded workspace".into(),
             ));
         }
@@ -257,7 +259,7 @@ impl Decoder {
         let (count, start, end) = group.bounds()?;
         let base = cursor.decoded;
         if start != base || (end - cursor.origin) as usize > w.raw.len() {
-            return Err(GpuMatchError(
+            return Err(GpuMatchError::Message(
                 "inflate group exceeds decoded workspace".into(),
             ));
         }
@@ -289,7 +291,7 @@ impl Decoder {
                     let first = group
                         .segments
                         .first()
-                        .ok_or_else(|| GpuMatchError("empty inflate group".into()))?;
+                        .ok_or_else(|| GpuMatchError::Message("empty inflate group".into()))?;
                     let words = group
                         .segments
                         .iter()
@@ -363,9 +365,9 @@ impl Decoder {
         while cursor.decoded < target {
             let group = match &scan.source {
                 SourceIndex::Device { groups, tokens, .. } => DecodeBatch::Device(
-                    *groups
-                        .get(cursor.group)
-                        .ok_or_else(|| GpuMatchError("CUDA decode schedule ended early".into()))?,
+                    *groups.get(cursor.group).ok_or_else(|| {
+                        GpuMatchError::Message("CUDA decode schedule ended early".into())
+                    })?,
                     *tokens,
                 ),
                 SourceIndex::Host(_) => DecodeBatch::Host(Group::next(
@@ -501,7 +503,7 @@ impl ResidentEncoder {
     ) -> Result<GpuTranscodeResult, GpuMatchError> {
         let config = options.config;
         let wrapper = Wrapper::from_bits(config.window_bits)
-            .ok_or_else(|| GpuMatchError("invalid transcode wrapper".into()))?;
+            .ok_or_else(|| GpuMatchError::Message("invalid transcode wrapper".into()))?;
         let limit = options.output_limit;
         let mut output = Vec::new();
         let (header, n) = stream_header(wrapper, config.level);
@@ -516,7 +518,11 @@ impl ResidentEncoder {
         if scan.decoded() == 0 && !append(&mut output, &[3, 0], limit) {
             return Ok(scan.result(output, ReturnCode::BufError));
         }
-        let mut w = self.decoder.workspace.lock().map_err(failure)?;
+        let mut w = self
+            .decoder
+            .workspace
+            .lock()
+            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
         reserve(
             &self.stream,
             &mut w.raw,
@@ -530,7 +536,10 @@ impl ResidentEncoder {
         self.stream.memset_zeros(&mut w.error).map_err(failure)?;
         let source_window = scan.window();
         let history = (source_window as usize).max(distance as usize - 1);
-        let mut b = self.buffers.lock().map_err(failure)?;
+        let mut b = self
+            .buffers
+            .lock()
+            .map_err(|_| GpuMatchError::WorkspacePoisoned)?;
         let mut start = 0;
         while start < scan.decoded() {
             if output.len() == limit {
