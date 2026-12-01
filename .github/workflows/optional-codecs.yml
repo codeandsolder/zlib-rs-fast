@@ -43,7 +43,7 @@ jobs:
     needs: classify
     if: ${{ needs.classify.outputs.required == 'true' }}
     name: GPU, parallel and near-optimal
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@69adbf2222afba352c97f82484117d450fe046ea # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@e1bd1451f64d5e6d4c0ee555b3e8ffd67391eb85 # main
     with:
       validation-tier: routine
       rustflags: ""
@@ -55,7 +55,7 @@ jobs:
     name: Zlib optional codec merge gate
     needs: [classify, optional-codecs]
     if: ${{ always() }}
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@69adbf2222afba352c97f82484117d450fe046ea # main
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@e1bd1451f64d5e6d4c0ee555b3e8ffd67391eb85 # main
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: |
