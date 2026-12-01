@@ -16,10 +16,10 @@ permissions:
 
 jobs:
   strict-rust:
-    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@af54a1a250b813d10b4fa3a631ba03b5fcda39fd # main
+    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@af6c1f67e153b37e903b2bd3c8aa1183dc5cf6a7 # main
 
   strict-rust-optional:
-    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@af54a1a250b813d10b4fa3a631ba03b5fcda39fd # main
+    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@af6c1f67e153b37e903b2bd3c8aa1183dc5cf6a7 # main
     with:
       cargo-args: --locked --workspace --all-targets --features gzprintf,gpu,parallel,near-optimal,__internal-api
 
@@ -27,7 +27,7 @@ jobs:
     name: Zlib strict merge gate
     needs: [strict-rust, strict-rust-optional]
     if: ${{ always() }}
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@1145c25e7b694d24687534c20ae3132ddd5e8539 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@a8aced33d59dcddd17d36215c53c8aca5e09c131 # main
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: |
