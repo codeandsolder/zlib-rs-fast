@@ -623,6 +623,13 @@ fn finish_transcode(
     Ok(scan.result(output, code))
 }
 
+// Distinguish unsupported speculative indexing from an actual completed
+// request that decoded fewer bytes than the caller's minimum.
+enum DeviceAttempt {
+    Unavailable,
+    Complete(Option<GpuTranscodeResult>),
+}
+
 impl ResidentPool {
     pub(in crate::deflate::gpu_match::cuda) fn recompress_zlib(
         &self,
@@ -654,17 +661,20 @@ impl ResidentPool {
         );
         let mut uploaded = 0;
         if options.output_limit > 2 && index::eligible(source) {
-            let encoder = self.acquire(capacity)?;
             uploaded = source.len();
-            if let Some(index) = encoder.decoder.device_index(
-                source,
-                options.decoded_limit,
-                u32::try_from(options.window.get().min(MAX_WINDOW)).map_err(failure)?,
-            )? {
+            let result = self.acquire(capacity)?.run(|encoder| {
+                let Some(index) = encoder.decoder.device_index(
+                    source,
+                    options.decoded_limit,
+                    u32::try_from(options.window.get().min(MAX_WINDOW)).map_err(failure)?,
+                )?
+                else {
+                    return Ok(DeviceAttempt::Unavailable);
+                };
                 if index.decoded < options.minimum_decoded_len {
-                    return Ok(None);
+                    return Ok(DeviceAttempt::Complete(None));
                 }
-                return encoder
+                encoder
                     .transcode(
                         source,
                         ScanAhead::device(index, uploaded),
@@ -672,7 +682,10 @@ impl ResidentPool {
                         distance,
                         self.index_tiles,
                     )
-                    .map(Some);
+                    .map(|result| DeviceAttempt::Complete(Some(result)))
+            })?;
+            if let DeviceAttempt::Complete(result) = result {
+                return Ok(result);
             }
         }
         // Resource-bounded speculation is optional. Preserve the complete
@@ -704,7 +717,7 @@ impl ResidentPool {
             }
         }
         self.acquire(capacity)?
-            .transcode(source, scan, options, distance, self.index_tiles)
+            .run(|encoder| encoder.transcode(source, scan, options, distance, self.index_tiles))
             .map(Some)
     }
 }

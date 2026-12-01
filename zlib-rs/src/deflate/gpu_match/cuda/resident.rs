@@ -280,19 +280,80 @@ impl LaneCapacity {
     }
 }
 
-struct CachedLane {
-    encoder: Arc<ResidentEncoder>,
+struct CachedLane<T> {
+    encoder: T,
     capacity: LaneCapacity,
     bytes: usize,
 }
 
-#[derive(Default)]
-struct LaneState {
-    idle: Vec<CachedLane>,
+struct LaneState<T> {
+    idle: Vec<CachedLane<T>>,
     active: usize,
     reserved: usize,
     peak_reserved: usize,
     peak_active: usize,
+    retirement_error: Option<Arc<GpuMatchError>>,
+}
+
+impl<T> Default for LaneState<T> {
+    fn default() -> Self {
+        Self {
+            idle: Vec::new(),
+            active: 0,
+            reserved: 0,
+            peak_reserved: 0,
+            peak_active: 0,
+            retirement_error: None,
+        }
+    }
+}
+
+impl<T> LaneState<T> {
+    fn check_retirement(&self) -> Result<(), GpuMatchError> {
+        if let Some(error) = &self.retirement_error {
+            return Err(GpuMatchError::caused_by(
+                "CUDA workspace retirement failed",
+                Arc::clone(error),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_retirement(&mut self, result: Result<(), GpuMatchError>) {
+        if let Err(error) = result
+            && self.retirement_error.is_none()
+        {
+            self.retirement_error = Some(Arc::new(error));
+        }
+    }
+
+    fn retire(
+        &mut self,
+        cached: CachedLane<T>,
+        retire: impl FnOnce(T) -> Result<(), GpuMatchError>,
+    ) {
+        let result = retire(cached.encoder);
+        if result.is_ok() {
+            self.reserved -= cached.bytes;
+        }
+        // If asynchronous frees could not be confirmed, keep the reservation
+        // and stop admissions rather than reporting memory as available.
+        self.record_retirement(result);
+    }
+
+    fn release(
+        &mut self,
+        cached: CachedLane<T>,
+        reusable: bool,
+        retire: impl FnOnce(T) -> Result<(), GpuMatchError>,
+    ) {
+        self.active -= 1;
+        if reusable && self.retirement_error.is_none() {
+            self.idle.push(cached);
+        } else {
+            self.retire(cached, retire);
+        }
+    }
 }
 
 /// Independent CUDA streams share a VRAM budget. Small jobs can occupy
@@ -302,40 +363,81 @@ pub(super) struct ResidentPool {
     context: Arc<CudaContext>,
     module: Arc<CudaModule>,
     budget: usize,
-    state: Mutex<LaneState>,
+    state: Mutex<LaneState<Box<ResidentEncoder>>>,
     ready: Condvar,
     index_tiles: u32,
 }
 
 const MAX_LANES: usize = 8;
 
-struct Lane<'a> {
-    pool: &'a ResidentPool,
-    cached: CachedLane,
+struct Lane<'a, T> {
+    state: &'a Mutex<LaneState<T>>,
+    ready: &'a Condvar,
+    cached: Option<CachedLane<T>>,
+    retire: fn(T) -> Result<(), GpuMatchError>,
+    reusable: bool,
 }
 
-impl core::ops::Deref for Lane<'_> {
-    type Target = ResidentEncoder;
+impl<T> core::ops::Deref for Lane<'_, T> {
+    type Target = T;
     fn deref(&self) -> &Self::Target {
-        &self.cached.encoder
+        &self
+            .cached
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("live lease owns its workspace"))
+            .encoder
     }
 }
 
-impl Drop for Lane<'_> {
+impl<'a, T> Lane<'a, T> {
+    const fn new(
+        state: &'a Mutex<LaneState<T>>,
+        ready: &'a Condvar,
+        cached: CachedLane<T>,
+        retire: fn(T) -> Result<(), GpuMatchError>,
+    ) -> Self {
+        Self {
+            state,
+            ready,
+            cached: Some(cached),
+            retire,
+            reusable: false,
+        }
+    }
+
+    fn run<R>(
+        mut self,
+        operation: impl FnOnce(&T) -> Result<R, GpuMatchError>,
+    ) -> Result<R, GpuMatchError> {
+        let result = operation(&self);
+        self.reusable = result.is_ok();
+        result
+    }
+}
+
+impl<T> Drop for Lane<'_, T> {
     fn drop(&mut self) {
-        let mut state = self
-            .pool
+        if let Some(cached) = self.cached.take() {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.release(cached, self.reusable, self.retire);
+            drop(state);
+            self.ready.notify_all();
+        }
+    }
+}
+
+impl Drop for ResidentPool {
+    fn drop(&mut self) {
+        let state = self
             .state
-            .lock()
+            .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.active -= 1;
-        state.idle.push(CachedLane {
-            encoder: Arc::clone(&self.cached.encoder),
-            capacity: self.cached.capacity,
-            bytes: self.cached.bytes,
-        });
-        drop(state);
-        self.pool.ready.notify_all();
+        while let Some(cached) = state.idle.pop() {
+            state.retire(cached, ResidentEncoder::retire);
+        }
     }
 }
 
@@ -372,10 +474,14 @@ impl ResidentPool {
         }
     }
 
-    fn acquire(&self, capacity: LaneCapacity) -> Result<Lane<'_>, GpuMatchError> {
+    fn acquire(
+        &self,
+        capacity: LaneCapacity,
+    ) -> Result<Lane<'_, Box<ResidentEncoder>>, GpuMatchError> {
         let bytes = capacity.bytes()?;
         let mut state = self.state.lock().map_err(GpuMatchError::poisoned)?;
         loop {
+            state.check_retirement()?;
             if let Some((index, _)) = state
                 .idle
                 .iter()
@@ -386,7 +492,12 @@ impl ResidentPool {
                 let cached = state.idle.swap_remove(index);
                 state.active += 1;
                 state.peak_active = state.peak_active.max(state.active);
-                return Ok(Lane { pool: self, cached });
+                return Ok(Lane::new(
+                    &self.state,
+                    &self.ready,
+                    cached,
+                    ResidentEncoder::retire,
+                ));
             }
             if state.active < MAX_LANES {
                 // An incompatible idle lane cannot service this request.
@@ -404,31 +515,54 @@ impl ResidentPool {
                         break;
                     };
                     let lane = state.idle.swap_remove(index);
-                    state.reserved -= lane.bytes;
-                    drop(lane);
+                    state.retire(lane, ResidentEncoder::retire);
+                    self.ready.notify_all();
+                    state.check_retirement()?;
                 }
                 // Permit one oversized request on small devices, preserving
                 // the existing single-lane behavior instead of waiting forever.
                 if state.reserved.saturating_add(bytes) <= self.budget || state.active == 0 {
-                    let encoder = Arc::new(ResidentEncoder::new(
-                        self.context.new_stream().map_err(failure)?,
-                        &self.module,
-                    )?);
+                    let encoder = self.create_encoder(&mut state, bytes)?;
                     state.reserved += bytes;
                     state.active += 1;
                     state.peak_active = state.peak_active.max(state.active);
                     state.peak_reserved = state.peak_reserved.max(state.reserved);
-                    return Ok(Lane {
-                        pool: self,
-                        cached: CachedLane {
+                    return Ok(Lane::new(
+                        &self.state,
+                        &self.ready,
+                        CachedLane {
                             encoder,
                             capacity,
                             bytes,
                         },
-                    });
+                        ResidentEncoder::retire,
+                    ));
                 }
             }
             state = self.ready.wait(state).map_err(GpuMatchError::poisoned)?;
+        }
+    }
+
+    fn create_encoder(
+        &self,
+        state: &mut LaneState<Box<ResidentEncoder>>,
+        bytes: usize,
+    ) -> Result<Box<ResidentEncoder>, GpuMatchError> {
+        let stream = self.context.new_stream().map_err(failure)?;
+        match ResidentEncoder::new(Arc::clone(&stream), &self.module) {
+            Ok(encoder) => Ok(Box::new(encoder)),
+            Err(error) => {
+                // A failed constructor may already have enqueued allocations
+                // and their corresponding destructor frees on this stream.
+                let cleanup = stream.synchronize().map_err(failure);
+                if cleanup.is_err() {
+                    state.reserved += bytes;
+                    state.peak_reserved = state.peak_reserved.max(state.reserved);
+                }
+                state.record_retirement(cleanup);
+                self.ready.notify_all();
+                Err(error)
+            }
         }
     }
 
@@ -439,7 +573,7 @@ impl ResidentPool {
         limit: usize,
     ) -> Result<WindowOutput, GpuMatchError> {
         self.acquire(LaneCapacity::compression(g.core as usize))?
-            .window(input, g, limit)
+            .run(|encoder| encoder.window(input, g, limit))
     }
 }
 
@@ -487,6 +621,18 @@ impl<'a> DeviceInput<'a> {
 }
 
 impl ResidentEncoder {
+    /// Retire all stream-owned allocations before releasing the pool's
+    /// reservation. cudarc may enqueue frees rather than perform them inline.
+    fn retire(self: Box<Self>) -> Result<(), GpuMatchError> {
+        let stream = Arc::clone(&self.stream);
+        // Retirement can run on a different worker than the last operation.
+        let deferred = stream.context().check_err().map_err(failure);
+        let bind = stream.context().bind_to_thread().map_err(failure);
+        drop(self);
+        let completion = stream.synchronize().map_err(failure);
+        deferred.and(bind).and(completion)
+    }
+
     pub(super) fn new(
         stream: Arc<CudaStream>,
         module: &Arc<CudaModule>,
@@ -981,6 +1127,118 @@ mod tests {
         Ok(())
     }
 
+    // Exercise the real lease destructor and accounting without CUDA libraries.
+    struct TestWorkspace {
+        retired: Arc<std::sync::atomic::AtomicUsize>,
+        fail_retirement: bool,
+    }
+
+    fn retire_test_workspace(workspace: TestWorkspace) -> Result<(), GpuMatchError> {
+        let TestWorkspace {
+            retired,
+            fail_retirement,
+        } = workspace;
+        retired.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(retired);
+        if fail_retirement {
+            return Err(GpuMatchError::Message("injected free failure".into()));
+        }
+        Ok(())
+    }
+
+    fn test_lease<'a>(
+        state: &'a Mutex<LaneState<TestWorkspace>>,
+        ready: &'a Condvar,
+        retired: &Arc<std::sync::atomic::AtomicUsize>,
+        fail_retirement: bool,
+    ) -> Result<Lane<'a, TestWorkspace>, GpuMatchError> {
+        let mut current = state.lock().map_err(GpuMatchError::poisoned)?;
+        current.active += 1;
+        current.reserved += 123;
+        drop(current);
+        Ok(Lane::new(
+            state,
+            ready,
+            CachedLane {
+                encoder: TestWorkspace {
+                    retired: Arc::clone(retired),
+                    fail_retirement,
+                },
+                capacity: LaneCapacity::compression(MIB),
+                bytes: 123,
+            },
+            retire_test_workspace,
+        ))
+    }
+
+    #[test]
+    fn lane_reuses_only_successful_operations() -> Result<(), GpuMatchError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = Mutex::new(LaneState::default());
+        let ready = Condvar::new();
+        let retired = Arc::new(AtomicUsize::new(0));
+        test_lease(&state, &ready, &retired, false)?.run(|_| Ok(()))?;
+        assert_eq!(state.lock().map_err(GpuMatchError::poisoned)?.idle.len(), 1);
+        assert_eq!(retired.load(Ordering::Relaxed), 0);
+        let result = test_lease(&state, &ready, &retired, false)?
+            .run(|_| Err::<(), _>(GpuMatchError::Message("injected operation failure".into())));
+        assert!(result.is_err());
+        let unwind = std::panic::catch_unwind(|| {
+            // Deliberately resume an unwind to exercise the lease destructor,
+            // without installing or modifying the process-wide panic hook.
+            test_lease(&state, &ready, &retired, false)?
+                .run::<()>(|_| std::panic::resume_unwind(Box::new("injected operation unwind")))
+        });
+        assert!(unwind.is_err());
+        let mut current = state.lock().map_err(GpuMatchError::poisoned)?;
+        assert_eq!(
+            (current.active, current.idle.len(), current.reserved),
+            (0, 1, 123)
+        );
+        assert_eq!(retired.load(Ordering::Relaxed), 2);
+        let idle = current
+            .idle
+            .pop()
+            .ok_or_else(|| GpuMatchError::Message("missing reusable test workspace".into()))?;
+        current.retire(idle, retire_test_workspace);
+        assert_eq!(current.reserved, 0);
+        current.check_retirement()?;
+        drop(current);
+        assert_eq!(retired.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_lane_retirement_preserves_reservation_and_blocks_admission()
+    -> Result<(), GpuMatchError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = Mutex::new(LaneState::default());
+        let ready = Condvar::new();
+        let retired = Arc::new(AtomicUsize::new(0));
+        let pending = test_lease(&state, &ready, &retired, false)?;
+        drop(test_lease(&state, &ready, &retired, true)?);
+        assert!(
+            state
+                .lock()
+                .map_err(GpuMatchError::poisoned)?
+                .check_retirement()
+                .is_err()
+        );
+        pending.run(|_| Ok(()))?;
+        let current = state.lock().map_err(GpuMatchError::poisoned)?;
+        assert_eq!(
+            (current.active, current.idle.len(), current.reserved),
+            (0, 0, 123)
+        );
+        let Err(error) = current.check_retirement() else {
+            return Err(GpuMatchError::Message("retirement failure was lost".into()));
+        };
+        drop(current);
+        assert!(core::error::Error::source(&error).is_some());
+        assert_eq!(retired.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires CUDA hardware and NVRTC"]
     fn cuda_resident_admission_reclaims_idle_size_classes() -> Result<(), Box<dyn std::error::Error>>
@@ -997,7 +1255,9 @@ mod tests {
         assert_eq!(stats.active_lanes, count);
         assert_eq!(stats.peak_active_lanes, count);
         assert_eq!(stats.reserved_bytes, count * small_bytes);
-        drop(leases);
+        for lease in leases {
+            lease.run(|_| Ok(()))?;
+        }
         assert_eq!(pool.stats().idle_lanes, count);
         let large = LaneCapacity::transcode(16 * MIB, 8 * MIB);
         let lease = pool.acquire(large)?;
@@ -1005,8 +1265,13 @@ mod tests {
         assert_eq!(stats.active_lanes, 1);
         assert!(stats.reserved_bytes <= pool.budget || stats.idle_lanes == 0);
         assert!(stats.idle_lanes < MAX_LANES);
-        assert!(lease.cached.capacity.fits(large));
-        drop(lease);
+        assert!(
+            lease
+                .cached
+                .as_ref()
+                .is_some_and(|cached| cached.capacity.fits(large))
+        );
+        lease.run(|_| Ok(()))?;
         assert_eq!(pool.stats().active_lanes, 0);
         Ok(())
     }
