@@ -70,32 +70,7 @@ pub struct DeflateStream<'a> {
     pub(crate) reserved: crate::c_api::uLong,
 }
 
-// `DeflateStream` is a typed view of the public zlib ABI shell. Prove the complete field mapping,
-// not merely total size/alignment: the `alloc` field deliberately overlays z_stream's
-// zalloc/zfree/opaque triple.
-const _: () = {
-    use core::mem::{align_of, offset_of, size_of};
-
-    type D = DeflateStream<'static>;
-    type Z = z_stream;
-
-    assert!(size_of::<D>() == size_of::<Z>());
-    assert!(align_of::<D>() == align_of::<Z>());
-    assert!(offset_of!(D, next_in) == offset_of!(Z, next_in));
-    assert!(offset_of!(D, avail_in) == offset_of!(Z, avail_in));
-    assert!(offset_of!(D, total_in) == offset_of!(Z, total_in));
-    assert!(offset_of!(D, next_out) == offset_of!(Z, next_out));
-    assert!(offset_of!(D, avail_out) == offset_of!(Z, avail_out));
-    assert!(offset_of!(D, total_out) == offset_of!(Z, total_out));
-    assert!(offset_of!(D, msg) == offset_of!(Z, msg));
-    assert!(offset_of!(D, state) == offset_of!(Z, state));
-    assert!(offset_of!(D, alloc) + Allocator::ZALLOC_OFFSET == offset_of!(Z, zalloc));
-    assert!(offset_of!(D, alloc) + Allocator::ZFREE_OFFSET == offset_of!(Z, zfree));
-    assert!(offset_of!(D, alloc) + Allocator::OPAQUE_OFFSET == offset_of!(Z, opaque));
-    assert!(offset_of!(D, data_type) == offset_of!(Z, data_type));
-    assert!(offset_of!(D, adler) == offset_of!(Z, adler));
-    assert!(offset_of!(D, reserved) == offset_of!(Z, reserved));
-};
+crate::abi_cursor::assert_stream_layout!(DeflateStream<'static>);
 
 #[derive(Clone, Copy)]
 pub struct InputCursor {
@@ -8062,37 +8037,47 @@ mod test {
         }
     }
 
-    fn direct_algorithm_output(
+    // Keep driver-specific assertions independent while sharing fixture ownership.
+    fn with_scheduler_output(
         input: &[u8],
         config: DeflateConfig,
+        run: impl FnOnce(
+            &mut DeflateStream<'_>,
+            crate::c_api::uInt,
+            usize,
+        ) -> Result<usize, SchedulerFixtureError>,
     ) -> Result<Vec<u8>, SchedulerFixtureError> {
         let input_avail = crate::c_api::uInt::try_from(input.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("direct input exceeds C uInt"))?;
+            .map_err(|_| SchedulerFixtureError::Invariant("fixture input exceeds C uInt"))?;
         let capacity =
             compress_bound(input.len())
                 .checked_add(64)
                 .ok_or(SchedulerFixtureError::Invariant(
-                    "direct output capacity overflow",
+                    "fixture capacity overflow",
                 ))?;
         let output_avail = crate::c_api::uInt::try_from(capacity)
-            .map_err(|_| SchedulerFixtureError::Invariant("direct output exceeds C uInt"))?;
-        let mut raw = z_stream::default();
-        // SAFETY: the fixture keeps its allocator and context valid until release.
-        let code = unsafe { init(&mut raw, config) };
-        if code != ReturnCode::Ok {
-            return Err(SchedulerFixtureError::Native(code));
-        }
+            .map_err(|_| SchedulerFixtureError::Invariant("fixture output exceeds C uInt"))?;
         let mut output = vec![0u8; capacity];
-        // SAFETY: init created the uniquely held state; all I/O buffers
-        // remain live throughout the native driver and the matching end.
-        let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }.ok_or(
-            SchedulerFixtureError::Invariant("direct encoder state missing"),
-        )?;
-        let result = (|| -> Result<usize, SchedulerFixtureError> {
+        let mut stream = DeflateStream::new(config)?;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output_avail;
+        let result = run(&mut stream, input_avail, capacity);
+        if end(&mut stream).is_err() {
+            return Err(SchedulerFixtureError::Invariant(
+                "fixture native teardown failed",
+            ));
+        }
+        output.truncate(result?);
+        Ok(output)
+    }
+
+    fn direct_algorithm_output(
+        input: &[u8],
+        config: DeflateConfig,
+    ) -> Result<Vec<u8>, SchedulerFixtureError> {
+        with_scheduler_output(input, config, |stream, input_avail, capacity| {
             stream.next_in = input.as_ptr().cast_mut();
             stream.avail_in = input_avail;
-            stream.next_out = output.as_mut_ptr();
-            stream.avail_out = output_avail;
 
             if !matches!(
                 with_compressor(stream, |compressor| algorithm::run(
@@ -8112,21 +8097,12 @@ mod test {
             }
             let unused = usize::try_from(stream.avail_out)
                 .map_err(|_| SchedulerFixtureError::Invariant("native output remainder invalid"))?;
-            output
-                .len()
+            capacity
                 .checked_sub(unused)
                 .ok_or(SchedulerFixtureError::Invariant(
                     "direct output counter exceeds buffer",
                 ))
-        })();
-        if end(stream).is_err() {
-            return Err(SchedulerFixtureError::Invariant(
-                "direct native teardown failed",
-            ));
-        }
-        let len = result?;
-        output.truncate(len);
-        Ok(output)
+        })
     }
 
     /// Drive the bounded standard-token phase; leave outer zlib framing to the caller.
@@ -8210,36 +8186,11 @@ mod test {
         input: &[u8],
         config: DeflateConfig,
     ) -> Result<Vec<u8>, SchedulerFixtureError> {
-        let input_avail = crate::c_api::uInt::try_from(input.len())
-            .map_err(|_| SchedulerFixtureError::Invariant("framed input exceeds C uInt"))?;
-        let capacity =
-            compress_bound(input.len())
-                .checked_add(64)
-                .ok_or(SchedulerFixtureError::Invariant(
-                    "framed output capacity overflow",
-                ))?;
-        let output_avail = crate::c_api::uInt::try_from(capacity)
-            .map_err(|_| SchedulerFixtureError::Invariant("framed output exceeds C uInt"))?;
-        let mut raw = z_stream::default();
-        // SAFETY: the fixture keeps its allocator and context valid until release.
-        let init_code = unsafe { init(&mut raw, config) };
-        if init_code != ReturnCode::Ok {
-            return Err(SchedulerFixtureError::Native(init_code));
-        }
-        let mut output = vec![0u8; capacity];
-
-        // SAFETY: init successfully owns a live native deflate state; the
-        // caller input and output buffers outlive all calls before end().
-        let stream = unsafe { DeflateStream::from_stream_mut(&raw mut raw) }.ok_or(
-            SchedulerFixtureError::Invariant("initialized framed stream missing"),
-        )?;
-        let result = (|| -> Result<usize, SchedulerFixtureError> {
+        with_scheduler_output(input, config, |stream, input_avail, capacity| {
             // The ordinary zlib framing path emits the header first, without
             // letting the token producer see any caller input.
             stream.next_in = core::ptr::null_mut();
             stream.avail_in = 0;
-            stream.next_out = output.as_mut_ptr();
-            stream.avail_out = output_avail;
             let header_code = deflate(stream, DeflateFlush::NoFlush);
             if header_code != ReturnCode::Ok {
                 return Err(SchedulerFixtureError::Native(header_code));
@@ -8263,13 +8214,11 @@ mod test {
             let unused = usize::try_from(stream.avail_out).map_err(|_| {
                 SchedulerFixtureError::Invariant("framed output cursor exceeds host width")
             })?;
-            let produced =
-                output
-                    .len()
-                    .checked_sub(unused)
-                    .ok_or(SchedulerFixtureError::Invariant(
-                        "framed output exceeds capacity",
-                    ))?;
+            let produced = capacity
+                .checked_sub(unused)
+                .ok_or(SchedulerFixtureError::Invariant(
+                    "framed output exceeds capacity",
+                ))?;
             let total_output = crate::c_api::z_size::try_from(produced).map_err(|_| {
                 SchedulerFixtureError::Invariant("framed output exceeds native total")
             })?;
@@ -8282,15 +8231,7 @@ mod test {
                 ));
             }
             Ok(produced)
-        })();
-        if end(stream).is_err() {
-            return Err(SchedulerFixtureError::Invariant(
-                "framed native teardown failed",
-            ));
-        }
-        let len = result?;
-        output.truncate(len);
-        Ok(output)
+        })
     }
 
     #[test]

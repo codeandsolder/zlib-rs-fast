@@ -151,31 +151,7 @@ pub struct InflateStream<'a> {
     pub(crate) reserved: crate::c_api::uLong,
 }
 
-// `InflateStream` overlays the public z_stream ABI exactly. `alloc` is the typed representation of
-// z_stream's adjacent zalloc/zfree/opaque fields, so verify those interior offsets as well.
-const _: () = {
-    use core::mem::{align_of, offset_of, size_of};
-
-    type I = InflateStream<'static>;
-    type Z = z_stream;
-
-    assert!(size_of::<I>() == size_of::<Z>());
-    assert!(align_of::<I>() == align_of::<Z>());
-    assert!(offset_of!(I, next_in) == offset_of!(Z, next_in));
-    assert!(offset_of!(I, avail_in) == offset_of!(Z, avail_in));
-    assert!(offset_of!(I, total_in) == offset_of!(Z, total_in));
-    assert!(offset_of!(I, next_out) == offset_of!(Z, next_out));
-    assert!(offset_of!(I, avail_out) == offset_of!(Z, avail_out));
-    assert!(offset_of!(I, total_out) == offset_of!(Z, total_out));
-    assert!(offset_of!(I, msg) == offset_of!(Z, msg));
-    assert!(offset_of!(I, state) == offset_of!(Z, state));
-    assert!(offset_of!(I, alloc) + Allocator::ZALLOC_OFFSET == offset_of!(Z, zalloc));
-    assert!(offset_of!(I, alloc) + Allocator::ZFREE_OFFSET == offset_of!(Z, zfree));
-    assert!(offset_of!(I, alloc) + Allocator::OPAQUE_OFFSET == offset_of!(Z, opaque));
-    assert!(offset_of!(I, data_type) == offset_of!(Z, data_type));
-    assert!(offset_of!(I, adler) == offset_of!(Z, adler));
-    assert!(offset_of!(I, reserved) == offset_of!(Z, reserved));
-};
+crate::abi_cursor::assert_stream_layout!(InflateStream<'static>);
 
 // This C ABI view contains caller-owned pointers and mutable inflate state.
 // It deliberately does not claim Send or Sync; independent owned streams can
