@@ -1219,6 +1219,52 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_resident_failed_lease_releases_reservation_and_reacquires()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (backend, _) = super::super::CudaBackend::new(0, true)?;
+        let pool = backend.resident.as_deref().ok_or("resident encoder")?;
+        let capacity = LaneCapacity::compression(MIB);
+        let result = pool.acquire(capacity)?.run(|encoder| {
+            let mut input = encoder.host_input.lock().map_err(GpuMatchError::poisoned)?;
+            reserve(&encoder.stream, &mut input, MIB)?;
+            Err::<(), _>(GpuMatchError::Message(
+                "injected resident operation failure".into(),
+            ))
+        });
+        assert!(result.is_err());
+        let stats = pool.stats();
+        assert_eq!(
+            (stats.active_lanes, stats.idle_lanes, stats.reserved_bytes),
+            (0, 0, 0)
+        );
+        let input = b"resident retry after retirement".repeat(2048);
+        let (output, code) = pool.compress(
+            &input,
+            crate::compress_bound(input.len()),
+            DeflateConfig::new(6),
+            128,
+            ResidentSchedule {
+                window: NonZeroUsize::new(MIB).ok_or("window")?,
+                parallel: false,
+            },
+            32_506,
+        )?;
+        assert_eq!(code, ReturnCode::Ok);
+        let mut decoded = vec![0; input.len()];
+        let (actual, code) =
+            crate::decompress_slice(&mut decoded, &output, crate::InflateConfig::default());
+        assert_eq!(code, ReturnCode::Ok);
+        assert_eq!(actual, input);
+        let stats = pool.stats();
+        assert_eq!(
+            (stats.active_lanes, stats.idle_lanes, stats.reserved_bytes),
+            (0, 1, capacity.bytes()?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
     fn cuda_resident_admission_reclaims_idle_size_classes() -> Result<(), Box<dyn std::error::Error>>
     {
         let (backend, _) = super::super::CudaBackend::new(0, true)?;
