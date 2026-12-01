@@ -583,9 +583,13 @@ impl VulkanDevice {
         let internal = self.raw.push_error_scope(ErrorFilter::Internal);
         let memory = self.raw.push_error_scope(ErrorFilter::OutOfMemory);
         let value = operation(&self.raw);
-        let memory = pollster::block_on(memory.pop());
-        let internal = pollster::block_on(internal.pop());
-        let validation = pollster::block_on(validation.pop());
+        let (memory, internal, validation) = pollster::block_on(async {
+            (
+                memory.pop().await,
+                internal.pop().await,
+                validation.pop().await,
+            )
+        });
         if let Some(error) = memory.or(internal).or(validation) {
             return Err(GpuMatchError::caused_by(context, error));
         }
@@ -618,26 +622,26 @@ impl VulkanDevice {
     }
 }
 
-/// An upload or submission failure followed by a failed queue drain.
+/// A GPU work failure followed by a failed queue drain.
 /// Preserve the original operation as the source and report the drain error
 /// as well: the queue can no longer be trusted to release staged resources.
 #[derive(Debug)]
-struct VulkanSubmissionCleanupError {
+struct VulkanWorkCleanupError {
     primary: GpuMatchError,
     cleanup: GpuMatchError,
 }
 
-impl fmt::Display for VulkanSubmissionCleanupError {
+impl fmt::Display for VulkanWorkCleanupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}; flushing staged writes also failed: {}",
+            "{}; draining queued work also failed: {}",
             self.primary, self.cleanup
         )
     }
 }
 
-impl core::error::Error for VulkanSubmissionCleanupError {
+impl core::error::Error for VulkanWorkCleanupError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.primary)
     }
@@ -1260,7 +1264,7 @@ pub struct GpuMatchSearcher {
 enum GpuBackend {
     Vulkan(VulkanBackend),
     #[cfg(feature = "cuda")]
-    Cuda(cuda::CudaBackend),
+    Cuda(Box<cuda::CudaBackend>),
 }
 
 /// Only a complete submission/readback returns a workspace to this slot.
@@ -1269,7 +1273,7 @@ enum GpuBackend {
 enum VulkanWorkspaceSlot {
     Vacant,
     Ready(Box<GpuWorkspace>),
-    Retired(Arc<VulkanSubmissionCleanupError>),
+    Retired(Arc<VulkanWorkCleanupError>),
 }
 
 impl VulkanWorkspaceSlot {
@@ -1286,7 +1290,7 @@ impl VulkanWorkspaceSlot {
         }
     }
 
-    fn submission_failed(
+    fn work_failed(
         &mut self,
         primary: GpuMatchError,
         cleanup: Result<(), GpuMatchError>,
@@ -1294,9 +1298,9 @@ impl VulkanWorkspaceSlot {
         match cleanup {
             Ok(()) => primary,
             Err(cleanup) => {
-                let error = Arc::new(VulkanSubmissionCleanupError { primary, cleanup });
+                let error = Arc::new(VulkanWorkCleanupError { primary, cleanup });
                 *self = Self::Retired(Arc::clone(&error));
-                GpuMatchError::caused_by("Vulkan submission and cleanup failed", error)
+                GpuMatchError::caused_by("Vulkan work and cleanup failed", error)
             }
         }
     }
@@ -1335,7 +1339,7 @@ impl GpuMatchSearcher {
                 })?;
                 let (backend, adapter_name) = cuda::CudaBackend::new(ordinal, use_resident)?;
                 return Ok(Self {
-                    backend: GpuBackend::Cuda(backend),
+                    backend: GpuBackend::Cuda(Box::new(backend)),
                     limits: Limits::default(),
                     adapter_name,
                 });
@@ -1746,7 +1750,7 @@ impl VulkanBackend {
         let submitted = self
             .device
             .checked("Vulkan upload failed", |_| {
-                workspace.upload(&self.queue, &batch.dispatches)
+                workspace.upload(&self.queue, &batch.dispatches);
             })
             .and_then(|()| {
                 self.device.checked("Vulkan queue submission failed", |_| {
@@ -1763,12 +1767,15 @@ impl VulkanBackend {
                     self.queue.submit([])
                 })
                 .and_then(|_| self.device.poll());
-            return Err(reusable.submission_failed(primary, cleanup));
+            return Err(reusable.work_failed(primary, cleanup));
         }
-        // Do not republish a workspace after any failure. A failed poll or
-        // map leaves the mapping state uncertain; wgpu cancels mappings on
-        // drop. Only a successful readback and unmap permit reuse.
-        workspace.readback(&self.device, batch)?;
+        // A map request can fail before the submitted work has finished.
+        // Drain that work too, rather than freeing the slot for an unlimited
+        // sequence of failed in-flight workspaces. Dropping the workspace
+        // cancels any remaining mapping; only complete readback permits reuse.
+        if let Err(primary) = workspace.readback(&self.device, batch) {
+            return Err(reusable.work_failed(primary, self.device.poll()));
+        }
         *reusable = VulkanWorkspaceSlot::Ready(workspace);
         drop(reusable);
         Ok(())
@@ -2331,11 +2338,10 @@ mod tests {
         use core::error::Error;
         let mut slot = VulkanWorkspaceSlot::Vacant;
         let primary = GpuMatchError::Message("upload fixture".into());
-        let error = slot.submission_failed(primary, Ok(()));
+        let error = slot.work_failed(primary, Ok(()));
         assert!(matches!(&error, GpuMatchError::Message(message) if message == "upload fixture"));
         assert!(matches!(slot, VulkanWorkspaceSlot::Vacant));
-        let error =
-            slot.submission_failed(error, Err(GpuMatchError::Message("cleanup fixture".into())));
+        let error = slot.work_failed(error, Err(GpuMatchError::Message("cleanup fixture".into())));
         let VulkanWorkspaceSlot::Retired(retirement) = slot else {
             unreachable!("failed drain must retire slot");
         };
@@ -2382,6 +2388,11 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
     fn vulkan_failed_batch_retires_workspace_and_recovers() -> Result<(), GpuMatchError> {
+        enum Failure {
+            Encoding,
+            Upload,
+            Map,
+        }
         let (backend, _) = VulkanBackend::new(None)?;
         let limits = backend.device.raw.limits();
         let input = b"Vulkan workspace failure recovery".repeat(128);
@@ -2400,11 +2411,6 @@ mod tests {
         let mut valid = make_batch()?;
         backend.execute(&mut valid, limits.max_buffer_size)?;
         let expected = valid.tables[0].entries.clone();
-        enum Failure {
-            Encoding,
-            Upload,
-            Map,
-        }
         for (phase, context) in [
             (Failure::Encoding, "Vulkan command encoding failed"),
             (Failure::Upload, "Vulkan upload failed"),
@@ -2427,7 +2433,7 @@ mod tests {
                             "non-uploadable input fixture",
                             BufferUsages::STORAGE,
                             workspace.input.capacity,
-                        )?
+                        )?;
                     }
                     // Copy is valid but mapping must be rejected before wait.
                     Failure::Map => {
@@ -2435,9 +2441,10 @@ mod tests {
                             "unmappable download fixture",
                             BufferUsages::COPY_DST,
                             workspace.download.capacity,
-                        )?
+                        )?;
                     }
                 }
+                drop(slot);
             }
             assert_vulkan_validation_error(
                 backend.execute(&mut invalid, limits.max_buffer_size),
