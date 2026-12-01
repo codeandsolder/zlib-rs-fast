@@ -126,9 +126,10 @@ impl<'io> InputCursor<'io> {
             return;
         }
 
-        // SAFETY: the ABI contract guarantees `next_in` is readable for `avail_in` bytes, and the
-        // requested copy is bounded by that count. `Window` checks the destination range.
-        unsafe { window.copy_and_initialize(range, self.next_in) };
+        // SAFETY: the input cursor retains readable, immutable input and
+        // the checked copy length is within the available bytes.
+        let source = unsafe { core::slice::from_raw_parts(self.next_in, len) };
+        window.write(range.start, source);
         self.consume(len);
     }
 
@@ -153,10 +154,7 @@ impl<'io> InputCursor<'io> {
     }
 
     /// Copy bytes immediately preceding the current input cursor into the LZ history window.
-    ///
-    /// # Safety
-    /// `bytes_back` must not reach before the beginning of the caller input allocation.
-    unsafe fn copy_recent_to_window(
+    fn copy_recent_to_window(
         &self,
         window: &mut Window<'_>,
         destination: core::ops::Range<usize>,
@@ -169,9 +167,14 @@ impl<'io> InputCursor<'io> {
             bytes_back <= self.consumed_here(),
             "stored history must originate from input consumed in this call"
         );
+        if destination.is_empty() {
+            return;
+        }
         let source = self.next_in.wrapping_sub(bytes_back);
-        // SAFETY: required by this method's caller; `Window` validates the destination range.
-        unsafe { window.copy_and_initialize(destination, source) };
+        // SAFETY: both bounds above establish that the source is inside
+        // bytes consumed in this cursor's still-live immutable input span.
+        let source = unsafe { core::slice::from_raw_parts(source, destination.len()) };
+        window.write(destination.start, source);
     }
 
     fn consume(&mut self, len: usize) {
@@ -529,12 +532,8 @@ impl<'a, 'state, 'io> Compressor<'a, 'state, 'io> {
         destination: core::ops::Range<usize>,
         bytes_back: usize,
     ) {
-        // SAFETY: callers only request bytes already consumed by `copy_input_to_output`, so the
-        // region ending at the current input cursor remains within the caller's input allocation.
-        unsafe {
-            self.input
-                .copy_recent_to_window(&mut self.state.window, destination, bytes_back);
-        }
+        self.input
+            .copy_recent_to_window(&mut self.state.window, destination, bytes_back);
     }
 }
 
@@ -3836,13 +3835,7 @@ fn emit_planned_near_optimal_block(
         // bytes are needed for stored fallback; LZ77 history was already accounted for while
         // planning tokens.
         if !block.range.is_empty() {
-            // SAFETY: this exact block slice is initialized and readable, the state owns its window
-            // uniquely, and a stored-capable block is no larger than the 64 KiB window allocation.
-            unsafe {
-                state
-                    .window
-                    .copy_and_initialize(0..block.range.len(), input[block.range.clone()].as_ptr());
-            };
+            state.window.write(0, &input[block.range.clone()]);
         }
         state.block_start = 0;
         state.strstart = block.range.len();
@@ -6494,14 +6487,7 @@ mod test {
                 mem_level: 9,
                 ..DeflateConfig::new(0)
             })?;
-            // SAFETY: source is an initialized, non-overlapping buffer and its bytes
-            // remain live while the stream copies the complete window prefix.
-            unsafe {
-                stream
-                    .state
-                    .window
-                    .copy_and_initialize(0..len, source.as_ptr());
-            }
+            stream.state.window.write(0, &source);
             zng_tr_stored_block(&mut stream.state, 0..len, true);
 
             let pending = stream.state.bit_writer.pending.pending();
@@ -6785,8 +6771,7 @@ mod test {
         assert_eq!(cursor.consumed_here(), 3);
         cursor.consume(7);
         assert_eq!(cursor.consumed_here(), 10);
-        // SAFETY: all ten preceding bytes are within the original source allocation.
-        unsafe { cursor.copy_recent_to_window(&mut stream.state.window, 0..10, 10) };
+        cursor.copy_recent_to_window(&mut stream.state.window, 0..10, 10);
         assert_eq!(&stream.state.window.filled()[..10], &source[..10]);
         assert_eq!(cursor.avail_in, 6);
         Ok(())
@@ -9806,14 +9791,7 @@ mod test {
         let source = owned.stream()?;
 
         let initial_window_byte = 0x11u8;
-        // SAFETY: the live window owns a mutable slot at index zero and the
-        // caller-provided byte remains readable throughout the copy.
-        unsafe {
-            source
-                .state
-                .window
-                .copy_and_initialize(0..1, &raw const initial_window_byte);
-        };
+        source.state.window.write(0, &[initial_window_byte]);
         source.state.prev.as_mut_slice()[0] = 0x1234;
         source.state.head.as_mut_slice()[0] = 0x2345;
         source.state.bit_writer.pending.extend(&[1, 2, 3]);
