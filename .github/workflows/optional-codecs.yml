@@ -2,18 +2,8 @@ name: Optional codec features
 
 on:
   pull_request:
-    paths: &codec_paths
-      - '.github/workflows/optional-codecs.yml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain*'
-      - 'zlib-rs/Cargo.toml'
-      - 'zlib-rs/src/**'
-      - 'zlib-rs/benches/**'
-      - 'zlib-rs/examples/**'
   push:
     branches: [main]
-    paths: *codec_paths
   schedule:
     - cron: '30 4 * * *'
   merge_group:
@@ -28,7 +18,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  classify:
+    name: Classify optional codec changes
+    runs-on: ubuntu-latest
+    outputs:
+      required: ${{ steps.classify.outputs.required }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Validate classification fixtures
+        run: bash .github/scripts/test-optional-codecs-required.sh
+      - name: Determine whether optional codec tests are required
+        id: classify
+        shell: bash
+        run: |
+          before=$(jq -r '.before // ""' "$GITHUB_EVENT_PATH")
+          required=$(bash .github/scripts/optional-codecs-required.sh "$GITHUB_EVENT_NAME" "$before")
+          [[ "$required" == true || "$required" == false ]]
+          printf 'required=%s\n' "$required" >> "$GITHUB_OUTPUT"
+
   optional-codecs:
+    needs: classify
+    if: ${{ needs.classify.outputs.required == 'true' }}
     name: GPU, parallel and near-optimal
     uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
     with:
@@ -36,3 +49,13 @@ jobs:
       rustflags: ""
       command: |
         cargo test --locked --workspace --lib --features gz,gpu,parallel,near-optimal
+
+  merge-gate:
+    name: Zlib optional codec merge gate
+    needs: [classify, optional-codecs]
+    if: ${{ always() }}
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
+    with:
+      needs-json: ${{ toJSON(needs) }}
+      expected-results: |
+        [["classify","success"],["optional-codecs","${{ needs.classify.outputs.required == 'false' && 'skipped' || 'success' }}"]]
