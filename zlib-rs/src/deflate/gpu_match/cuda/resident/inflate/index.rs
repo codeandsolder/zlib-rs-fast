@@ -2,7 +2,7 @@
 //! exact block-chain walk before any segment is exposed to the inflater.
 use super::{
     GpuMatchError, MAX_BATCH_SEGMENTS, MAX_SEGMENT, WORDS_PER_SEGMENT, WORKGROUP_SIZE,
-    allocation_capacity, failure,
+    allocation_bytes, failure,
 };
 use cudarc::driver::{CudaFunction, CudaModule, CudaStream, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
@@ -66,9 +66,9 @@ scratch_set! {
 }
 
 impl Workspace {
-    pub(super) fn upper_bound(source: usize) -> usize {
+    pub(super) fn upper_bound(source: usize) -> Result<usize, GpuMatchError> {
         if source == 0 {
-            return 4096;
+            return Ok(4096);
         }
         let source = source.min(MAX_SOURCE);
         let preliminary = source.div_ceil(2).clamp(256, MAX_PRELIMINARY);
@@ -79,27 +79,26 @@ impl Workspace {
             .min(MAX_TILES);
         let tokens = (source * 8).min(MAX_TOKENS);
 
-        let allocation = |n: usize, width: usize| allocation_capacity(n) * width;
-        allocation(source + 16, 1)
-            + allocation(MAX_SEGMENTS * WORDS_PER_SEGMENT, 8)
-            + allocation(preliminary, 8)
-            + allocation(source.div_ceil(4), 4)
-            + allocation(source.div_ceil(4 * HEADER_CHUNK_WORDS as usize) + 1, 4)
-            + allocation(headers, 8)
-            + allocation(headers * BLOCK_WORDS, 8)
-            + allocation(tiles, 8)
-            + allocation(headers * TREE_BYTES, 1)
-            + allocation(tiles * PATH_WORDS, 8)
-            + allocation(headers * EXTENT_WORDS, 8)
-            + allocation(tiles * WORDS_PER_SEGMENT, 8)
-            + allocation(headers, 4)
-            + allocation(headers * 4, 4)
-            + allocation(MAX_SEGMENTS * 2, 4)
-            + allocation(tiles * 2, 4)
-            + allocation(tiles * 4, 4)
-            + allocation(tokens, 4)
-            + allocation(MAX_SEGMENTS * 4, 4)
-            + 36
+        Ok(allocation_bytes(source + 16, 1)?
+            + allocation_bytes(MAX_SEGMENTS * WORDS_PER_SEGMENT, 8)?
+            + allocation_bytes(preliminary, 8)?
+            + allocation_bytes(source.div_ceil(4), 4)?
+            + allocation_bytes(source.div_ceil(4 * HEADER_CHUNK_WORDS as usize) + 1, 4)?
+            + allocation_bytes(headers, 8)?
+            + allocation_bytes(headers * BLOCK_WORDS, 8)?
+            + allocation_bytes(tiles, 8)?
+            + allocation_bytes(headers * TREE_BYTES, 1)?
+            + allocation_bytes(tiles * PATH_WORDS, 8)?
+            + allocation_bytes(headers * EXTENT_WORDS, 8)?
+            + allocation_bytes(tiles * WORDS_PER_SEGMENT, 8)?
+            + allocation_bytes(headers, 4)?
+            + allocation_bytes(headers * 4, 4)?
+            + allocation_bytes(MAX_SEGMENTS * 2, 4)?
+            + allocation_bytes(tiles * 2, 4)?
+            + allocation_bytes(tiles * 4, 4)?
+            + allocation_bytes(tokens, 4)?
+            + allocation_bytes(MAX_SEGMENTS * 4, 4)?
+            + 36)
     }
 }
 

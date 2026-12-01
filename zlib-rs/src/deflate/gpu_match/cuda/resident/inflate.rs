@@ -1,6 +1,6 @@
 //! Bounded compressed-input pipeline. Only the validated entropy index and
 //! compressed source bytes are uploaded. Decoded windows never leave CUDA.
-use super::super::{allocation_capacity, failure};
+use super::super::{allocation_bytes, failure};
 use super::{
     Checksum, DeviceInput, Geometry, LaneCapacity, MAX_WINDOW, ResidentEncoder, ResidentPool,
     WORKGROUP_SIZE, Wrapper, append, stream_header,
@@ -44,22 +44,21 @@ scratch_set! {
 }
 
 impl Workspace {
-    pub(super) fn upper_bound(window: usize, source: usize) -> usize {
+    pub(super) fn upper_bound(window: usize, source: usize) -> Result<usize, GpuMatchError> {
         if window == 0 {
-            return 4096;
+            return Ok(4096);
         }
-        let allocation = |n: usize, width: usize| allocation_capacity(n) * width;
-        index::Workspace::upper_bound(source)
-            + allocation(MAX_BATCH_INPUT, 1)
-            + allocation(4096, 1)
-            + allocation(MAX_BATCH_SEGMENTS * WORDS_PER_SEGMENT, 8)
-            + allocation(window + MAX_SEGMENT, 2)
-            + allocation(MAX_BATCH_SEGMENTS * HISTORY, 1)
-            + allocation(MAX_BATCH_SEGMENTS * HISTORY / 32, 4)
-            + allocation(MAX_BATCH_SEGMENTS, 4)
+        Ok(index::Workspace::upper_bound(source)?
+            + allocation_bytes(MAX_BATCH_INPUT, 1)?
+            + allocation_bytes(4096, 1)?
+            + allocation_bytes(MAX_BATCH_SEGMENTS * WORDS_PER_SEGMENT, 8)?
+            + allocation_bytes(window + MAX_SEGMENT, 2)?
+            + allocation_bytes(MAX_BATCH_SEGMENTS * HISTORY, 1)?
+            + allocation_bytes(MAX_BATCH_SEGMENTS * HISTORY / 32, 4)?
+            + allocation_bytes(MAX_BATCH_SEGMENTS, 4)?
             + 4
-            + allocation((window + CARRY_BYTES).next_multiple_of(4), 1)
-            + allocation(CARRY_BYTES, 1)
+            + allocation_bytes((window + CARRY_BYTES).next_multiple_of(4), 1)?
+            + allocation_bytes(CARRY_BYTES, 1)?)
     }
 }
 
@@ -172,13 +171,20 @@ impl Decoder {
         Ok(Self {
             kernels: Kernels::new(module)?,
             indexer: index::Indexer::new(Arc::clone(&stream), module)?,
-            workspace: Mutex::new(Workspace::new(&stream)?),
+            workspace: Mutex::new(Workspace::empty()),
             stream,
         })
     }
 
-    pub(super) fn upper_bound(window: usize, source: usize) -> usize {
+    pub(super) fn upper_bound(window: usize, source: usize) -> Result<usize, GpuMatchError> {
         Workspace::upper_bound(window, source)
+    }
+
+    pub(super) fn initialize(&mut self) -> Result<(), GpuMatchError> {
+        self.workspace
+            .get_mut()
+            .map_err(GpuMatchError::poisoned)?
+            .initialize(&self.stream)
     }
 
     pub(super) fn discard_all(&mut self) -> Result<(), GpuMatchError> {

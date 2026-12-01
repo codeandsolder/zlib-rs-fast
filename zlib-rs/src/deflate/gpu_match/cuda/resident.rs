@@ -1,6 +1,6 @@
 //! Whole GPU-resident DEFLATE windows. The only host-device payloads are
 //! decoded input, compact compressed output and four metadata words.
-use super::{Retirement, Scratch, allocation_capacity, failure, retire_workspace};
+use super::{Retirement, Scratch, allocation_bytes, failure, retire_workspace};
 use crate::{
     DeflateConfig, ReturnCode,
     deflate::gpu_match::{GpuMatchError, MAX_MATCH, ResidentSchedule, WORKGROUP_SIZE},
@@ -93,8 +93,8 @@ macro_rules! resident_buffers {
                 $(self.$field.reserve($count as usize)?;)+
                 Ok(())
             }
-            fn upper_bound($g: Geometry) -> usize {
-                0 $(+ allocation_capacity($count as usize) * core::mem::size_of::<$ty>())+
+            fn upper_bound($g: Geometry) -> Result<usize, GpuMatchError> {
+                Ok(0 $(+ allocation_bytes($count as usize, core::mem::size_of::<$ty>())?)+)
             }
         }
     };
@@ -255,10 +255,12 @@ impl LaneCapacity {
         worst.tile = MIN_MATCH_TILE;
         worst.tiles = worst.core.div_ceil(MIN_MATCH_TILE);
         worst.index_tiles = worst.size.div_ceil(MIN_MATCH_TILE);
-        Ok(allocation_capacity(worst.size.next_multiple_of(4) as usize)
-            + Buffers::upper_bound(worst)
-            + inflate::Decoder::upper_bound(self.decode_window, self.source)
-            + 4096)
+        Ok(
+            allocation_bytes(worst.size.next_multiple_of(4) as usize, 1)?
+                + Buffers::upper_bound(worst)?
+                + inflate::Decoder::upper_bound(self.decode_window, self.source)?
+                + 4096,
+        )
     }
 }
 
@@ -513,21 +515,34 @@ impl ResidentPool {
         bytes: usize,
     ) -> Result<Box<ResidentEncoder>, GpuMatchError> {
         let stream = self.context.new_stream().map_err(failure)?;
-        match ResidentEncoder::new(Arc::clone(&stream), &self.module) {
-            Ok(encoder) => Ok(Box::new(encoder)),
+        let mut encoder = match ResidentEncoder::new(Arc::clone(&stream), &self.module) {
+            Ok(encoder) => Box::new(encoder),
             Err(error) => {
-                // A failed constructor may already have enqueued allocations
-                // and their corresponding destructor frees on this stream.
                 let cleanup = retire_workspace(&stream, || Ok(()));
-                if cleanup.is_err() {
-                    state.reserved += bytes;
-                    state.peak_reserved = state.peak_reserved.max(state.reserved);
-                }
-                state.retirement.record(cleanup);
-                self.ready.notify_all();
-                Err(error)
+                self.failed_creation(state, bytes, cleanup);
+                return Err(error);
             }
+        };
+        if let Err(error) = encoder.initialize() {
+            let cleanup = encoder.retire();
+            self.failed_creation(state, bytes, cleanup);
+            return Err(error);
         }
+        Ok(encoder)
+    }
+
+    fn failed_creation(
+        &self,
+        state: &mut LaneState<Box<ResidentEncoder>>,
+        bytes: usize,
+        cleanup: Result<(), GpuMatchError>,
+    ) {
+        if cleanup.is_err() {
+            state.reserved += bytes;
+            state.peak_reserved = state.peak_reserved.max(state.reserved);
+        }
+        state.retirement.record(cleanup);
+        self.ready.notify_all();
     }
 
     fn window(
@@ -612,8 +627,8 @@ impl ResidentEncoder {
         stream: Arc<CudaStream>,
         module: &Arc<CudaModule>,
     ) -> Result<Self, GpuMatchError> {
-        let buffers = Mutex::new(Buffers::new(&stream)?);
-        let host_input = Mutex::new(Scratch::new(&stream, 1)?);
+        let buffers = Mutex::new(Buffers::empty());
+        let host_input = Mutex::new(Scratch::empty());
         let decoder = inflate::Decoder::new(Arc::clone(&stream), module)?;
         Ok(Self {
             stream,
@@ -622,6 +637,18 @@ impl ResidentEncoder {
             host_input,
             decoder,
         })
+    }
+
+    fn initialize(&mut self) -> Result<(), GpuMatchError> {
+        self.buffers
+            .get_mut()
+            .map_err(GpuMatchError::poisoned)?
+            .initialize(&self.stream)?;
+        self.host_input
+            .get_mut()
+            .map_err(GpuMatchError::poisoned)?
+            .initialize(&self.stream, 1)?;
+        self.decoder.initialize()
     }
 
     #[expect(unsafe_code, reason = "validated CUDA index and match kernel ABI")]

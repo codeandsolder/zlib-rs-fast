@@ -31,11 +31,16 @@ macro_rules! scratch_set {
             $($field_vis $field: $crate::deflate::gpu_match::cuda::Scratch<$ty>),+
         }
         impl $name {
-            $vis fn new(stream: &Arc<CudaStream>) -> Result<Self, GpuMatchError> {
-                Ok(Self {
-                    $($($nested: <$nested_ty>::new(stream)?,)+)?
-                    $($field: $crate::deflate::gpu_match::cuda::Scratch::new(stream, $initial)?),+
-                })
+            $vis const fn empty() -> Self {
+                Self {
+                    $($($nested: <$nested_ty>::empty(),)+)?
+                    $($field: $crate::deflate::gpu_match::cuda::Scratch::empty()),+
+                }
+            }
+            $vis fn initialize(&mut self, stream: &Arc<CudaStream>) -> Result<(), GpuMatchError> {
+                $($(self.$nested.initialize(stream)?;)+)?
+                $(self.$field.initialize(stream, $initial)?;)+
+                Ok(())
             }
             $vis fn discard_all(&mut self) -> Result<(), GpuMatchError> {
                 let mut retirement = $crate::deflate::gpu_match::cuda::Retirement::default();
@@ -171,9 +176,23 @@ fn failure(error: impl core::error::Error + Send + Sync + 'static) -> GpuMatchEr
 // Small allocations still grow geometrically. Large allocations use
 // eight steps per power-of-two interval so adding a history halo does
 // not double a large window's capacity.
-fn allocation_capacity(len: usize) -> usize {
-    let power = len.next_power_of_two();
-    len.next_multiple_of((power / 8).max(1))
+fn allocation_capacity(len: usize) -> Result<usize, GpuMatchError> {
+    let len = len.max(1);
+    let power = len
+        .checked_next_power_of_two()
+        .ok_or_else(allocation_overflow)?;
+    len.checked_next_multiple_of((power / 8).max(1))
+        .ok_or_else(allocation_overflow)
+}
+
+fn allocation_bytes(len: usize, width: usize) -> Result<usize, GpuMatchError> {
+    allocation_capacity(len)?
+        .checked_mul(width)
+        .ok_or_else(allocation_overflow)
+}
+
+fn allocation_overflow() -> GpuMatchError {
+    GpuMatchError::Message("CUDA scratch allocation size overflow".into())
 }
 
 // Every scratch allocation belongs to exactly one stream. Growth discards
@@ -187,11 +206,19 @@ struct Scratch<T> {
 }
 
 impl<T: DeviceRepr + ValidAsZeroBits> Scratch<T> {
-    fn new(stream: &Arc<CudaStream>, len: usize) -> Result<Self, GpuMatchError> {
-        Ok(Self {
-            allocation: Some(stream.alloc_zeros(len).map_err(failure)?),
-            retirement: Retirement::default(),
-        })
+    const fn empty() -> Self {
+        Self {
+            allocation: None,
+            retirement: Retirement { error: None },
+        }
+    }
+
+    fn initialize(&mut self, stream: &Arc<CudaStream>, len: usize) -> Result<(), GpuMatchError> {
+        self.retirement.check()?;
+        if self.allocation.is_none() {
+            self.allocate_zeroed(stream, len)?;
+        }
+        Ok(())
     }
 
     fn read(&self) -> Result<&CudaSlice<T>, GpuMatchError> {
@@ -202,18 +229,29 @@ impl<T: DeviceRepr + ValidAsZeroBits> Scratch<T> {
         self.allocation.as_mut().ok_or_else(missing_scratch)
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "the scratch owner retains an uninitialized allocation until zeroing succeeds"
-    )]
     fn reserve(&mut self, len: usize) -> Result<(), GpuMatchError> {
         let buffer = self.read()?;
         if buffer.len() >= len {
             return Ok(());
         }
-        let capacity = allocation_capacity(len.max(1));
+        let capacity = allocation_capacity(len)?;
+        capacity
+            .checked_mul(core::mem::size_of::<T>())
+            .ok_or_else(allocation_overflow)?;
         let stream = Arc::clone(buffer.stream());
         self.discard()?;
+        self.allocate_zeroed(&stream, capacity)
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "the scratch owner retains an uninitialized allocation until zeroing succeeds"
+    )]
+    fn allocate_zeroed(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        capacity: usize,
+    ) -> Result<(), GpuMatchError> {
         // SAFETY: this new allocation is immediately installed in the
         // exclusive owner, then zeroed on its own stream before any use.
         // If zeroing fails, the enclosing lease retires the allocation.
@@ -236,9 +274,7 @@ impl<T: DeviceRepr + ValidAsZeroBits> Scratch<T> {
         if !asynchronous {
             stream.synchronize().map_err(failure)?;
         }
-        let Some(buffer) = self.allocation.take() else {
-            return Ok(());
-        };
+        let buffer = self.allocation.take().ok_or_else(missing_scratch)?;
         let pointer = buffer.leak();
         // SAFETY: leak transfers sole ownership of the original allocation.
         // Event tracking is disabled in this private backend; all uses and
@@ -382,8 +418,9 @@ impl CudaBackend {
     pub(super) fn execute(&self, batch: &mut GpuBatch) -> Result<(), GpuMatchError> {
         let mut slot = self.workspace.lock().map_err(GpuMatchError::poisoned)?;
         slot.run(
-            || Workspace::new(&self.stream),
+            || Ok(Workspace::empty()),
             |workspace| {
+                workspace.initialize(&self.stream)?;
                 for dispatch in &batch.dispatches {
                     batch.tables[dispatch.input.input_index] =
                         self.search(workspace, &dispatch.input)?;
@@ -514,13 +551,75 @@ mod tests {
     }
 
     #[test]
+    fn scratch_capacity_rounding_is_checked() -> Result<(), GpuMatchError> {
+        for (requested, rounded) in [
+            (0, 1),
+            (1, 1),
+            (7, 7),
+            (8, 8),
+            (9, 10),
+            (17, 20),
+            (1024, 1024),
+            (1025, 1280),
+        ] {
+            assert_eq!(allocation_capacity(requested)?, rounded);
+        }
+        assert!(allocation_capacity(usize::MAX).is_err());
+        assert!(allocation_bytes(1 << (usize::BITS - 1), 8).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_scratch_growth_discards_contents_and_reuses_capacity() -> Result<(), GpuMatchError> {
+        let (backend, _) = CudaBackend::new(0, false)?;
+        let mut scratch = Scratch::<u32>::empty();
+        scratch.initialize(&backend.stream, 1)?;
+        backend
+            .stream
+            .memcpy_htod(&[0xdead_beef], scratch.write()?)
+            .map_err(failure)?;
+        scratch.reserve(1025)?;
+        let capacity = scratch.read()?.len();
+        assert_eq!(capacity, allocation_capacity(1025)?);
+        assert!(
+            backend
+                .stream
+                .clone_dtoh(scratch.read()?)
+                .map_err(failure)?
+                .iter()
+                .all(|&word| word == 0)
+        );
+        backend
+            .stream
+            .memcpy_htod(&[17], scratch.write()?)
+            .map_err(failure)?;
+        scratch.reserve(1024)?;
+        assert_eq!(scratch.read()?.len(), capacity);
+        assert_eq!(
+            backend
+                .stream
+                .clone_dtoh(&scratch.read()?.slice(..1))
+                .map_err(failure)?,
+            [17]
+        );
+        assert!(scratch.reserve(usize::MAX).is_err());
+        assert_eq!(scratch.read()?.len(), capacity);
+        retire_workspace(&backend.stream, || scratch.discard())?;
+        assert!(scratch.read().is_err());
+        scratch.discard()?;
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires CUDA hardware and NVRTC"]
     fn cuda_dense_workspace_retires_failed_device_operation() -> Result<(), GpuMatchError> {
         let (backend, _) = CudaBackend::new(0, false)?;
         let mut slot = backend.workspace.lock().map_err(GpuMatchError::poisoned)?;
         let result = slot.run(
-            || Workspace::new(&backend.stream),
+            || Ok(Workspace::empty()),
             |workspace| {
+                workspace.initialize(&backend.stream)?;
                 // A real allocation and zeroing are queued before the injected
                 // host error. Retirement must complete the queued frees.
                 workspace.results.reserve(1 << 20)?;
