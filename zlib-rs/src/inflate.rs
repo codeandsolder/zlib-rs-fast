@@ -3176,9 +3176,10 @@ const unsafe fn caller_input<'a>(
 ///
 /// # Safety
 /// Any non-null input span must be readable for `avail_in` bytes and any non-null output span must
-/// be uniquely writable for `avail_out` bytes. The input/output spans must not overlap each other
-/// or the live stream/state objects. Null input with zero length is valid; null output is rejected
-/// before it is dereferenced.
+/// be writable for `avail_out` bytes. Overlapping input/output, shell or codec allocation
+/// ranges and unrepresentable extents are rejected before accessing the buffers. Registered
+/// header storage must remain disjoint. Null input with zero length is valid; null output
+/// is rejected before it is dereferenced.
 pub unsafe fn inflate(stream: &mut InflateStream, flush: InflateFlush) -> ReturnCode {
     // SAFETY: inflate requires all four cursor fields to be initialized.
     let (next_in, avail_in, next_out, avail_out) = unsafe {
@@ -3189,7 +3190,15 @@ pub unsafe fn inflate(stream: &mut InflateStream, flush: InflateFlush) -> Return
             stream.avail_out.assume_init(),
         )
     };
-    if next_out.is_null() {
+    if next_out.is_null()
+        || !crate::abi_span::stream_buffers_disjoint(
+            core::ptr::from_ref(stream),
+            stream.state.allocation_start.cast(),
+            stream.state.total_allocation_size,
+            (next_in, avail_in as usize),
+            (next_out, avail_out as usize),
+        )
+    {
         return ReturnCode::StreamError;
     }
     // SAFETY: the public inflate contract guarantees a live readable input span.
@@ -3314,11 +3323,19 @@ const fn syncsearch(mut got: usize, buf: &[u8]) -> (usize, usize) {
 /// Buffers may be replaced between calls.
 #[cfg(any(test, feature = "__internal-api"))]
 pub unsafe fn sync(stream: &mut InflateStream) -> ReturnCode {
-    let state = &mut *stream.state;
-
     // SAFETY: the caller supplies initialized cursor fields and a live readable input span.
     let (mut next_in, mut avail_in) =
         unsafe { (stream.next_in.assume_init(), stream.avail_in.assume_init()) };
+    if !crate::abi_span::stream_buffers_disjoint(
+        core::ptr::from_ref(stream),
+        stream.state.allocation_start.cast(),
+        stream.state.total_allocation_size,
+        (next_in, avail_in as usize),
+        (core::ptr::null_mut(), 0),
+    ) {
+        return ReturnCode::StreamError;
+    }
+    let state = &mut *stream.state;
     // SAFETY: the caller supplies a readable span of the advertised length.
     let Some(input) = (unsafe { caller_input(next_in, avail_in) }) else {
         return ReturnCode::StreamError;

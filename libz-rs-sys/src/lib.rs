@@ -42,7 +42,7 @@
 //! [`pointer::as_ref`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_ref
 //! [`pointer::as_mut`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_mut
 
-mod abi_span;
+use zlib_rs::abi_span;
 
 #[cfg(feature = "gz")]
 mod gz;
@@ -771,8 +771,8 @@ pub unsafe extern "C" fn uncompress2(
 /// * For a matching codec state, either
 ///     - `strm.next_in` is `NULL`
 ///     - `strm.next_in` and `strm.avail_in` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
-/// * Any non-empty input/output spans must not overlap each other, `strm`, or the live inflate
-///   state allocation referenced by `strm.state`.
+/// * Overlap between nonempty input/output spans, `strm`, or the codec allocation is rejected.
+///   Registered header storage must remain disjoint.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflate)))]
 pub unsafe extern "C" fn inflate(strm: *mut z_stream, flush: i32) -> i32 {
@@ -1496,7 +1496,8 @@ pub unsafe extern "C" fn inflateCodesUsed(strm: *mut z_stream) -> c_ulong {
 /// * For a matching codec state, either
 ///     - `strm.next_in` is `NULL`
 ///     - `strm.next_in` and `strm.avail_in` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
-/// * The input and output spans must be disjoint from each other, the codec state, and header storage.
+/// * Overlap between nonempty input/output spans, `strm`, or the codec allocation is rejected.
+///   Registered header storage must remain disjoint.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflate)))]
 pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
