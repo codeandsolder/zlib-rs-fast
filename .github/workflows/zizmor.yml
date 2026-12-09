@@ -34,7 +34,7 @@ jobs:
     if: ${{ always() }}
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@a168497a19c0ea02ea9da119da9af8afdfc53271 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@4e8aee7cc0df178e8cfc4ee81d75b12c17665687 # main
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: |
