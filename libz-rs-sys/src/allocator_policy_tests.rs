@@ -218,6 +218,7 @@ mod partial_abi {
         codec: Codec,
         base: zlib_rs::allocate::Allocator<'static>,
         allocation_size: usize,
+        reject_allocation: bool,
         allocations: usize,
         frees: usize,
         detached: bool,
@@ -234,8 +235,11 @@ mod partial_abi {
         let Some(bytes) = (items as usize).checked_mul(size as usize) else {
             return null_mut();
         };
-        context.allocation_size = bytes;
         context.allocations += 1;
+        if context.reject_allocation {
+            return null_mut();
+        }
+        context.allocation_size = bytes;
         // SAFETY: the built-in allocator accepts the same allocation request.
         unsafe { (context.base.zalloc())(context.base.opaque(), items, size) }
     }
@@ -272,6 +276,7 @@ mod partial_abi {
                 codec,
                 base,
                 allocation_size: 0,
+                reject_allocation: false,
                 allocations: 0,
                 frees: 0,
                 detached: false,
@@ -297,6 +302,66 @@ mod partial_abi {
             assert_eq!(context.frees, 1);
             assert!(context.detached);
             assert_eq!(context.repeated_end, Z_STREAM_ERROR);
+        }
+    }
+
+    #[test]
+    fn partial_abi_failed_copy_does_not_publish_destination() {
+        #[cfg(feature = "rust-allocator")]
+        let base = zlib_rs::allocate::RUST;
+        #[cfg(all(feature = "c-allocator", not(feature = "rust-allocator")))]
+        let base = zlib_rs::allocate::C;
+        for codec in [Codec::Deflate, Codec::Inflate] {
+            let mut source = z_stream::default();
+            let raw = &raw mut source;
+            let mut context = TeardownContext {
+                raw,
+                codec,
+                base,
+                allocation_size: 0,
+                reject_allocation: false,
+                allocations: 0,
+                frees: 0,
+                detached: false,
+                repeated_end: Z_OK,
+            };
+            let ctx = &raw mut context;
+            let mut destination = MaybeUninit::<z_stream>::uninit();
+            let target = destination.as_mut_ptr();
+            let mut window = [0; 256];
+            // SAFETY: the source is fresh with a matching live callback context;
+            // destination is separate writable shell storage. Its bytes need
+            // not represent a valid z_stream until a successful copy publishes it.
+            unsafe {
+                (*raw).zalloc = Some(teardown_alloc);
+                (*raw).zfree = Some(teardown_free);
+                (*raw).opaque = ctx.cast();
+                assert_eq!(codec.init(raw, &mut window), Z_OK);
+                let state = (*raw).state;
+                (*ctx).reject_allocation = true;
+                target.cast::<u8>().write_bytes(0xa5, size_of::<z_stream>());
+                let status = match codec {
+                    Codec::Deflate => deflateCopy(target, raw),
+                    Codec::Inflate => inflateCopy(target, raw),
+                    Codec::Back => Z_STREAM_ERROR,
+                };
+                assert_eq!(status, Z_MEM_ERROR);
+                assert_eq!((*raw).state, state);
+                // The failed operation must not touch any destination byte.
+                let bytes = core::slice::from_raw_parts(target.cast::<u8>(), size_of::<z_stream>());
+                assert!(bytes.iter().all(|&byte| byte == 0xa5));
+                assert_eq!((*ctx).allocations, 2);
+                assert_eq!((*ctx).frees, 0);
+                let reset = match codec {
+                    Codec::Deflate => deflateReset(raw),
+                    Codec::Inflate => inflateReset(raw),
+                    Codec::Back => Z_STREAM_ERROR,
+                };
+                assert_eq!(reset, Z_OK);
+                assert_eq!(codec.end(raw), Z_OK);
+            }
+            assert_eq!(context.frees, 1);
+            assert!(context.detached);
         }
     }
 
@@ -496,6 +561,65 @@ mod partial_abi {
             // SAFETY: null stream pointers are valid rejected inputs for every
             // operation exercised by this fixture.
             unsafe { assert_rejected(null_mut(), requested) };
+        }
+    }
+
+    #[test]
+    fn partial_abi_rejects_overlapping_streaming_buffers() {
+        for codec in [Codec::Deflate, Codec::Inflate] {
+            let mut raw = z_stream::default();
+            let shell = &raw mut raw;
+            let mut window = [0; 256];
+            let mut bytes = [0x5a; 128];
+            let buffer = bytes.as_mut_ptr();
+            // SAFETY: the initialized shell and state stay live, and the
+            // rejected byte spans are not accessed by either codec. All
+            // legitimate spans are backed by the local byte array.
+            unsafe {
+                assert_eq!(codec.init(shell, &mut window), Z_OK);
+                let state = (*shell).state.cast::<u8>();
+                let pairs = [
+                    (buffer, buffer),
+                    (buffer, buffer.add(16)),
+                    (buffer.add(16), buffer),
+                    (shell.cast::<u8>(), buffer),
+                    (buffer, shell.cast::<u8>()),
+                    (state, buffer),
+                    (buffer, state),
+                    (core::ptr::without_provenance_mut::<u8>(usize::MAX), buffer),
+                ];
+                for (input, output) in pairs {
+                    (*shell).next_in = input;
+                    (*shell).avail_in = 32;
+                    (*shell).next_out = output;
+                    (*shell).avail_out = 32;
+                    let code = match codec {
+                        Codec::Deflate => deflate(shell, Z_NO_FLUSH),
+                        Codec::Inflate => inflate(shell, Z_NO_FLUSH),
+                        Codec::Back => Z_STREAM_ERROR,
+                    };
+                    assert_eq!(code, Z_STREAM_ERROR);
+                    assert_eq!((*shell).total_in, 0);
+                    assert_eq!((*shell).total_out, 0);
+                    assert_eq!((*shell).avail_in, 32);
+                    assert_eq!((*shell).avail_out, 32);
+                    assert_eq!((*shell).state.cast::<u8>(), state);
+                }
+                if codec == Codec::Inflate {
+                    for input in [
+                        shell.cast::<u8>(),
+                        state,
+                        core::ptr::without_provenance_mut::<u8>(usize::MAX),
+                    ] {
+                        (*shell).next_in = input;
+                        (*shell).avail_in = 32;
+                        assert_eq!(inflateSync(shell), Z_STREAM_ERROR);
+                        assert_eq!((*shell).total_in, 0);
+                    }
+                }
+                assert_eq!(codec.end(shell), Z_OK);
+            }
+            assert_eq!(bytes, [0x5a; 128]);
         }
     }
 

@@ -7,6 +7,7 @@
 use core::ffi::c_uchar;
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 
+#[cfg(any(test, feature = "__internal-api"))]
 use crate::allocate::Allocator;
 
 pub type alloc_func = unsafe extern "C" fn(voidpf, uInt, uInt) -> voidpf;
@@ -104,6 +105,7 @@ pub(crate) enum CodecKind {
 /// remain alive throughout this call, with no concurrent mutation.
 /// Other shell fields, including caller cursors, may be uninitialized.
 #[must_use = "the codec kind must be checked before accessing typed state"]
+#[cfg(any(test, feature = "__internal-api"))]
 pub(crate) unsafe fn checked_state(stream: *const z_stream, expected: CodecKind) -> Option<()> {
     if stream.is_null() {
         return None;
@@ -129,6 +131,7 @@ pub(crate) unsafe fn checked_state(stream: *const z_stream, expected: CodecKind)
 /// matching typed stream representation for expected, with the proven ABI
 /// layout and `MaybeUninit` caller cursors. All library-owned fields must be
 /// initialized. No typed view may remain live across this ownership transfer.
+#[cfg(any(test, feature = "__internal-api"))]
 pub(crate) unsafe fn take_abi_stream<S>(raw: *mut z_stream, expected: CodecKind) -> Option<S> {
     // SAFETY: the caller guarantees the raw shell and live state contract.
     unsafe { checked_state(raw.cast_const(), expected)? };
@@ -142,6 +145,7 @@ pub(crate) unsafe fn take_abi_stream<S>(raw: *mut z_stream, expected: CodecKind)
     }
 }
 
+#[cfg(any(test, feature = "__internal-api"))]
 impl z_stream {
     /// Install a validated allocator configuration before initializing a stream.
     pub fn configure_allocator(&mut self, alloc: Allocator<'_>) {
