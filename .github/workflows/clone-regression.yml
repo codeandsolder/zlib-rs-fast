@@ -20,7 +20,7 @@ jobs:
   merge-gate:
     name: Zlib duplication merge gate
     needs: [duplicates]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@340cae526de957da45896ceb09e7478efe50720a # main
     with:
       needs-json: ${{ toJSON(needs) }}
