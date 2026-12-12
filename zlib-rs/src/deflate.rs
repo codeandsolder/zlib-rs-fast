@@ -1224,19 +1224,23 @@ pub fn prime(stream: &mut DeflateStream, bits: i32, value: i32) -> ReturnCode {
     ReturnCode::Ok
 }
 
+/// Snapshot the codec state into an independently owned stream.
+///
+/// The snapshot retains the caller cursor and header pointers, but owns its
+/// own codec allocation. Raw buffer operations on either owner still require
+/// their documented pointer lifetimes and exclusive-access contracts.
+/// # Errors
+/// Returns an error if allocating or validating the cloned state fails.
 #[cfg(any(test, feature = "__internal-api"))]
-pub fn copy<'a>(
-    dest: &mut MaybeUninit<DeflateStream<'a>>,
-    source: &DeflateStream<'a>,
-) -> ReturnCode {
+pub fn copy<'a>(source: &DeflateStream<'a>) -> Result<DeflateStream<'a>, ReturnCode> {
     let source_state = &*source.state;
     let allocs = DeflateAllocOffsets::new(source_state.w_bits() as usize, source_state.lit_bufsize);
-    let Some(state_allocation) = allocs.clone_state(&source.alloc, source_state) else {
-        return ReturnCode::MemError;
-    };
+    let state_allocation = allocs
+        .clone_state(&source.alloc, source_state)
+        .ok_or(ReturnCode::MemError)?;
 
-    // Build the destination ABI shell explicitly around the independently cloned state allocation.
-    dest.write(DeflateStream {
+    // Return a live owner of the independently cloned allocation.
+    Ok(DeflateStream {
         next_in: source.next_in,
         avail_in: source.avail_in,
         total_in: source.total_in,
@@ -1245,15 +1249,13 @@ pub fn copy<'a>(
         total_out: source.total_out,
         msg: source.msg,
         // SAFETY: clone_state allocated and initialized a separate live
-        // destination State; this wrapper owns it until deflateEnd.
+        // destination State; the returned owner releases it on drop.
         state: unsafe { StatePtr::new(state_allocation) },
         alloc: source.alloc,
         data_type: source.data_type,
         adler: source.adler,
         reserved: source.reserved,
-    });
-
-    ReturnCode::Ok
+    })
 }
 
 /// Consume an owned compressor, releasing its state even if compression
@@ -7315,12 +7317,7 @@ mod test {
             source.state.head.as_mut_slice()[0] = 0x4321;
             source.state.bit_writer.pending.extend(&[11, 22, 33]);
 
-            let mut dest = MaybeUninit::<DeflateStream>::uninit();
-            assert_eq!(copy(&mut dest, source), ReturnCode::Ok);
-            // SAFETY: successful native deflate copy constructed the entire
-            // independent state. Moving it into an owned Rust value ensures
-            // Drop releases it even on error or an assertion unwind.
-            let cloned = unsafe { dest.assume_init() };
+            let cloned = copy(source).map_err(SchedulerFixtureError::Native)?;
             assert_eq!(cloned.state.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
             assert_eq!(cloned.state.window.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
             assert_eq!(cloned.state.prev.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
@@ -7425,9 +7422,7 @@ mod test {
 
         let mut owned = ScopedDeflateStream::from_initialized(&mut stream)?;
         let native = owned.stream()?;
-        let mut destination = MaybeUninit::<DeflateStream>::uninit();
-
-        assert_eq!(copy(&mut destination, native), ReturnCode::MemError);
+        assert!(matches!(copy(native), Err(ReturnCode::MemError)));
         // This is the second allocation attempt: the first initialized the
         // source, the deliberately failed second must not produce a clone.
         assert_eq!(atomic.load(core::sync::atomic::Ordering::Relaxed), 2);
@@ -9816,15 +9811,7 @@ mod test {
         let source_prev = source.state.prev.as_ptr();
         let source_head = source.state.head.as_ptr();
 
-        let mut clone_storage = MaybeUninit::<DeflateStream>::uninit();
-        let status = copy(&mut clone_storage, source);
-        if status != ReturnCode::Ok {
-            return Err(SchedulerFixtureError::Native(status));
-        }
-        // SAFETY: copy returned Ok and initialized the entire destination
-        // DeflateStream. Moving it into an owned local enables Drop cleanup
-        // on any subsequent failure, unlike a borrowed MaybeUninit slot.
-        let copied = unsafe { clone_storage.assume_init() };
+        let copied = copy(source).map_err(SchedulerFixtureError::Native)?;
 
         assert_ne!(source_state, copied.state.as_ptr());
         assert_ne!(source_window, copied.state.window.as_ptr());
@@ -9943,14 +9930,7 @@ mod test {
 
         // Copy before either stream starts emitting the caller-owned header. zlib semantics require
         // both compressors to retain the same header pointer.
-        let mut clone_storage = MaybeUninit::<DeflateStream>::uninit();
-        let status = copy(&mut clone_storage, source);
-        if status != ReturnCode::Ok {
-            return Err(SchedulerFixtureError::Native(status));
-        }
-        // SAFETY: a successful copy initialized every field and allocated
-        // an independent native state. Ownership makes cleanup automatic.
-        let mut copied = unsafe { clone_storage.assume_init() };
+        let mut copied = copy(source).map_err(SchedulerFixtureError::Native)?;
 
         let input = b"same payload through both copied streams";
         let mut source_output = [0u8; 256];

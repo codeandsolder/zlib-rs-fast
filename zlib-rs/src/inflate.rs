@@ -184,30 +184,6 @@ crate::abi_cursor::assert_stream_layout!(InflateStream<'static>);
 #[doc(hidden)]
 pub const INFLATE_STATE_SIZE: usize = core::mem::size_of::<crate::inflate::State>();
 
-#[cfg(feature = "__internal-test")]
-#[doc(hidden)]
-/// # Safety
-///
-/// The stream must be initialized for inflate, and its state pointer must
-/// refer to a live, exclusively borrowed inflate State allocation.
-pub unsafe fn set_mode_dict(strm: &mut z_stream) {
-    // SAFETY: the caller guarantees an initialized inflate state, exclusively
-    // borrowed through this z_stream for the duration of the assignment.
-    unsafe { (*strm.state.cast::<State>()).mode = Mode::Dict };
-}
-
-#[cfg(feature = "__internal-test")]
-#[doc(hidden)]
-/// # Safety
-///
-/// The pointer must be non-null, aligned, and valid for exclusive access
-/// to a live initialized inflate stream and its state allocation.
-pub unsafe fn set_mode_sync(strm: *mut z_stream) {
-    // SAFETY: the caller guarantees a non-null, exclusive z_stream and its
-    // initialized inflate state, both live for the duration of this call.
-    unsafe { (*(*strm).state.cast::<State>()).mode = Mode::Sync };
-}
-
 impl<'a> InflateStream<'a> {
     #[inline]
     unsafe fn from_stream_mut_kind(strm: *mut z_stream, kind: CodecKind) -> Option<&'a mut Self> {
@@ -3385,26 +3361,27 @@ pub fn sync_point(stream: &InflateStream) -> bool {
     matches!(stream.state.mode, Mode::Stored) && stream.state.bit_buffer.bits_in_buffer() == 0
 }
 
+/// Snapshot the codec state into an independently owned stream.
+///
+/// The snapshot retains the caller cursor and header pointers, but owns its
+/// own codec allocation. Raw buffer operations on either owner still require
+/// their documented pointer lifetimes and exclusive-access contracts.
+/// # Errors
+/// Returns an error if allocating or validating the cloned state fails.
 #[cfg(any(test, feature = "__internal-api"))]
-pub fn copy<'a>(
-    dest: &mut MaybeUninit<InflateStream<'a>>,
-    source: &InflateStream<'a>,
-) -> ReturnCode {
+pub fn copy<'a>(source: &InflateStream<'a>) -> Result<InflateStream<'a>, ReturnCode> {
     if source.state.kind != CodecKind::Inflate {
-        return ReturnCode::StreamError;
+        return Err(ReturnCode::StreamError);
     }
 
     // `inflateCopy` snapshots decoder state; zlib does not require live input/output pointers.
     // The allocation helper keeps the transient duplicated raw window handle private and returns
     // only after the copied state owns independent window storage.
     let allocs = InflateAllocOffsets::with_window();
-    let copy = match allocs.clone_state(&source.alloc, &source.state) {
-        Ok(copy) => copy,
-        Err(code) => return code,
-    };
+    let copy = allocs.clone_state(&source.alloc, &source.state)?;
 
-    // Build the destination ABI shell explicitly around the cloned state allocation.
-    dest.write(InflateStream {
+    // Return a live owner of the independently cloned allocation.
+    Ok(InflateStream {
         next_in: source.next_in,
         avail_in: source.avail_in,
         total_in: source.total_in,
@@ -3419,9 +3396,7 @@ pub fn copy<'a>(
         data_type: source.data_type,
         adler: source.adler,
         reserved: source.reserved,
-    });
-
-    ReturnCode::Ok
+    })
 }
 
 #[cfg(feature = "__internal-api")]
@@ -4776,8 +4751,7 @@ mod tests {
         let stream = unsafe { InflateStream::from_stream_mut(&raw mut raw) }
             .ok_or("regular inflate state missing")?;
         let original_window = core::mem::replace(&mut stream.state.window, Window::empty());
-        let mut destination = MaybeUninit::<InflateStream>::uninit();
-        assert_eq!(copy(&mut destination, stream), ReturnCode::StreamError);
+        assert!(matches!(copy(stream), Err(ReturnCode::StreamError)));
         stream.state.window = original_window;
 
         end_and_assert_detached(&mut raw);
@@ -4829,12 +4803,7 @@ mod tests {
                 source.state.allocation_start.addr() + window_pos
             );
 
-            let mut cloned_raw = MaybeUninit::<InflateStream>::uninit();
-            assert_eq!(copy(&mut cloned_raw, &source), ReturnCode::Ok);
-            // SAFETY: successful copy constructed every field, including an
-            // independently allocated native state. Owning the cloned value
-            // releases it automatically if an invariant check fails.
-            let cloned = unsafe { cloned_raw.assume_init() };
+            let cloned = copy(&source).map_err(|_| "failed to copy custom inflater")?;
             assert_eq!(cloned.state.as_ptr().addr() % ALLOCATION_BLOCK_BYTES, 0);
             assert_eq!(
                 cloned.state.window.as_ptr().addr() % ALLOCATION_BLOCK_BYTES,
@@ -5089,11 +5058,7 @@ mod tests {
         let source_state = source.state.as_ptr();
         let source_window = source.state.window.as_ptr();
 
-        let mut copied = MaybeUninit::<InflateStream>::uninit();
-        assert_eq!(copy(&mut copied, &source), ReturnCode::Ok);
-        // SAFETY: successful native copy initialized the entire independent
-        // stream. Owning it ensures Drop frees its allocation on any failure.
-        let copied = unsafe { copied.assume_init() };
+        let copied = copy(&source)?;
 
         assert_ne!(source_state, copied.state.as_ptr());
         assert_ne!(source_window, copied.state.window.as_ptr());
@@ -5137,10 +5102,7 @@ mod tests {
             let expected = [&input[input.len() - capacity + 4..], b"next"].concat();
             let segments: [&[u8]; 2] = dictionary(&source).into();
             assert_eq!(segments.concat(), expected);
-            let mut dest = MaybeUninit::uninit();
-            assert_eq!(copy(&mut dest, &source), ReturnCode::Ok);
-            // SAFETY: successful copy initializes an independently owned stream.
-            let mut dest = unsafe { dest.assume_init() };
+            let mut dest = copy(&source)?;
             assert_eq!(dest.state.window.size(), capacity);
             assert_ne!(dest.state.window.as_ptr(), storage);
             let segments: [&[u8]; 2] = dictionary(&dest).into();
@@ -5296,10 +5258,7 @@ mod tests {
             assert!(matches!(produced, 0 | 4096));
             cloned_phases[usize::from(produced == 4096)] = true;
             copied_output[..produced].copy_from_slice(&source_output[..produced]);
-            let mut copied = MaybeUninit::uninit();
-            assert_eq!(copy(&mut copied, &source), ReturnCode::Ok);
-            // SAFETY: successful inflateCopy initialized the owning stream.
-            let mut copied = unsafe { copied.assume_init() };
+            let mut copied = copy(&source)?;
             for (stream, output) in [
                 (&mut source, &mut source_output),
                 (&mut copied, &mut copied_output),
@@ -5466,11 +5425,7 @@ mod tests {
             .avail_out
             .write(u32::try_from(source_out.len()).map_err(|_| ReturnCode::StreamError)?);
 
-        let mut copied = MaybeUninit::<InflateStream>::uninit();
-        assert_eq!(copy(&mut copied, &source), ReturnCode::Ok);
-        // SAFETY: the native clone fully initialized an independent state;
-        // owned storage calls Drop even when later assertions or errors fail.
-        let mut copied = unsafe { copied.assume_init() };
+        let mut copied = copy(&source)?;
         let mut copied_out = [0u8; 1];
         copied.next_out.write(copied_out.as_mut_ptr());
         copied
