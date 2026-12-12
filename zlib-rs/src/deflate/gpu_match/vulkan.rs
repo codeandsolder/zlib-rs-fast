@@ -563,6 +563,7 @@ impl VulkanBackend {
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_features: Features::default(),
             required_limits: Limits::default(),
+            default_queue: wgpu::QueueDescriptor::default(),
             memory_hints: MemoryHints::default(),
             experimental_features: ExperimentalFeatures::disabled(),
             trace: Trace::default(),
