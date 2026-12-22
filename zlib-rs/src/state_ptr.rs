@@ -18,7 +18,7 @@ impl<T> StatePtr<T> {
         Self(ptr)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub(crate) const fn as_ptr(&self) -> *mut T {
         self.0.as_ptr()
     }
