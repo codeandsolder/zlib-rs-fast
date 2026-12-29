@@ -12,6 +12,7 @@ pub mod crc32;
 
 cfg_select! {
     feature = "__internal-api" => {
+        pub mod abi_span;
         pub mod allocate;
         pub mod c_api;
         pub mod deflate;
@@ -21,6 +22,7 @@ cfg_select! {
         pub const MAX_WBITS: i32 = 15; // 32kb LZ77 window
     }
     _ => {
+        pub(crate) mod abi_span;
         pub(crate) mod allocate;
         pub(crate) mod c_api;
         pub(crate) mod deflate;

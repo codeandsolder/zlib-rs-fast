@@ -42,7 +42,7 @@
 //! [`pointer::as_ref`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_ref
 //! [`pointer::as_mut`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_mut
 
-mod abi_span;
+use zlib_rs::abi_span;
 
 #[cfg(feature = "gz")]
 mod gz;
@@ -771,8 +771,8 @@ pub unsafe extern "C" fn uncompress2(
 /// * For a matching codec state, either
 ///     - `strm.next_in` is `NULL`
 ///     - `strm.next_in` and `strm.avail_in` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
-/// * Any non-empty input/output spans must not overlap each other, `strm`, or the live inflate
-///   state allocation referenced by `strm.state`.
+/// * Overlap between nonempty input/output spans, `strm`, or the codec allocation is rejected.
+///   Registered header storage must remain disjoint.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(inflate)))]
 pub unsafe extern "C" fn inflate(strm: *mut z_stream, flush: i32) -> i32 {
@@ -975,17 +975,20 @@ pub unsafe extern "C" fn inflateCopy(dest: *mut z_stream, source: *const z_strea
         return ReturnCode::StreamError as _;
     }
 
-    // SAFETY: dest identifies a writable, suitably aligned uninitialized z_stream-sized allocation under inflateCopy’s contract.
-    let Some(dest) = (unsafe { dest.cast::<MaybeUninit<InflateStream>>().as_mut() }) else {
-        return ReturnCode::StreamError as _;
-    };
-
     // SAFETY: source identifies live library-initialized stream storage disjoint from the destination; the converter checks null and codec kind.
     let Some(source) = (unsafe { InflateStream::from_stream_ref(source) }) else {
         return ReturnCode::StreamError as _;
     };
 
-    zlib_rs::inflate::copy(dest, source) as _
+    let owner = match zlib_rs::inflate::copy(source) {
+        Ok(owner) => owner,
+        Err(code) => return code as _,
+    };
+    // SAFETY: the geometry check and caller contract establish aligned,
+    // writable destination storage disjoint from the source. Transfer the
+    // live owner into the raw shell without reading or dropping old bytes.
+    unsafe { dest.cast::<InflateStream>().write(owner) };
+    ReturnCode::Ok as _
 }
 
 /// Gives information about the current location of the input stream.
@@ -1496,7 +1499,8 @@ pub unsafe extern "C" fn inflateCodesUsed(strm: *mut z_stream) -> c_ulong {
 /// * For a matching codec state, either
 ///     - `strm.next_in` is `NULL`
 ///     - `strm.next_in` and `strm.avail_in` satisfy the requirements of [`core::slice::from_raw_parts::<u8>`]
-/// * The input and output spans must be disjoint from each other, the codec state, and header storage.
+/// * Overlap between nonempty input/output spans, `strm`, or the codec allocation is rejected.
+///   Registered header storage must remain disjoint.
 // SAFETY: this export has the zlib C ABI; prefix! selects its reserved symbol name.
 #[cfg_attr(feature = "export-symbols", unsafe(export_name = prefix!(deflate)))]
 pub unsafe extern "C" fn deflate(strm: *mut z_stream, flush: i32) -> c_int {
@@ -2105,17 +2109,20 @@ pub unsafe extern "C" fn deflateCopy(dest: z_streamp, source: z_streamp) -> c_in
         return ReturnCode::StreamError as _;
     }
 
-    // SAFETY: dest is a suitably aligned, writable destination allocation for an uninitialized deflate stream and does not overlap source.
-    let Some(dest) = (unsafe { dest.cast::<MaybeUninit<DeflateStream>>().as_mut() }) else {
-        return ReturnCode::StreamError as _;
-    };
-
     // SAFETY: source identifies live library-initialized stream storage disjoint from the destination; the converter checks the codec kind.
     let Some(source) = (unsafe { DeflateStream::from_stream_ref(source.cast_const()) }) else {
         return ReturnCode::StreamError as _;
     };
 
-    zlib_rs::deflate::copy(dest, source) as _
+    let owner = match zlib_rs::deflate::copy(source) {
+        Ok(owner) => owner,
+        Err(code) => return code as _,
+    };
+    // SAFETY: the geometry check and caller contract establish aligned,
+    // writable destination storage disjoint from the source. Transfer the
+    // live owner into the raw shell without reading or dropping old bytes.
+    unsafe { dest.cast::<DeflateStream>().write(owner) };
+    ReturnCode::Ok as _
 }
 
 /// Initializes the state for compression

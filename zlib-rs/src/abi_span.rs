@@ -1,14 +1,14 @@
-//! Address-only validation before forming Rust references from C arguments.
+//! Address-only validation before forming references from raw codec arguments.
 //! These checks cannot establish provenance or allocation liveness.
 
 #[derive(Clone, Copy)]
-struct Span {
+pub struct Span {
     start: usize,
     end: usize,
 }
 
 impl Span {
-    fn new<T>(pointer: *const T, count: usize) -> Option<Self> {
+    pub fn new<T>(pointer: *const T, count: usize) -> Option<Self> {
         let bytes = count.checked_mul(core::mem::size_of::<T>())?;
         let start = pointer.addr();
         if bytes > isize::MAX as usize
@@ -54,6 +54,7 @@ fn disjoint(spans: &[Span]) -> bool {
     true
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn shells_disjoint<T>(destination: *mut T, source: *const T) -> bool {
     match (Span::new(destination, 1), Span::new(source, 1)) {
         (Some(destination), Some(source)) => disjoint(&[destination, source]),
@@ -63,6 +64,7 @@ pub fn shells_disjoint<T>(destination: *mut T, source: *const T) -> bool {
 
 /// The lengths themselves are writable C objects. Validate their geometry
 /// alongside the input and output buffers, including wrapper-width lengths.
+#[cfg(feature = "__internal-api")]
 pub fn buffers_disjoint<L>(
     destination: *mut u8,
     capacity: usize,
@@ -86,6 +88,27 @@ pub fn buffers_disjoint<L>(
     } else {
         disjoint(&[output, input, produced])
     }
+}
+
+/// Validate caller byte spans against the live stream shell and its complete
+/// aligned codec allocation. Empty spans occupy no storage. Registered header
+/// buffers and the liveness of caller memory remain the caller's responsibility.
+pub(crate) fn stream_buffers_disjoint<T>(
+    shell: *const T,
+    allocation: *const u8,
+    allocation_size: usize,
+    input: (*const u8, usize),
+    output: (*mut u8, usize),
+) -> bool {
+    let (Some(shell), Some(allocation), Some(input), Some(output)) = (
+        Span::new(shell, 1),
+        Span::new(allocation, allocation_size),
+        Span::new(input.0, input.1),
+        Span::new(output.0, output.1),
+    ) else {
+        return false;
+    };
+    disjoint(&[shell, allocation, input, output])
 }
 
 #[cfg(test)]

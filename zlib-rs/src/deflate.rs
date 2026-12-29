@@ -6,12 +6,15 @@ use crate::{
     ADLER32_INITIAL_VALUE, CRC32_INITIAL_VALUE, DeflateFlush, MAX_WBITS, MIN_WBITS, ReturnCode,
     abi_cursor::{SliceBudget, advance_abi_bytes},
     allocate::{ALLOCATION_BLOCK_BYTES, AlignedAllocationBlock, Allocator},
-    c_api::{CodecKind, gz_header, internal_state, z_checksum, z_stream},
+    c_api::{CodecKind, gz_header, z_checksum},
     crc32::{Crc32Fold, crc32},
     output_buffer::WritableBytes,
     state_ptr::StatePtr,
     weak_slice::{WeakArrayMut, WeakSliceMut},
 };
+
+#[cfg(any(test, feature = "__internal-api"))]
+use crate::c_api::{internal_state, z_stream};
 
 use self::{
     algorithm::{change_requires_block_boundary, level_config},
@@ -126,21 +129,23 @@ impl<'io> InputCursor<'io> {
             return;
         }
 
-        // SAFETY: the ABI contract guarantees `next_in` is readable for `avail_in` bytes, and the
-        // requested copy is bounded by that count. `Window` checks the destination range.
-        unsafe { window.copy_and_initialize(range, self.next_in) };
+        // SAFETY: the input cursor retains readable, immutable input and
+        // the checked copy length is within the available bytes.
+        let source = unsafe { core::slice::from_raw_parts(self.next_in, len) };
+        window.write(range.start, source);
         self.consume(len);
     }
 
     /// Copy live caller input directly to output and consume it.
-    ///
-    /// # Safety
-    /// The current caller input span must not overlap the output cursor's writable span.
-    unsafe fn copy_to_output<'a>(&mut self, output: &'a mut OutputCursor, len: usize) -> &'a [u8] {
+    fn copy_to_output<'a>(&mut self, output: &'a mut OutputCursor, len: usize) -> &'a [u8] {
         assert!(len <= self.avail_in as usize);
-        // SAFETY: input readability follows from the cursor invariant; non-overlap is required from
-        // this method's caller and output bounds are checked by `copy_from_raw`.
-        let copied = unsafe { output.copy_from_raw(self.next_in, len) };
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: this cursor retains readable immutable input, the checked
+        // length is available, and the output cursor owns a disjoint span.
+        let source = unsafe { core::slice::from_raw_parts(self.next_in, len) };
+        let copied = output.write(source);
         self.consume(len);
         copied
     }
@@ -153,10 +158,7 @@ impl<'io> InputCursor<'io> {
     }
 
     /// Copy bytes immediately preceding the current input cursor into the LZ history window.
-    ///
-    /// # Safety
-    /// `bytes_back` must not reach before the beginning of the caller input allocation.
-    unsafe fn copy_recent_to_window(
+    fn copy_recent_to_window(
         &self,
         window: &mut Window<'_>,
         destination: core::ops::Range<usize>,
@@ -169,9 +171,14 @@ impl<'io> InputCursor<'io> {
             bytes_back <= self.consumed_here(),
             "stored history must originate from input consumed in this call"
         );
+        if destination.is_empty() {
+            return;
+        }
         let source = self.next_in.wrapping_sub(bytes_back);
-        // SAFETY: required by this method's caller; `Window` validates the destination range.
-        unsafe { window.copy_and_initialize(destination, source) };
+        // SAFETY: both bounds above establish that the source is inside
+        // bytes consumed in this cursor's still-live immutable input span.
+        let source = unsafe { core::slice::from_raw_parts(source, destination.len()) };
+        window.write(destination.start, source);
     }
 
     fn consume(&mut self, len: usize) {
@@ -367,43 +374,29 @@ impl OutputCursor<'_> {
         stream.total_out = self.total;
     }
 
-    fn write_all(&mut self, bytes: &[u8]) {
+    /// Copy initialized bytes and expose only the newly initialized output.
+    fn write(&mut self, bytes: &[u8]) -> &[u8] {
         let len = bytes.len();
         assert!(len <= self.remaining as usize);
         if len == 0 {
-            return;
+            return &[];
         }
-
-        // SAFETY: the cursor represents `avail_out` caller-provided writable bytes, and `len` is
-        // checked above. Compression state/pending storage must not overlap the caller output.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.cursor, len) };
+        // SAFETY: the live exclusive output cursor owns at least len bytes,
+        // disjoint from the source slice. The backing may be uninitialized.
+        let destination =
+            unsafe { core::slice::from_raw_parts_mut(self.cursor.cast::<MaybeUninit<u8>>(), len) };
         self.advance(len);
+        destination.write_copy_of_slice(bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) {
+        self.write(bytes);
     }
 
     fn write_some(&mut self, bytes: &[u8]) -> usize {
         let len = Ord::min(bytes.len(), self.remaining as usize);
         self.write_all(&bytes[..len]);
         len
-    }
-
-    /// Copy caller input into output and expose exactly the bytes just initialized.
-    ///
-    /// # Safety
-    /// `source` must be readable for `len` bytes and must not overlap the cursor's writable output.
-    unsafe fn copy_from_raw(&mut self, source: *const u8, len: usize) -> &[u8] {
-        assert!(len <= self.remaining as usize);
-        if len == 0 {
-            return &[];
-        }
-
-        let destination = self.cursor;
-        // SAFETY: guaranteed by the caller contract plus the output bound asserted above.
-        unsafe { core::ptr::copy_nonoverlapping(source, destination, len) };
-        self.advance(len);
-
-        // SAFETY: the copy above initialized exactly this output range, which remains valid for the
-        // duration of the cursor borrow.
-        unsafe { core::slice::from_raw_parts(destination, len) }
     }
 
     fn advance(&mut self, len: usize) {
@@ -502,7 +495,6 @@ impl<'a, 'state, 'io> Compressor<'a, 'state, 'io> {
 
     /// Copy caller input directly to caller output for stored blocks while updating checksums.
     ///
-    /// Copy directly from the raw caller span without materializing another Rust reference.
     /// Checksum the initialized output bytes after the copy.
     pub(crate) fn copy_input_to_output(&mut self, size: usize) -> usize {
         let len = size.min(self.input.avail_in as usize);
@@ -511,9 +503,7 @@ impl<'a, 'state, 'io> Compressor<'a, 'state, 'io> {
             return 0;
         }
 
-        // SAFETY: zlib's direct stored-copy contract requires the caller input/output spans not to
-        // overlap. Input/output bounds and cursor accounting are confined to the cursor methods.
-        let copied = unsafe { self.input.copy_to_output(self.output, len) };
+        let copied = self.input.copy_to_output(self.output, len);
         match self.state.wrap {
             2 => self.state.crc_fold.fold(copied),
             1 => self.checksum.update_adler(copied),
@@ -529,12 +519,8 @@ impl<'a, 'state, 'io> Compressor<'a, 'state, 'io> {
         destination: core::ops::Range<usize>,
         bytes_back: usize,
     ) {
-        // SAFETY: callers only request bytes already consumed by `copy_input_to_output`, so the
-        // region ending at the current input cursor remains within the caller's input allocation.
-        unsafe {
-            self.input
-                .copy_recent_to_window(&mut self.state.window, destination, bytes_back);
-        }
+        self.input
+            .copy_recent_to_window(&mut self.state.window, destination, bytes_back);
     }
 }
 
@@ -578,6 +564,7 @@ impl<'a> DeflateStream<'a> {
     ///   access for the returned lifetime. Caller cursor fields need not be initialized.
     ///   Other codec kinds are rejected before creating a typed view.
     #[inline]
+    #[cfg(any(test, feature = "__internal-api"))]
     pub unsafe fn from_stream_mut(strm: *mut z_stream) -> Option<&'a mut Self> {
         // SAFETY: the caller guarantees the initialized allocator and state fields.
         unsafe { crate::c_api::checked_state(strm.cast_const(), CodecKind::Deflate)? };
@@ -638,32 +625,91 @@ impl<'a> DeflateStream<'a> {
         lit_bufsize_override: Option<usize>,
         allocator: Option<Allocator<'a>>,
     ) -> Result<Self, ReturnCode> {
-        let mut inner = crate::c_api::z_stream::default();
         let alloc = allocator.ok_or(ReturnCode::StreamError)?;
-        inner.configure_allocator(alloc);
-        // SAFETY: the fresh ABI shell contains a validated allocator configuration.
-        let status = unsafe { init_with_lit_bufsize(&mut inner, config, lit_bufsize_override) };
-        if status != ReturnCode::Ok {
-            return Err(status);
+        let DeflateConfig {
+            mut level,
+            method: _,
+            mut window_bits,
+            mem_level,
+            strategy,
+        } = config;
+
+        if level == crate::c_api::Z_DEFAULT_COMPRESSION {
+            level = 6;
         }
 
-        // Successful initialization retains the selected complete callback pair.
-        let state = NonNull::new(inner.state.cast::<State<'a>>()).ok_or(ReturnCode::StreamError)?;
-        Ok(Self {
-            next_in: MaybeUninit::new(inner.next_in.cast_mut()),
-            avail_in: MaybeUninit::new(inner.avail_in),
-            total_in: inner.total_in,
-            next_out: MaybeUninit::new(inner.next_out),
-            avail_out: MaybeUninit::new(inner.avail_out),
-            total_out: inner.total_out,
-            msg: inner.msg.cast_const(),
-            // SAFETY: successful initialization created the exclusively owned State.
-            state: unsafe { StatePtr::new(state) },
+        let wrap = if window_bits < 0 {
+            if window_bits < -MAX_WBITS {
+                return Err(ReturnCode::StreamError);
+            }
+            window_bits = -window_bits;
+
+            0
+        } else if window_bits > MAX_WBITS {
+            window_bits -= 16;
+            2
+        } else {
+            1
+        };
+
+        if (!(1..=MAX_MEM_LEVEL).contains(&mem_level))
+            || !(MIN_WBITS..=MAX_WBITS).contains(&window_bits)
+            || !(0..=9).contains(&level)
+            || (window_bits == 8 && wrap != 1)
+        {
+            return Err(ReturnCode::StreamError);
+        }
+
+        // Configuration validation above guarantees a positive 8..=15 bit
+        // window. Keep the host-address width conversion explicit anyway.
+        let Ok(window_bits) = usize::try_from(window_bits) else {
+            return Err(ReturnCode::StreamError);
+        };
+        let window_bits = window_bits.max(9); // zlib's 256-byte window workaround
+
+        let lit_bufsize = lit_bufsize_override.unwrap_or(1 << (mem_level + 6));
+        // The state representation and 16-bit frequency counters support at most 64K symbol slots.
+        // Ordinary zlib-compatible initialization reaches at most 32K (memLevel=9); the experimental
+        // near-optimal complete-buffer path uses the full 64K allocation so block boundaries can be
+        // chosen independently of the public memLevel buffering policy.
+        if lit_bufsize == 0 || lit_bufsize > (1 << 16) {
+            return Err(ReturnCode::StreamError);
+        }
+        // The validated compression level is 0..=9, representable in i8.
+        let Ok(level) = i8::try_from(level) else {
+            return Err(ReturnCode::StreamError);
+        };
+        let allocs = DeflateAllocOffsets::new(window_bits, lit_bufsize);
+        let Some(state_allocation) = allocs.allocate_state(
+            &alloc,
+            DeflateStateInit {
+                level,
+                strategy,
+                wrap,
+            },
+        ) else {
+            return Err(ReturnCode::MemError);
+        };
+
+        let mut owner = Self {
+            next_in: MaybeUninit::new(core::ptr::null_mut()),
+            avail_in: MaybeUninit::new(0),
+            total_in: 0,
+            next_out: MaybeUninit::new(core::ptr::null_mut()),
+            avail_out: MaybeUninit::new(0),
+            total_out: 0,
+            msg: core::ptr::null(),
+            // SAFETY: allocate_state created an initialized, exclusively owned allocation.
+            state: unsafe { StatePtr::new(state_allocation) },
             alloc,
-            data_type: inner.data_type,
-            adler: inner.adler,
-            reserved: inner.reserved,
-        })
+            data_type: crate::c_api::Z_UNKNOWN,
+            adler: 0,
+            reserved: 0,
+        };
+        match reset_impl(&mut owner, HashHistoryReset::Fresh) {
+            ReturnCode::Ok => Ok(owner),
+            code => Err(code),
+        }
     }
 }
 
@@ -825,96 +871,28 @@ pub unsafe fn init(stream: &mut z_stream, config: DeflateConfig) -> ReturnCode {
 
 /// # Safety
 /// Same raw allocator and stream contract as [init].
+#[cfg(any(test, feature = "__internal-api"))]
 unsafe fn init_with_lit_bufsize(
     stream: &mut z_stream,
     config: DeflateConfig,
     lit_bufsize_override: Option<usize>,
 ) -> ReturnCode {
-    let DeflateConfig {
-        mut level,
-        method: _,
-        mut window_bits,
-        mem_level,
-        strategy,
-    } = config;
-
-    /* Todo: ignore strm->next_in if we use it as window */
     stream.msg = core::ptr::null_mut();
-
     // SAFETY: the initialization caller guarantees the raw callback contract.
-    let Some(alloc) = (unsafe { stream.resolve_allocator() }) else {
-        return ReturnCode::StreamError;
+    let alloc = unsafe { stream.resolve_allocator() };
+    let owner = match DeflateStream::new_with_lit_bufsize(config, lit_bufsize_override, alloc) {
+        Ok(owner) => core::mem::ManuallyDrop::new(owner),
+        Err(code) => return code,
     };
-
-    if level == crate::c_api::Z_DEFAULT_COMPRESSION {
-        level = 6;
-    }
-
-    let wrap = if window_bits < 0 {
-        if window_bits < -MAX_WBITS {
-            return ReturnCode::StreamError;
-        }
-        window_bits = -window_bits;
-
-        0
-    } else if window_bits > MAX_WBITS {
-        window_bits -= 16;
-        2
-    } else {
-        1
-    };
-
-    if (!(1..=MAX_MEM_LEVEL).contains(&mem_level))
-        || !(MIN_WBITS..=MAX_WBITS).contains(&window_bits)
-        || !(0..=9).contains(&level)
-        || (window_bits == 8 && wrap != 1)
-    {
-        return ReturnCode::StreamError;
-    }
-
-    // Configuration validation above guarantees a positive 8..=15 bit
-    // window. Keep the host-address width conversion explicit anyway.
-    let Ok(window_bits) = usize::try_from(window_bits) else {
-        return ReturnCode::StreamError;
-    };
-    let window_bits = window_bits.max(9); // zlib's 256-byte window workaround
-
-    let lit_bufsize = lit_bufsize_override.unwrap_or(1 << (mem_level + 6));
-    // The state representation and 16-bit frequency counters support at most 64K symbol slots.
-    // Ordinary zlib-compatible initialization reaches at most 32K (memLevel=9); the experimental
-    // near-optimal complete-buffer path uses the full 64K allocation so block boundaries can be
-    // chosen independently of the public memLevel buffering policy.
-    if lit_bufsize == 0 || lit_bufsize > (1 << 16) {
-        return ReturnCode::StreamError;
-    }
-    // The validated compression level is 0..=9, representable in i8.
-    let Ok(level) = i8::try_from(level) else {
-        return ReturnCode::StreamError;
-    };
-    let allocs = DeflateAllocOffsets::new(window_bits, lit_bufsize);
-    let Some(state_allocation) = allocs.allocate_state(
-        &alloc,
-        DeflateStateInit {
-            level,
-            strategy,
-            wrap,
-        },
-    ) else {
-        return ReturnCode::MemError;
-    };
-
-    stream.state = state_allocation.as_ptr().cast::<internal_state>();
-
-    // SAFETY: allocation succeeded and initialized stream.state; allocator
-    // callbacks were validated above and still belong to the live stream.
-    let Some(stream) = (unsafe { DeflateStream::from_stream_mut(stream) }) else {
-        if cfg!(debug_assertions) {
-            unreachable!("we should have initialized the stream properly");
-        }
-        return ReturnCode::StreamError;
-    };
-
-    reset_impl(stream, HashHistoryReset::Fresh)
+    // The raw shell takes the allocation. Preserve all caller cursors and
+    // reserved storage, and publish the state only after owner initialization.
+    stream.total_in = owner.total_in;
+    stream.total_out = owner.total_out;
+    stream.msg = owner.msg.cast_mut();
+    stream.data_type = owner.data_type;
+    stream.adler = owner.adler;
+    stream.state = owner.state.as_ptr().cast::<internal_state>();
+    ReturnCode::Ok
 }
 
 /// Return the bytes accumulated since the start of the current DEFLATE block.
@@ -1224,19 +1202,23 @@ pub fn prime(stream: &mut DeflateStream, bits: i32, value: i32) -> ReturnCode {
     ReturnCode::Ok
 }
 
+/// Snapshot the codec state into an independently owned stream.
+///
+/// The snapshot retains the caller cursor and header pointers, but owns its
+/// own codec allocation. Raw buffer operations on either owner still require
+/// their documented pointer lifetimes and exclusive-access contracts.
+/// # Errors
+/// Returns an error if allocating or validating the cloned state fails.
 #[cfg(any(test, feature = "__internal-api"))]
-pub fn copy<'a>(
-    dest: &mut MaybeUninit<DeflateStream<'a>>,
-    source: &DeflateStream<'a>,
-) -> ReturnCode {
+pub fn copy<'a>(source: &DeflateStream<'a>) -> Result<DeflateStream<'a>, ReturnCode> {
     let source_state = &*source.state;
     let allocs = DeflateAllocOffsets::new(source_state.w_bits() as usize, source_state.lit_bufsize);
-    let Some(state_allocation) = allocs.clone_state(&source.alloc, source_state) else {
-        return ReturnCode::MemError;
-    };
+    let state_allocation = allocs
+        .clone_state(&source.alloc, source_state)
+        .ok_or(ReturnCode::MemError)?;
 
-    // Build the destination ABI shell explicitly around the independently cloned state allocation.
-    dest.write(DeflateStream {
+    // Return a live owner of the independently cloned allocation.
+    Ok(DeflateStream {
         next_in: source.next_in,
         avail_in: source.avail_in,
         total_in: source.total_in,
@@ -1245,15 +1227,13 @@ pub fn copy<'a>(
         total_out: source.total_out,
         msg: source.msg,
         // SAFETY: clone_state allocated and initialized a separate live
-        // destination State; this wrapper owns it until deflateEnd.
+        // destination State; the returned owner releases it on drop.
         state: unsafe { StatePtr::new(state_allocation) },
         alloc: source.alloc,
         data_type: source.data_type,
         adler: source.adler,
         reserved: source.reserved,
-    });
-
-    ReturnCode::Ok
+    })
 }
 
 /// Consume an owned compressor, releasing its state even if compression
@@ -3405,8 +3385,10 @@ fn flush_bytes(
 /// Non-null input must be readable and unchanged for `avail_in` bytes;
 /// non-null output must be exclusively writable for `avail_out` bytes, and
 /// may be uninitialized. Both spans must remain live for the complete call
-/// and must not overlap one another, the codec state, or registered header
-/// storage. A zero-length input may be null; null output is rejected.
+/// and must not overlap registered header storage. Overlapping input/output,
+/// shell or codec allocation ranges and unrepresentable extents are rejected
+/// before accessing the buffers. A zero-length input may be null; null output
+/// is rejected.
 /// The stream must contain a live initialized compression state. All four
 /// caller-owned cursor fields must be initialized before this call.
 #[cfg_attr(
@@ -3431,7 +3413,13 @@ pub unsafe fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> Return
         )
     };
     let result = if next_out.is_null()
-        || (avail_in != 0 && next_in.is_null())
+        || !crate::abi_span::stream_buffers_disjoint(
+            core::ptr::from_ref(stream),
+            stream.state.allocation_start.as_ptr().cast(),
+            stream.state.total_allocation_size,
+            (next_in, avail_in as usize),
+            (next_out, avail_out as usize),
+        )
         || (stream.state.status == Status::Finish && flush != DeflateFlush::Finish)
     {
         ReturnCode::StreamError
@@ -3828,13 +3816,7 @@ fn emit_planned_near_optimal_block(
         // bytes are needed for stored fallback; LZ77 history was already accounted for while
         // planning tokens.
         if !block.range.is_empty() {
-            // SAFETY: this exact block slice is initialized and readable, the state owns its window
-            // uniquely, and a stored-capable block is no larger than the 64 KiB window allocation.
-            unsafe {
-                state
-                    .window
-                    .copy_and_initialize(0..block.range.len(), input[block.range.clone()].as_ptr());
-            };
+            state.window.write(0, &input[block.range.clone()]);
         }
         state.block_start = 0;
         state.strstart = block.range.len();
@@ -6486,14 +6468,7 @@ mod test {
                 mem_level: 9,
                 ..DeflateConfig::new(0)
             })?;
-            // SAFETY: source is an initialized, non-overlapping buffer and its bytes
-            // remain live while the stream copies the complete window prefix.
-            unsafe {
-                stream
-                    .state
-                    .window
-                    .copy_and_initialize(0..len, source.as_ptr());
-            }
+            stream.state.window.write(0, &source);
             zng_tr_stored_block(&mut stream.state, 0..len, true);
 
             let pending = stream.state.bit_writer.pending.pending();
@@ -6763,6 +6738,31 @@ mod test {
     }
 
     #[test]
+    fn output_cursor_exposes_only_its_initialized_prefix() -> Result<(), ReturnCode> {
+        let source = b"abcdef";
+        let mut input = InputCursor::from_slice(source, 0).ok_or(ReturnCode::StreamError)?;
+        let mut destination = [MaybeUninit::<u8>::uninit(); 12];
+        let mut stream = DeflateStream::new(DeflateConfig::new(0))?;
+        stream.next_out.write(destination.as_mut_ptr().cast());
+        stream.avail_out.write(12);
+        // SAFETY: the initialized output fields designate an exclusive live
+        // buffer disjoint from the source for the complete cursor lifetime.
+        let mut output = unsafe { OutputCursor::from_stream(&stream) };
+        assert_eq!(input.copy_to_output(&mut output, 0), b"");
+        assert_eq!(input.copy_to_output(&mut output, 3), b"abc");
+        assert_eq!(output.write(b"123"), b"123");
+        assert_eq!(input.copy_to_output(&mut output, 3), b"def");
+        assert_eq!(output.remaining, 3);
+        assert_eq!(output.total, 9);
+        assert_eq!(input.total_in, 6);
+        assert_eq!(input.avail_in, 0);
+        output.apply(&mut stream);
+        // SAFETY: only the nine bytes written by the cursor are observed.
+        assert_eq!(unsafe { destination[..9].assume_init_ref() }, b"abc123def");
+        Ok(())
+    }
+
+    #[test]
     fn input_cursor_history_survives_contiguous_budget_refills() -> Result<(), ReturnCode> {
         let source = b"0123456789abcdef";
         let mut stream = DeflateStream::new(DeflateConfig::new(0))?;
@@ -6777,8 +6777,7 @@ mod test {
         assert_eq!(cursor.consumed_here(), 3);
         cursor.consume(7);
         assert_eq!(cursor.consumed_here(), 10);
-        // SAFETY: all ten preceding bytes are within the original source allocation.
-        unsafe { cursor.copy_recent_to_window(&mut stream.state.window, 0..10, 10) };
+        cursor.copy_recent_to_window(&mut stream.state.window, 0..10, 10);
         assert_eq!(&stream.state.window.filled()[..10], &source[..10]);
         assert_eq!(cursor.avail_in, 6);
         Ok(())
@@ -7315,12 +7314,7 @@ mod test {
             source.state.head.as_mut_slice()[0] = 0x4321;
             source.state.bit_writer.pending.extend(&[11, 22, 33]);
 
-            let mut dest = MaybeUninit::<DeflateStream>::uninit();
-            assert_eq!(copy(&mut dest, source), ReturnCode::Ok);
-            // SAFETY: successful native deflate copy constructed the entire
-            // independent state. Moving it into an owned Rust value ensures
-            // Drop releases it even on error or an assertion unwind.
-            let cloned = unsafe { dest.assume_init() };
+            let cloned = copy(source).map_err(SchedulerFixtureError::Native)?;
             assert_eq!(cloned.state.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
             assert_eq!(cloned.state.window.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
             assert_eq!(cloned.state.prev.as_ptr().addr() % DEFLATE_ALLOC_ALIGN, 0);
@@ -7425,9 +7419,7 @@ mod test {
 
         let mut owned = ScopedDeflateStream::from_initialized(&mut stream)?;
         let native = owned.stream()?;
-        let mut destination = MaybeUninit::<DeflateStream>::uninit();
-
-        assert_eq!(copy(&mut destination, native), ReturnCode::MemError);
+        assert!(matches!(copy(native), Err(ReturnCode::MemError)));
         // This is the second allocation attempt: the first initialized the
         // source, the deliberately failed second must not produce a clone.
         assert_eq!(atomic.load(core::sync::atomic::Ordering::Relaxed), 2);
@@ -9798,14 +9790,7 @@ mod test {
         let source = owned.stream()?;
 
         let initial_window_byte = 0x11u8;
-        // SAFETY: the live window owns a mutable slot at index zero and the
-        // caller-provided byte remains readable throughout the copy.
-        unsafe {
-            source
-                .state
-                .window
-                .copy_and_initialize(0..1, &raw const initial_window_byte);
-        };
+        source.state.window.write(0, &[initial_window_byte]);
         source.state.prev.as_mut_slice()[0] = 0x1234;
         source.state.head.as_mut_slice()[0] = 0x2345;
         source.state.bit_writer.pending.extend(&[1, 2, 3]);
@@ -9816,15 +9801,7 @@ mod test {
         let source_prev = source.state.prev.as_ptr();
         let source_head = source.state.head.as_ptr();
 
-        let mut clone_storage = MaybeUninit::<DeflateStream>::uninit();
-        let status = copy(&mut clone_storage, source);
-        if status != ReturnCode::Ok {
-            return Err(SchedulerFixtureError::Native(status));
-        }
-        // SAFETY: copy returned Ok and initialized the entire destination
-        // DeflateStream. Moving it into an owned local enables Drop cleanup
-        // on any subsequent failure, unlike a borrowed MaybeUninit slot.
-        let copied = unsafe { clone_storage.assume_init() };
+        let copied = copy(source).map_err(SchedulerFixtureError::Native)?;
 
         assert_ne!(source_state, copied.state.as_ptr());
         assert_ne!(source_window, copied.state.window.as_ptr());
@@ -9943,14 +9920,7 @@ mod test {
 
         // Copy before either stream starts emitting the caller-owned header. zlib semantics require
         // both compressors to retain the same header pointer.
-        let mut clone_storage = MaybeUninit::<DeflateStream>::uninit();
-        let status = copy(&mut clone_storage, source);
-        if status != ReturnCode::Ok {
-            return Err(SchedulerFixtureError::Native(status));
-        }
-        // SAFETY: a successful copy initialized every field and allocated
-        // an independent native state. Ownership makes cleanup automatic.
-        let mut copied = unsafe { clone_storage.assume_init() };
+        let mut copied = copy(source).map_err(SchedulerFixtureError::Native)?;
 
         let input = b"same payload through both copied streams";
         let mut source_output = [0u8; 256];

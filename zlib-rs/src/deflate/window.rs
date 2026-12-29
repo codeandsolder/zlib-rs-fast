@@ -87,35 +87,15 @@ impl Window<'_> {
         self.initialized = retained;
     }
 
-    /// Copy bytes into the logical window and extend its initialized prefix.
-    ///
-    /// # Safety
-    ///
-    /// `src` must point to `range.len()` readable initialized bytes. The caller-input contract may
-    /// permit concurrent mutation, so this operation intentionally copies from the raw pointer
-    /// without manufacturing an immutable source slice. The source span must not overlap
-    /// the destination range in the window.
-    pub unsafe fn copy_and_initialize(&mut self, range: core::ops::Range<usize>, src: *const u8) {
-        assert!(range.start <= range.end, "invalid window write range");
+    /// Copy initialized bytes into the logical window and extend its initialized prefix.
+    pub fn write(&mut self, offset: usize, source: &[u8]) {
         assert!(
-            range.end <= self.buf.len(),
-            "window write exceeds allocation"
-        );
-        assert!(
-            range.start <= self.initialized,
+            offset <= self.initialized,
             "window writes must keep the initialized prefix contiguous"
         );
-
-        let len = range.len();
-        if len != 0 {
-            let dst = self.buf.as_mut_slice()[range.clone()]
-                .as_mut_ptr()
-                .cast::<u8>();
-            // SAFETY: this method requires len initialized source bytes. The range assertions
-            // constrain dst to writable storage and the source must not overlap it.
-            unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
-        }
-        self.initialized = self.initialized.max(range.end);
+        let destination = &mut self.buf.as_mut_slice()[offset..][..source.len()];
+        destination.write_copy_of_slice(source);
+        self.initialized = self.initialized.max(offset + source.len());
     }
 
     /// Clone the logical window into independent raw storage without reading the uninitialized tail.
@@ -159,16 +139,13 @@ mod tests {
         assert_eq!(window.filled(), &[]);
 
         let bytes = [1, 2, 3, 4, 5, 6];
-        // SAFETY: bytes is initialized and readable for the full range; the range fits in
-        // the uniquely owned window and preserves its initialized prefix.
-        unsafe { window.copy_and_initialize(0..bytes.len(), bytes.as_ptr()) };
+        window.write(0, &bytes);
         assert_eq!(window.filled(), &bytes);
 
         window.clear();
         assert_eq!(window.filled(), &[]);
         let replacement = [9, 8, 7];
-        // SAFETY: replacement is fully initialized; the cleared window is uniquely writable.
-        unsafe { window.copy_and_initialize(0..replacement.len(), replacement.as_ptr()) };
+        window.write(0, &replacement);
         assert_eq!(window.filled(), &replacement);
     }
 
@@ -179,9 +156,7 @@ mod tests {
         // for the entire lifetime of this test window.
         let mut window = unsafe { Window::from_raw_parts(storage.as_mut_ptr().cast(), 3) };
         let bytes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-        // SAFETY: bytes is initialized and readable for the full range; the range fits in
-        // the uniquely owned window and preserves its initialized prefix.
-        unsafe { window.copy_and_initialize(0..bytes.len(), bytes.as_ptr()) };
+        window.write(0, &bytes);
 
         window.slide_down(4);
         assert_eq!(window.filled(), &[4, 5, 6, 7, 8, 9]);
@@ -194,9 +169,7 @@ mod tests {
         // for the entire lifetime of this test window.
         let mut window = unsafe { Window::from_raw_parts(storage.as_mut_ptr().cast(), 3) };
         let bytes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-        // SAFETY: bytes is initialized and readable for the full range; the range fits in
-        // the uniquely owned window and preserves its initialized prefix.
-        unsafe { window.copy_and_initialize(0..bytes.len(), bytes.as_ptr()) };
+        window.write(0, &bytes);
 
         assert_eq!(window.recent_history(6, 4), &[2, 3, 4, 5]);
         assert_eq!(window.recent_history(3, 8), &[0, 1, 2]);
