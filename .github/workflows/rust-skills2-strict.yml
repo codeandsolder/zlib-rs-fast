@@ -26,7 +26,7 @@ jobs:
   merge-gate:
     name: Zlib strict merge gate
     needs: [strict-rust, strict-rust-optional]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@340cae526de957da45896ceb09e7478efe50720a # main
     with:
       needs-json: ${{ toJSON(needs) }}

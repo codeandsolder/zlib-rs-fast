@@ -8,10 +8,10 @@ on:
 
 permissions: {}
 
-# New PR commits supersede obsolete checks, not distinct event types.
+# New branch and PR revisions supersede obsolete checks within their event group.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   zizmor:
@@ -31,7 +31,7 @@ jobs:
   merge-gate:
     name: Zlib workflow security merge gate
     needs: [zizmor]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     permissions:
       contents: read
     uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@340cae526de957da45896ceb09e7478efe50720a # main

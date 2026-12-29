@@ -925,7 +925,7 @@ jobs:
   merge-gate:
     name: Zlib validation merge gate
     needs: [build, cargo-c-dynamic-library, clippy, fuzz, fuzz-aarch64, fuzz-code-coverage, link-c-dynamic-library, miri-focused, miri-libz-rs-sys, miri-simd, miri-vpclmulqdq, miri-zlib-rs, routine-linux, run-flate2-test-suite, symbol-versioning]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@340cae526de957da45896ceb09e7478efe50720a # main
     with:
       needs-json: ${{ toJSON(needs) }}

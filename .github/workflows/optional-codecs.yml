@@ -56,7 +56,7 @@ jobs:
   merge-gate:
     name: Zlib optional codec merge gate
     needs: [classify, optional-codecs]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@340cae526de957da45896ceb09e7478efe50720a # main
     with:
       needs-json: ${{ toJSON(needs) }}
